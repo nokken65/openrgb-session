@@ -23,7 +23,6 @@ pub mod error;
 pub mod events;
 pub mod protocol;
 
-pub mod color;
 pub mod consts;
 
 pub mod fingerprint;

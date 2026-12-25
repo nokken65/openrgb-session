@@ -1,11 +1,27 @@
-//! Color utilities: HSV conversion, interpolation, hex format, named constants.
-//!
-//! `Color` itself is defined in [`crate::protocol`]; this module adds
-//! convenience methods on top.
+//! `Color` definition and convenience methods: HSV conversion,
+//! interpolation, hex format, named constants.
 
-use crate::protocol::Color;
+/// An RGB color.
+///
+/// On the wire, colors are 4 bytes: `[r, g, b, 0]`. The trailing zero is
+/// padding OpenRGB includes for historical reasons (aligned to u32).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Color {
+    /// Red channel (0–255).
+    pub r: u8,
+    /// Green channel (0–255).
+    pub g: u8,
+    /// Blue channel (0–255).
+    pub b: u8,
+}
 
 impl Color {
+    /// Create a color from 8-bit RGB channels.
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+
     // ── Named constants ────────────────────────────────────────────────
 
     /// `(0, 0, 0)`.

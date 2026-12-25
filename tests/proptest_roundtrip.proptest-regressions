@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc cdb71f39fa87bd4f838f672e9d1ea37ada37b6895d39f56c8f75da7df5a5432d # shrinks to mode = ModeData { name: "", flags: 0, speed_min: 0, speed_max: 0, brightness_min: 0, brightness_max: 0, colors_min: 0, colors_max: 0, speed: 0, brightness: 1, direction: 0, color_mode: None, colors: [] }
+cc 9c740e20590f20390ed3cf0773c5b64052e3f1709f9e12b8539958f4d0a9d63e # shrinks to data = ControllerData { device_type: 0, name: "", vendor: "", description: "", version: "", serial: "", location: "", active_mode: 0, modes: [ModeData { name: "", flags: 0, speed_min: 0, speed_max: 0, brightness_min: 0, brightness_max: 0, colors_min: 0, colors_max: 0, speed: 0, brightness: 1, direction: 0, color_mode: None, colors: [] }], zones: [], leds: [], colors: [], led_display_names: [], flags: 0, display_name: "", configuration: "" }
+cc 565e1d21698bfab87158e8ad5684c30c7a8e166686a2a37d2843093cb502d695 # shrinks to zone = ZoneData { name: "", zone_type: Single, leds_min: 0, leds_max: 0, leds_count: 0, matrix: None, segments: [], flags: 0, active_mode: 0, modes: [ModeData { name: "", flags: 0, speed_min: 36467410, speed_max: 2885106106, brightness_min: 2650630565, brightness_max: 3762889019, colors_min: 2231290111, colors_max: 2587173771, speed: 1009378368, brightness: 1035280096, direction: 2221419224, color_mode: None, colors: [] }], display_name: "" }

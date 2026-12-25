@@ -1,5 +1,6 @@
 //! Wire-level protocol types for OpenRGB v6.
 
+pub mod color;
 pub mod header;
 pub mod packet_id;
 pub mod packets;
@@ -12,30 +13,9 @@ pub use packets::{
     ColorMode, ControllerData, ControllerList, LedData, MatrixMap, ModeData, SaveMode, UpdateLeds,
     UpdateMode, UpdateSingleLed, UpdateZoneLeds, UpdateZoneMode, ZoneData, ZoneSegment, ZoneType,
 };
+pub use color::Color;
 pub use reader::ByteReader;
 pub use writer::ByteWriter;
-
-/// An RGB color.
-///
-/// On the wire, colors are 4 bytes: `[r, g, b, 0]`. The trailing zero is
-/// padding OpenRGB includes for historical reasons (aligned to u32).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Color {
-    /// Red channel (0–255).
-    pub r: u8,
-    /// Green channel (0–255).
-    pub g: u8,
-    /// Blue channel (0–255).
-    pub b: u8,
-}
-
-impl Color {
-    /// Create a color from 8-bit RGB channels.
-    pub const fn new(r: u8, g: u8, b: u8) -> Self {
-        Self { r, g, b }
-    }
-}
 
 /// Unique device identifier in protocol v6.
 ///
