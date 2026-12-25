@@ -146,6 +146,52 @@ async fn connect_and_list_controllers() {
 }
 
 #[tokio::test]
+async fn fingerprint_index_supports_lookup() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(7), DeviceId(8)]).await;
+
+        // Serve RequestControllerData for both IDs in any arrival order —
+        // `sync_controllers` iterates in list order, but don't depend on it.
+        for _ in 0..2 {
+            let mut buf = [0u8; 16];
+            sock.read_exact(&mut buf).await.unwrap();
+            let h = Header::parse(&buf).unwrap();
+            assert_eq!(h.packet_id, PacketId::RequestControllerData);
+            let id = h.device_id.0;
+            // Skip the 4-byte protocol-version payload.
+            let mut vbuf = [0u8; 4];
+            sock.read_exact(&mut vbuf).await.unwrap();
+
+            let data = mock_controller(id);
+            let mut w = ByteWriter::new();
+            data.serialize(&mut w).unwrap();
+            let payload = w.into_bytes();
+            let resp = Header::new(PacketId::RequestControllerData, h.device_id, payload.len() as u32);
+            sock.write_all(&resp.serialize()).await.unwrap();
+            sock.write_all(&payload).await.unwrap();
+        }
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    client.sync_controllers().await.unwrap();
+
+    // mock_controller has no serial/location → fingerprint falls back to
+    // the type-based form.
+    let fp = "v1:type:Mock 7|Test|5";
+    assert_eq!(client.find_by_fingerprint(fp), Some(DeviceId(7)));
+    let fp8 = "v1:type:Mock 8|Test|5";
+    assert_eq!(client.find_by_fingerprint(fp8), Some(DeviceId(8)));
+    assert_eq!(client.find_by_fingerprint("v1:type:nope|Test|5"), None);
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn get_data_and_set_leds() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

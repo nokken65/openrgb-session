@@ -38,6 +38,15 @@ use crate::protocol::{ControllerData, DeviceId};
 pub struct DeviceFingerprint(String);
 
 impl DeviceFingerprint {
+    /// Build from the underlying string.
+    ///
+    /// Only needed to look fingerprints up in pre-built maps by their
+    /// string form (e.g. [`Client::find_by_fingerprint`](crate::Client::find_by_fingerprint));
+    /// fingerprints normally come from [`ControllerData::fingerprint`].
+    pub fn from_raw(s: impl Into<String>) -> Self {
+        Self(s.into())
+    }
+
     /// Underlying string. Format is stable enough to log, but don't
     /// parse it — treat it as an opaque key.
     pub fn as_str(&self) -> &str {

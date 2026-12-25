@@ -27,6 +27,8 @@
 //! # }
 //! ```
 
+use std::borrow::Cow;
+
 use crate::error::Error;
 use crate::protocol::{
     packets::{UpdateSingleLed, UpdateZoneLeds},
@@ -50,18 +52,37 @@ enum CommandOp {
     CustomMode(DeviceId),
     Leds {
         device: DeviceId,
-        colors: Vec<Color>,
+        colors: Cow<'static, [Color]>,
     },
     ZoneLeds {
         device: DeviceId,
         zone_idx: i32,
-        colors: Vec<Color>,
+        colors: Cow<'static, [Color]>,
     },
     SingleLed {
         device: DeviceId,
         led_idx: u32,
         color: Color,
     },
+}
+
+/// Serialize a payload into a scratch writer and append
+/// `header + payload` to `buf` in one place.
+///
+/// Keeps the op arms from re-implementing the same
+/// scratch-writer → header → `append_to` dance.
+fn write_payload_into(
+    buf: &mut Vec<u8>,
+    packet_id: PacketId,
+    device: DeviceId,
+    write: impl FnOnce(&mut ByteWriter) -> Result<(), crate::error::ProtocolError>,
+) -> Result<(), Error> {
+    let mut w = ByteWriter::new();
+    write(&mut w)?;
+    let header = Header::new(packet_id, device, w.len() as u32);
+    buf.extend_from_slice(&header.serialize());
+    w.append_to(buf);
+    Ok(())
 }
 
 impl Command {
@@ -116,10 +137,13 @@ impl Command {
     /// overwrites the first on the server. Future optimizations may coalesce
     /// duplicate writes, but for now the last value wins on the server while
     /// all packets still traverse the wire.
+    ///
+    /// The colors are copied into an owned `Vec` — a `Command` always
+    /// outlives the call, so borrowing the slice isn't an option.
     pub fn set_leds(mut self, device: DeviceId, colors: &[Color]) -> Self {
         self.ops.push(CommandOp::Leds {
             device,
-            colors: colors.to_vec(),
+            colors: Cow::Owned(colors.to_vec()),
         });
         self
     }
@@ -156,33 +180,28 @@ impl Command {
                 // straight into `buf` via `append_to` — no intermediate
                 // `Vec<u8>` + copy per op.
                 CommandOp::Leds { device, colors } => {
-                    let mut w = ByteWriter::new();
-                    crate::protocol::UpdateLeds::serialize_colors(colors, &mut w)?;
-                    let header = Header::new(PacketId::UpdateLeds, *device, w.len() as u32);
-                    buf.extend_from_slice(&header.serialize());
-                    w.append_to(buf);
+                    write_payload_into(buf, PacketId::UpdateLeds, *device, |w| {
+                        crate::protocol::UpdateLeds::serialize_colors(colors, w)
+                    })?;
                 }
                 CommandOp::ZoneLeds {
                     device,
                     zone_idx,
                     colors,
                 } => {
-                    let mut w = ByteWriter::new();
-                    UpdateZoneLeds::serialize(*zone_idx, colors, &mut w)?;
-                    let header = Header::new(PacketId::UpdateZoneLeds, *device, w.len() as u32);
-                    buf.extend_from_slice(&header.serialize());
-                    w.append_to(buf);
+                    write_payload_into(buf, PacketId::UpdateZoneLeds, *device, |w| {
+                        UpdateZoneLeds::serialize(*zone_idx, colors, w)
+                    })?;
                 }
                 CommandOp::SingleLed {
                     device,
                     led_idx,
                     color,
                 } => {
-                    let mut w = ByteWriter::new();
-                    UpdateSingleLed::serialize(*led_idx, *color, &mut w);
-                    let header = Header::new(PacketId::UpdateSingleLed, *device, w.len() as u32);
-                    buf.extend_from_slice(&header.serialize());
-                    w.append_to(buf);
+                    write_payload_into(buf, PacketId::UpdateSingleLed, *device, |w| {
+                        UpdateSingleLed::serialize(*led_idx, *color, w);
+                        Ok(())
+                    })?;
                 }
             }
         }
@@ -198,7 +217,7 @@ impl Command {
         self.ops.push(CommandOp::ZoneLeds {
             device,
             zone_idx,
-            colors: colors.to_vec(),
+            colors: Cow::Owned(colors.to_vec()),
         });
         self
     }
@@ -229,7 +248,7 @@ impl Command {
     pub fn push_leds(&mut self, device: DeviceId, colors: &[Color]) {
         self.ops.push(CommandOp::Leds {
             device,
-            colors: colors.to_vec(),
+            colors: Cow::Owned(colors.to_vec()),
         });
     }
 
@@ -238,7 +257,7 @@ impl Command {
         self.ops.push(CommandOp::ZoneLeds {
             device,
             zone_idx,
-            colors: colors.to_vec(),
+            colors: Cow::Owned(colors.to_vec()),
         });
     }
 

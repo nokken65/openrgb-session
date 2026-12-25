@@ -68,6 +68,7 @@ use tokio::net::ToSocketAddrs;
 use crate::consts::{client_flag, server_flag};
 use crate::error::{Error, ProtocolError};
 use crate::events::Event;
+use crate::fingerprint::DeviceFingerprint;
 use crate::protocol::packets::ControllerData;
 use crate::protocol::{ByteReader, ByteWriter, DeviceId, Header, PacketId};
 
@@ -102,6 +103,7 @@ pub struct Client {
     client_name: String,
     device_ids: Vec<DeviceId>,
     cache: HashMap<DeviceId, ControllerData>,
+    fingerprint_index: HashMap<DeviceFingerprint, DeviceId>,
     server_flags: u32,
 }
 
@@ -152,6 +154,7 @@ impl Client {
             client_name: name.to_string(),
             device_ids: Vec::new(),
             cache: HashMap::new(),
+            fingerprint_index: HashMap::new(),
             server_flags: 0,
         };
         client.send_client_flags().await?;
@@ -227,6 +230,7 @@ impl Client {
 
         self.conn = conn;
         self.cache.clear();
+        self.fingerprint_index.clear();
         self.server_flags = 0;
         self.send_client_flags().await?;
         self.refresh_device_ids().await?;

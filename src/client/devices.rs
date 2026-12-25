@@ -37,6 +37,7 @@ impl Client {
             // Full clear — a subset retain would leave "complete but stale"
             // entries behind when IDs were reused across the rescan.
             self.cache.clear();
+            self.fingerprint_index.clear();
         }
         Ok(())
     }
@@ -45,6 +46,17 @@ impl Client {
 
     /// Fetch the full descriptor for one controller and cache it.
     pub async fn get_controller_data(&mut self, id: DeviceId) -> Result<ControllerData, Error> {
+        let data = self.fetch_controller_data(id).await?;
+        self.cache_controller_data(id, data.clone());
+        Ok(data)
+    }
+
+    /// Wire-level fetch of one controller's descriptor (no caching).
+    ///
+    /// Shared by [`get_controller_data`](Self::get_controller_data) and
+    /// [`resync_devices`](Self::resync_devices) so the request framing and
+    /// response parsing can never diverge between the two paths.
+    async fn fetch_controller_data(&mut self, id: DeviceId) -> Result<ControllerData, Error> {
         let mut w = ByteWriter::new();
         w.write_u32(super::PROTOCOL_VERSION);
         let payload = w.into_bytes();
@@ -59,8 +71,22 @@ impl Client {
             // No-op when the host application installs no logger.
             log::warn!("{} trailing bytes in ControllerData", r.remaining());
         }
-        self.cache.insert(id, data.clone());
         Ok(data)
+    }
+
+    /// Cache one controller's descriptor, keeping the fingerprint index in sync.
+    ///
+    /// If a *different* device previously held this fingerprint (e.g. a
+    /// rescan reassigned the ID), the stale mapping is dropped first.
+    fn cache_controller_data(&mut self, id: DeviceId, data: ControllerData) {
+        let fp = data.fingerprint();
+        if let Some(&old_id) = self.fingerprint_index.get(&fp) {
+            if old_id != id {
+                self.fingerprint_index.remove(&fp);
+            }
+        }
+        self.fingerprint_index.insert(fp, id);
+        self.cache.insert(id, data);
     }
 
     /// Fetch and cache data for every device in `device_ids()`.
@@ -188,13 +214,13 @@ impl Client {
 
     /// Look up a controller by its stable fingerprint.
     ///
-    /// Only searches the cache — does not fetch. Populate the cache
-    /// first with `sync_controllers()` / `get_controller_data()`.
+    /// O(1) via the fingerprint → ID index maintained alongside the
+    /// cache. Only searches the cache — does not fetch. Populate the
+    /// cache first with `sync_controllers()` / `get_controller_data()`.
     pub fn find_by_fingerprint(&self, fp: &str) -> Option<DeviceId> {
-        self.cache
-            .iter()
-            .find(|(_, data)| data.fingerprint().as_str() == fp)
-            .map(|(id, _)| *id)
+        self.fingerprint_index
+            .get(&DeviceFingerprint::from_raw(fp))
+            .copied()
     }
 
     /// Re-fetch the device list and all controller data, returning a diff
@@ -221,12 +247,20 @@ impl Client {
     /// # }
     /// ```
     pub async fn resync_devices(&mut self) -> Result<DeviceChanges, Error> {
-        // Snapshot before — keyed by fingerprint.
-        let before: HashMap<DeviceFingerprint, DeviceId> = self
-            .cache
-            .iter()
-            .map(|(id, data)| (data.fingerprint(), *id))
-            .collect();
+        // Snapshot before — reuse the maintained index when it covers the
+        // whole cache, otherwise recompute from the cache directly.
+        let before: HashMap<DeviceFingerprint, DeviceId> = if self
+            .fingerprint_index
+            .len()
+            .eq(&self.cache.len())
+        {
+            self.fingerprint_index.clone()
+        } else {
+            self.cache
+                .iter()
+                .map(|(id, data)| (data.fingerprint(), *id))
+                .collect()
+        };
 
         // Fetch fresh list.
         let list_payload = self
@@ -235,24 +269,22 @@ impl Client {
         let list = ControllerList::parse(&list_payload)?;
 
         // Fetch all controller data into a fresh map (no mutation of
-        // `self.cache` until all fetches succeed).
+        // `self.cache` until all fetches succeed). Goes through the same
+        // wire-level fetch as `get_controller_data`.
         let mut new_cache: HashMap<DeviceId, ControllerData> =
             HashMap::with_capacity(list.device_ids.len());
+        let mut new_index: HashMap<DeviceFingerprint, DeviceId> =
+            HashMap::with_capacity(list.device_ids.len());
         for &id in &list.device_ids {
-            let mut w = ByteWriter::new();
-            w.write_u32(super::PROTOCOL_VERSION);
-            let payload = w.into_bytes();
-            let resp = self
-                .request(PacketId::RequestControllerData, id, &payload)
-                .await?;
-            let mut r = ByteReader::new(&resp);
-            let data = ControllerData::parse(&mut r)?;
+            let data = self.fetch_controller_data(id).await?;
+            new_index.insert(data.fingerprint(), id);
             new_cache.insert(id, data);
         }
 
         // Commit both atomically.
         self.device_ids = list.device_ids;
         self.cache = new_cache;
+        self.fingerprint_index = new_index;
 
         // Diff.
         let after: HashMap<DeviceFingerprint, DeviceId> = self
