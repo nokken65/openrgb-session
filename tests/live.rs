@@ -398,7 +398,8 @@ async fn live_device_info_queries() {
         return;
     }
 
-    let (i2c_count, _raw) = client.i2c_bus_info().await.unwrap();
+    let i2c = client.i2c_bus_info().await.unwrap();
+    let i2c_count = i2c.count;
     let hid = client.hid_device_info().await.unwrap();
     let usb = client.usb_device_info().await.unwrap();
     let serial = client.serial_ports().await.unwrap();

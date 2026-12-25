@@ -78,8 +78,8 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
     if flags & server_flag::SUPPORTS_DEVICE_INFO != 0 {
         println!("\n[device info]");
 
-        let (i2c_count, raw) = client.i2c_bus_info().await?;
-        println!("  I2C buses: {i2c_count} (raw {} bytes)", raw.len());
+        let i2c = client.i2c_bus_info().await?;
+        println!("  I2C buses: {} (raw {} bytes)", i2c.count, i2c.raw.len());
 
         let hid = client.hid_device_info().await?;
         println!("  HID devices: {}", hid.len());

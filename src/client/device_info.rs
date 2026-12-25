@@ -8,14 +8,32 @@ use crate::protocol::{DeviceId, PacketId};
 
 use super::Client;
 
+/// Result of [`Client::i2c_bus_info`].
+///
+/// The per-entry layout is undocumented in the SDK, so the payload is
+/// exposed as raw bytes plus the wire-level entry count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct I2cBusInfo {
+    /// Number of I2C bus entries the server reported.
+    pub count: u16,
+    /// Raw entry bytes, in the order the server sent them.
+    pub raw: Vec<u8>,
+}
+
 impl Client {
-    /// Query I2C bus info. Returns `(count, raw_bytes)` — format of each
-    /// entry is undocumented in the SDK.
-    pub async fn i2c_bus_info(&mut self) -> Result<(u16, Vec<u8>), Error> {
+    /// Query I2C bus info.
+    ///
+    /// Returns the raw blob following the wire `count` field. The format
+    /// of each entry is undocumented in the SDK, so only the raw bytes
+    /// are exposed — the count itself is available via
+    /// [`I2cBusInfo::count`].
+    pub async fn i2c_bus_info(&mut self) -> Result<I2cBusInfo, Error> {
         let payload = self
             .request(PacketId::GetI2cBusInfo, DeviceId(0), &[])
             .await?;
-        Ok(device_info::parse_i2c_bus_info(&payload)?)
+        let (count, raw) = device_info::parse_i2c_bus_info(&payload)?;
+        Ok(I2cBusInfo { count, raw })
     }
 
     /// Query attached HID devices.
