@@ -100,20 +100,28 @@ fn arb_mode() -> impl Strategy<Value = ModeData> {
             |(
                 (name, flags, speed_min, speed_max, brightness_min, brightness_max),
                 (colors_min, colors_max, speed, brightness, direction, color_mode, colors),
-            )| ModeData {
-                name,
-                flags,
-                speed_min,
-                speed_max,
-                brightness_min,
-                brightness_max,
-                colors_min,
-                colors_max,
-                speed,
-                brightness,
-                direction,
-                color_mode,
-                colors,
+            )| {
+                // Keep ranges sane (min <= max) and clamp current values
+                // into their ranges so serialize()'s validate_ranges() passes.
+                let speed_max = speed_min.saturating_add(speed_max % 1000);
+                let brightness_max = brightness_min.saturating_add(brightness_max % 1000);
+                let speed = speed_min + (speed % (speed_max - speed_min + 1));
+                let brightness = brightness_min + (brightness % (brightness_max - brightness_min + 1));
+                ModeData {
+                    name,
+                    flags,
+                    speed_min,
+                    speed_max,
+                    brightness_min,
+                    brightness_max,
+                    colors_min,
+                    colors_max,
+                    speed,
+                    brightness,
+                    direction,
+                    color_mode,
+                    colors,
+                }
             },
         )
 }
