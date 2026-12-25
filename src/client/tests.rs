@@ -304,9 +304,28 @@ async fn set_hidden_sends_and_updates_cache() {
         mock_handshake(&mut sock).await;
         mock_controller_count(&mut sock, vec![DeviceId(7)]).await;
 
-        // set_hidden does not auto-fetch on cache miss — SetHidden is
-        // expected as the first packet here.
+        // set_hidden auto-fetches on cache miss, like the other config
+        // methods.
         let mut buf = [0u8; 16];
+        sock.read_exact(&mut buf).await.unwrap();
+        let h = Header::parse(&buf).unwrap();
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        let mut vbuf = [0u8; 4];
+        sock.read_exact(&mut vbuf).await.unwrap();
+
+        let data = mock_controller(7);
+        let mut w = ByteWriter::new();
+        data.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        let resp = Header::new(
+            PacketId::RequestControllerData,
+            DeviceId(7),
+            payload.len() as u32,
+        );
+        sock.write_all(&resp.serialize()).await.unwrap();
+        sock.write_all(&payload).await.unwrap();
+
+        // SetHidden
         sock.read_exact(&mut buf).await.unwrap();
         let h = Header::parse(&buf).unwrap();
         assert_eq!(h.packet_id, PacketId::SetHidden);

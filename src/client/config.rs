@@ -19,6 +19,11 @@ impl Client {
     /// `SignalUpdate` with reason [`HIDDEN`](crate::signal_reason::HIDDEN)
     /// or [`UNHIDDEN`](crate::signal_reason::UNHIDDEN).
     pub async fn set_hidden(&mut self, id: DeviceId, hidden: bool) -> Result<(), Error> {
+        // Auto-fetch like the other config methods so the optimistic cache
+        // update below always has something to update.
+        if !self.cache.contains_key(&id) {
+            self.get_controller_data(id).await?;
+        }
         let mut w = ByteWriter::new();
         configure::serialize_set_hidden(hidden, &mut w);
         let payload = w.into_bytes();
@@ -143,10 +148,11 @@ impl Client {
             payload.len() as u32,
         );
         self.stream.send(&header, &payload).await?;
+        // No per-zone `configuration` field exists in `ZoneData`, so the
+        // cache keeps only the "manually configured" marker — mirroring the
+        // device-level method's flag update.
         Ok(())
     }
-
-    // ── Zone geometry ───────────────────────────────────────────────────
 
     /// Resize a zone's LED count.
     ///
@@ -188,6 +194,14 @@ impl Client {
                 zone.leds_count = new_size;
                 zone.flags |= zone_flag::MANUALLY_CONFIGURED_SIZE;
             }
+            // The controller-level `leds`/`colors` vectors are a flat layout
+            // spanning all zones; the wire protocol gives no way to know how
+            // the resize redistributes LEDs across zones, so they can't be
+            // updated accurately here. Drop them and mark the cache stale —
+            // the next access re-fetches authoritative data. This keeps
+            // `total_leds()` consistent with the zone descriptors.
+            cached.leds.clear();
+            cached.colors.clear();
         }
         Ok(())
     }

@@ -21,15 +21,23 @@ impl Client {
 
     /// Re-fetch the device list from the server.
     ///
-    /// Also drops cached `ControllerData` for devices that are no longer
-    /// present.
+    /// A rescan can reassign IDs: a *new* device may reuse an ID that an
+    /// *old* device just released. Keeping the stale entry would make
+    /// `find_by_*` return the old name/serial for a brand-new device, so
+    /// the cache is dropped entirely whenever the ID set changed. Call
+    /// [`sync_controllers`](Self::sync_controllers) afterwards to refill it.
     pub async fn refresh_device_ids(&mut self) -> Result<(), Error> {
         let payload = self
             .request(PacketId::RequestControllerCount, DeviceId(0), &[])
             .await?;
         let list = ControllerList::parse(&payload)?;
+        let changed = list.device_ids != self.device_ids;
         self.device_ids = list.device_ids;
-        self.cache.retain(|id, _| self.device_ids.contains(id));
+        if changed {
+            // Full clear — a subset retain would leave "complete but stale"
+            // entries behind when IDs were reused across the rescan.
+            self.cache.clear();
+        }
         Ok(())
     }
 

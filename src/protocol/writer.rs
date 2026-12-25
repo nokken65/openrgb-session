@@ -98,6 +98,14 @@ impl ByteWriter {
         }
     }
 
+    /// Write a single color as a 4-byte `RGBColor` entry (`[r, g, b, 0]`).
+    ///
+    /// Delegates packing to [`Color::to_u32`], same as
+    /// [`write_colors`](Self::write_colors).
+    pub fn write_color(&mut self, c: Color) {
+        self.buf.extend_from_slice(&c.to_u32().to_le_bytes());
+    }
+
     /// Append a little-endian `i32`.
     pub fn write_i32(&mut self, v: i32) {
         self.buf.extend_from_slice(&v.to_le_bytes());

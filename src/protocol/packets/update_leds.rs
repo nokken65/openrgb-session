@@ -46,6 +46,24 @@ impl UpdateLeds {
         w.write_colors(colors);
         Ok(())
     }
+
+    /// Serialize a repeated color `count` times without materializing the
+    /// color vector — used by `set_all_leds` in hot loops.
+    ///
+    /// Same wire format and validation as [`serialize_colors`](Self::serialize_colors).
+    pub fn serialize_repeated(color: Color, count: usize, w: &mut ByteWriter) -> Result<(), ProtocolError> {
+        u16::try_from(count).map_err(|_| ProtocolError::TooManyItems {
+            count,
+            max: u16::MAX as u32,
+        })?;
+        let data_size = 4 + 2 + 4 * count;
+        w.write_u32(data_size as u32);
+        w.write_u16(count as u16);
+        for _ in 0..count {
+            w.write_color(color);
+        }
+        Ok(())
+    }
 }
 
 /// Payload of `NET_PACKET_ID_RGBCONTROLLER_UPDATEZONELEDS` (1051).

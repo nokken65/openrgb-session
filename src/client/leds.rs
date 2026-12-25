@@ -1,7 +1,7 @@
 //! LED-update methods on [`Client`](super::Client).
 
 use crate::error::Error;
-use crate::protocol::packets::{UpdateSingleLed, UpdateZoneLeds};
+use crate::protocol::packets::{UpdateLeds, UpdateSingleLed, UpdateZoneLeds};
 use crate::protocol::{ByteWriter, Color, DeviceId, Header, PacketId};
 
 use super::Client;
@@ -63,6 +63,12 @@ impl Client {
             self.get_controller_data(id).await?;
         }
         let count = self.cache[&id].leds.len();
-        self.set_leds(id, &vec![color; count]).await
+        // Serialize the repeated color directly instead of materializing a
+        // `vec![color; count]` per call — hot loops call this every frame.
+        let mut w = ByteWriter::new();
+        UpdateLeds::serialize_repeated(color, count, &mut w)?;
+        let payload = w.into_bytes();
+        let header = Header::new(PacketId::UpdateLeds, id, payload.len() as u32);
+        self.stream.send(&header, &payload).await
     }
 }
