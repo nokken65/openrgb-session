@@ -1,75 +1,87 @@
-// OpenRGB v6 packet IDs.
+//! OpenRGB v6 packet IDs.
 
+/// Known OpenRGB v6 packet identifiers.
+///
+/// Numeric values match `NET_PACKET_ID_*` constants from the OpenRGB SDK.
+/// IDs that are not listed here — e.g. packets added by a future protocol
+/// version — are surfaced as [`PacketId::Unknown`] so a forward-compatible
+/// client can read and skip them instead of breaking the stream.
 #[non_exhaustive]
-#[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PacketId {
-    RequestControllerCount = 0,
-    RequestControllerData = 1,
-    Ack = 10,
-    RequestProtocolVersion = 40,
-    SetClientName = 50,
-    SetServerName = 51,
-    SetClientFlags = 52,
-    SetServerFlags = 53,
+    /// Packet ID from a future protocol version we don't know yet.
+    ///
+    /// The payload is still framed and read correctly, so the stream
+    /// stays in sync; callers simply skip such packets.
+    Unknown(u32),
 
-    DeviceListUpdated = 100,
-    DetectionStarted = 101,
-    DetectionProgressChanged = 102,
-    DetectionComplete = 103,
-    GetI2cBusInfo = 120,
-    GetHidDeviceInfo = 121,
-    GetUsbDeviceInfo = 122,
-    GetSerialPorts = 123,
-    GetUsbSerialPorts = 124,
-    RequestRescanDevices = 140,
+    RequestControllerCount,
+    RequestControllerData,
+    Ack,
+    RequestProtocolVersion,
+    SetClientName,
+    SetServerName,
+    SetClientFlags,
+    SetServerFlags,
 
-    RequestProfileList = 150,
-    RequestSaveProfile = 151,
-    RequestLoadProfile = 152,
-    RequestDeleteProfile = 153,
-    UploadProfile = 154,
-    DownloadProfile = 155,
-    GetActiveProfile = 156,
-    ActiveProfileChanged = 157,
-    ProfileLoaded = 158,
-    ProfileAboutToLoad = 159,
-    ProfileListUpdated = 160,
-    ClearActiveProfile = 161,
+    DeviceListUpdated,
+    DetectionStarted,
+    DetectionProgressChanged,
+    DetectionComplete,
+    GetI2cBusInfo,
+    GetHidDeviceInfo,
+    GetUsbDeviceInfo,
+    GetSerialPorts,
+    GetUsbSerialPorts,
+    RequestRescanDevices,
 
-    GetPluginList = 200,
-    PluginSpecific = 201,
-    GetSettings = 250,
-    GetSettingsSchema = 251,
-    ModifySettings = 252,
-    SetSettings = 253,
-    SaveSettings = 254,
-    ClearLogBuffer = 300,
-    GetLogBuffer = 301,
-    GetLogLevel = 302,
-    SetLogLevel = 303,
-    LoggedEntry = 304,
+    RequestProfileList,
+    RequestSaveProfile,
+    RequestLoadProfile,
+    RequestDeleteProfile,
+    UploadProfile,
+    DownloadProfile,
+    GetActiveProfile,
+    ActiveProfileChanged,
+    ProfileLoaded,
+    ProfileAboutToLoad,
+    ProfileListUpdated,
+    ClearActiveProfile,
+
+    GetPluginList,
+    PluginSpecific,
+    GetSettings,
+    GetSettingsSchema,
+    ModifySettings,
+    SetSettings,
+    SaveSettings,
+    ClearLogBuffer,
+    GetLogBuffer,
+    GetLogLevel,
+    SetLogLevel,
+    LoggedEntry,
 
     // LED / mode control
-    ResizeZone = 1000,
-    ClearSegments = 1001,
-    AddSegment = 1002,
-    ConfigureZone = 1003,
-    ConfigureDevice = 1004,
-    SetHidden = 1005,
-    UpdateLeds = 1050,
-    UpdateZoneLeds = 1051,
-    UpdateSingleLed = 1052,
-    SetCustomMode = 1100,
-    UpdateMode = 1101,
-    SaveMode = 1102,
-    UpdateZoneMode = 1103,
-    SetDeviceSpecificConfiguration = 1130,
-    SetDeviceSpecificZoneConfiguration = 1131,
-    SignalUpdate = 1150,
+    ResizeZone,
+    ClearSegments,
+    AddSegment,
+    ConfigureZone,
+    ConfigureDevice,
+    SetHidden,
+    UpdateLeds,
+    UpdateZoneLeds,
+    UpdateSingleLed,
+    SetCustomMode,
+    UpdateMode,
+    SaveMode,
+    UpdateZoneMode,
+    SetDeviceSpecificConfiguration,
+    SetDeviceSpecificZoneConfiguration,
+    SignalUpdate,
 }
 
 impl PacketId {
+    /// Map a raw wire value to a known packet ID, or `None` if unknown.
     pub fn from_raw(v: u32) -> Option<Self> {
         Some(match v {
             0 => Self::RequestControllerCount,
@@ -134,8 +146,69 @@ impl PacketId {
         })
     }
 
+    /// Raw wire value of this packet ID.
     pub const fn as_raw(self) -> u32 {
-        self as u32
+        match self {
+            Self::Unknown(v) => v,
+            Self::RequestControllerCount => 0,
+            Self::RequestControllerData => 1,
+            Self::Ack => 10,
+            Self::RequestProtocolVersion => 40,
+            Self::SetClientName => 50,
+            Self::SetServerName => 51,
+            Self::SetClientFlags => 52,
+            Self::SetServerFlags => 53,
+            Self::DeviceListUpdated => 100,
+            Self::DetectionStarted => 101,
+            Self::DetectionProgressChanged => 102,
+            Self::DetectionComplete => 103,
+            Self::GetI2cBusInfo => 120,
+            Self::GetHidDeviceInfo => 121,
+            Self::GetUsbDeviceInfo => 122,
+            Self::GetSerialPorts => 123,
+            Self::GetUsbSerialPorts => 124,
+            Self::RequestRescanDevices => 140,
+            Self::RequestProfileList => 150,
+            Self::RequestSaveProfile => 151,
+            Self::RequestLoadProfile => 152,
+            Self::RequestDeleteProfile => 153,
+            Self::UploadProfile => 154,
+            Self::DownloadProfile => 155,
+            Self::GetActiveProfile => 156,
+            Self::ActiveProfileChanged => 157,
+            Self::ProfileLoaded => 158,
+            Self::ProfileAboutToLoad => 159,
+            Self::ProfileListUpdated => 160,
+            Self::ClearActiveProfile => 161,
+            Self::GetPluginList => 200,
+            Self::PluginSpecific => 201,
+            Self::GetSettings => 250,
+            Self::GetSettingsSchema => 251,
+            Self::ModifySettings => 252,
+            Self::SetSettings => 253,
+            Self::SaveSettings => 254,
+            Self::ClearLogBuffer => 300,
+            Self::GetLogBuffer => 301,
+            Self::GetLogLevel => 302,
+            Self::SetLogLevel => 303,
+            Self::LoggedEntry => 304,
+            Self::ResizeZone => 1000,
+            Self::ClearSegments => 1001,
+            Self::AddSegment => 1002,
+            Self::ConfigureZone => 1003,
+            Self::ConfigureDevice => 1004,
+            Self::SetHidden => 1005,
+            Self::UpdateLeds => 1050,
+            Self::UpdateZoneLeds => 1051,
+            Self::UpdateSingleLed => 1052,
+            Self::SetCustomMode => 1100,
+            Self::UpdateMode => 1101,
+            Self::SaveMode => 1102,
+            Self::UpdateZoneMode => 1103,
+            Self::SetDeviceSpecificConfiguration => 1130,
+            Self::SetDeviceSpecificZoneConfiguration => 1131,
+            Self::SignalUpdate => 1150,
+        }
     }
 }
 
@@ -190,5 +263,13 @@ mod tests {
         ] {
             assert_eq!(PacketId::from_raw(id.as_raw()), Some(id));
         }
+    }
+
+    #[test]
+    fn unknown_variant_roundtrips() {
+        let id = PacketId::Unknown(12345);
+        assert_eq!(id.as_raw(), 12345);
+        // `from_raw` only knows the official IDs.
+        assert_eq!(PacketId::from_raw(12345), None);
     }
 }

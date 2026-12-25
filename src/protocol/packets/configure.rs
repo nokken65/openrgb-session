@@ -26,8 +26,10 @@ pub fn serialize_configure_device(
     w: &mut ByteWriter,
 ) -> Result<(), ProtocolError> {
     let name_len = name.len() + 1; // include null terminator
-    let name_len_u16 =
-        u16::try_from(name_len).map_err(|_| ProtocolError::StringTooLong(name.len()))?;
+    let name_len_u16 = u16::try_from(name_len).map_err(|_| ProtocolError::StringTooLong {
+        len: name.len(),
+        max: u16::MAX as u32,
+    })?;
     let data_size = 4 + 4 + 2 + name_len;
     w.write_u32(data_size as u32);
     w.write_u32(flags);
@@ -53,7 +55,10 @@ pub fn serialize_device_specific_zone_configuration(
     w: &mut ByteWriter,
 ) -> Result<(), ProtocolError> {
     let size = json.len() + 1; // include null terminator
-    let size_u32 = u32::try_from(size).map_err(|_| ProtocolError::StringTooLong(json.len()))?;
+    let size_u32 = u32::try_from(size).map_err(|_| ProtocolError::StringTooLong {
+        len: json.len(),
+        max: u32::MAX,
+    })?;
     w.write_i32(zone_idx);
     w.write_u32(size_u32);
     w.write_bytes(json.as_bytes());

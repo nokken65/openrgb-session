@@ -10,7 +10,7 @@
 //!
 //! ```no_run
 //! # use openrgb_rs_helper::*;
-//! # async fn demo(client: &mut OpenRgbClient) -> Result<(), Error> {
+//! # async fn demo(client: &mut Client) -> Result<(), Error> {
 //! client.sync_controllers().await?;
 //! for (id, data) in client.cached_all() {
 //!     println!("{:?} = {}", data.fingerprint(), data.name);
@@ -86,7 +86,7 @@ impl ControllerData {
     }
 }
 
-/// Result of [`crate::OpenRgbClient::resync_devices`]: what changed
+/// Result of [`crate::Client::resync_devices`]: what changed
 /// between the old and new device list, keyed by fingerprint.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

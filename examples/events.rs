@@ -15,7 +15,7 @@
 use std::env;
 use std::time::Duration;
 
-use openrgb_rs_helper::{signal_reason, Event, OpenRgbClient};
+use openrgb_rs_helper::{signal_reason, Client, Event};
 
 #[tokio::main]
 async fn main() -> Result<(), openrgb_rs_helper::Error> {
@@ -23,7 +23,7 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:6742".to_string());
 
-    let mut client = OpenRgbClient::connect(&addr).await?;
+    let mut client = Client::connect(&addr).await?;
     client.sync_controllers().await?;
 
     println!(
@@ -46,7 +46,7 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
     }
 }
 
-async fn handle(client: &mut OpenRgbClient, event: Event) -> Result<(), openrgb_rs_helper::Error> {
+async fn handle(client: &mut Client, event: Event) -> Result<(), openrgb_rs_helper::Error> {
     match event {
         Event::DeviceListUpdated => {
             println!("[event] device list updated — resyncing");

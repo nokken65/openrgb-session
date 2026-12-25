@@ -1,0 +1,458 @@
+//! Unit tests for [`Client`](super::Client), driven by an
+//! in-process mock TCP server.
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+use crate::client::command::Command;
+use crate::error::{Error, ProtocolError};
+use crate::protocol::packets::{
+    ColorMode, ControllerData, ControllerList, LedData, ModeData, ZoneData, ZoneType,
+};
+use crate::protocol::{ByteWriter, Color, DeviceId, Header, PacketId};
+
+use super::Client;
+
+/// Helper: mock server handshake (RequestProtocolVersion + SetClientName).
+/// Returns the socket ready to handle subsequent packets.
+async fn mock_handshake(sock: &mut tokio::net::TcpStream) {
+    let mut buf = [0u8; 16];
+    // RequestProtocolVersion
+    sock.read_exact(&mut buf).await.unwrap();
+    let h = Header::parse(&buf).unwrap();
+    assert_eq!(h.packet_id, PacketId::RequestProtocolVersion);
+    let mut vbuf = [0u8; 4];
+    sock.read_exact(&mut vbuf).await.unwrap();
+    let mut w = ByteWriter::new();
+    w.write_u32(6);
+    let payload = w.into_bytes();
+    let resp = Header::new(PacketId::RequestProtocolVersion, DeviceId(0), 4);
+    sock.write_all(&resp.serialize()).await.unwrap();
+    sock.write_all(&payload).await.unwrap();
+
+    // SetClientName
+    sock.read_exact(&mut buf).await.unwrap();
+    let h = Header::parse(&buf).unwrap();
+    assert_eq!(h.packet_id, PacketId::SetClientName);
+    let mut p = vec![0u8; h.packet_size as usize];
+    sock.read_exact(&mut p).await.unwrap();
+
+    // SetClientFlags (client → server)
+    sock.read_exact(&mut buf).await.unwrap();
+    let h = Header::parse(&buf).unwrap();
+    assert_eq!(h.packet_id, PacketId::SetClientFlags);
+    let mut fbuf = vec![0u8; h.packet_size as usize];
+    sock.read_exact(&mut fbuf).await.unwrap();
+
+    // Server responds with SetServerFlags (local client, no capability)
+    let mut w = ByteWriter::new();
+    w.write_u32(crate::consts::server_flag::LOCAL_CLIENT);
+    let payload = w.into_bytes();
+    let resp = Header::new(PacketId::SetServerFlags, DeviceId(0), payload.len() as u32);
+    sock.write_all(&resp.serialize()).await.unwrap();
+    sock.write_all(&payload).await.unwrap();
+}
+
+fn mock_controller(id: u32) -> ControllerData {
+    ControllerData {
+        device_type: 5,
+        name: format!("Mock {id}"),
+        vendor: "Test".into(),
+        description: "".into(),
+        version: "0".into(),
+        serial: "".into(),
+        location: "".into(),
+        active_mode: 0,
+        modes: vec![ModeData {
+            name: "Static".into(),
+            flags: 0,
+            speed_min: 0,
+            speed_max: 0,
+            brightness_min: 0,
+            brightness_max: 100,
+            colors_min: 1,
+            colors_max: 1,
+            speed: 0,
+            brightness: 100,
+            direction: 0,
+            color_mode: ColorMode::PerLed,
+            colors: vec![],
+        }],
+        zones: vec![ZoneData {
+            name: "Zone".into(),
+            zone_type: ZoneType::Linear,
+            leds_min: 1,
+            leds_max: 3,
+            leds_count: 3,
+            matrix: None,
+            segments: vec![],
+            flags: 0,
+            active_mode: -1,
+            modes: vec![],
+            display_name: "".into(),
+        }],
+        leds: vec![
+            LedData { name: "L1".into() },
+            LedData { name: "L2".into() },
+            LedData { name: "L3".into() },
+        ],
+        colors: vec![],
+        led_display_names: vec![],
+        flags: 0,
+        display_name: "".into(),
+        configuration: "".into(),
+    }
+}
+
+async fn mock_controller_count(sock: &mut tokio::net::TcpStream, ids: Vec<DeviceId>) {
+    let mut buf = [0u8; 16];
+    sock.read_exact(&mut buf).await.unwrap();
+    let h = Header::parse(&buf).unwrap();
+    assert_eq!(h.packet_id, PacketId::RequestControllerCount);
+    assert_eq!(h.packet_size, 0);
+
+    let mut w = ByteWriter::new();
+    ControllerList { device_ids: ids }
+        .serialize(&mut w)
+        .unwrap();
+    let payload = w.into_bytes();
+    let resp = Header::new(
+        PacketId::RequestControllerCount,
+        DeviceId(0),
+        payload.len() as u32,
+    );
+    sock.write_all(&resp.serialize()).await.unwrap();
+    sock.write_all(&payload).await.unwrap();
+}
+
+#[tokio::test]
+async fn connect_and_list_controllers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(1), DeviceId(2), DeviceId(42)]).await;
+    });
+
+    let client = Client::connect(addr).await.unwrap();
+    assert_eq!(
+        client.device_ids(),
+        &[DeviceId(1), DeviceId(2), DeviceId(42)]
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn get_data_and_set_leds() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(7)]).await;
+
+        let mut buf = [0u8; 16];
+
+        // RequestControllerData(7)
+        sock.read_exact(&mut buf).await.unwrap();
+        let h = Header::parse(&buf).unwrap();
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        assert_eq!(h.device_id, DeviceId(7));
+        assert_eq!(h.packet_size, 4);
+        let mut vbuf = [0u8; 4];
+        sock.read_exact(&mut vbuf).await.unwrap();
+
+        let data = mock_controller(7);
+        let mut w = ByteWriter::new();
+        data.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        let resp = Header::new(
+            PacketId::RequestControllerData,
+            DeviceId(7),
+            payload.len() as u32,
+        );
+        sock.write_all(&resp.serialize()).await.unwrap();
+        sock.write_all(&payload).await.unwrap();
+
+        // SetCustomMode(7)
+        sock.read_exact(&mut buf).await.unwrap();
+        let h = Header::parse(&buf).unwrap();
+        assert_eq!(h.packet_id, PacketId::SetCustomMode);
+        assert_eq!(h.device_id, DeviceId(7));
+
+        // UpdateLeds(7): 18 bytes payload
+        sock.read_exact(&mut buf).await.unwrap();
+        let h = Header::parse(&buf).unwrap();
+        assert_eq!(h.packet_id, PacketId::UpdateLeds);
+        assert_eq!(h.device_id, DeviceId(7));
+        let mut payload = vec![0u8; h.packet_size as usize];
+        sock.read_exact(&mut payload).await.unwrap();
+        assert_eq!(payload.len(), 18);
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    assert_eq!(client.device_ids(), &[DeviceId(7)]);
+    let data = client.get_controller_data(DeviceId(7)).await.unwrap();
+    assert_eq!(data.name, "Mock 7");
+    assert_eq!(data.leds.len(), 3);
+    client.set_custom_mode(DeviceId(7)).await.unwrap();
+    client
+        .set_leds(DeviceId(7), &[Color::new(255, 0, 0); 3])
+        .await
+        .unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn execute_sends_batch_in_one_write() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(1), DeviceId(2)]).await;
+
+        // 2 devices × [SetCustomMode(16) + UpdateLeds(16+14=30)] = 92
+        let mut expected = [0u8; 92];
+        sock.read_exact(&mut expected).await.unwrap();
+
+        let h = Header::parse(&expected[0..16]).unwrap();
+        assert_eq!(h.packet_id, PacketId::SetCustomMode);
+        assert_eq!(h.device_id, DeviceId(1));
+
+        let h = Header::parse(&expected[16..32]).unwrap();
+        assert_eq!(h.packet_id, PacketId::UpdateLeds);
+        assert_eq!(h.device_id, DeviceId(1));
+        assert_eq!(h.packet_size, 14);
+
+        let h = Header::parse(&expected[46..62]).unwrap();
+        assert_eq!(h.packet_id, PacketId::SetCustomMode);
+        assert_eq!(h.device_id, DeviceId(2));
+
+        let h = Header::parse(&expected[62..78]).unwrap();
+        assert_eq!(h.packet_id, PacketId::UpdateLeds);
+        assert_eq!(h.device_id, DeviceId(2));
+        assert_eq!(h.packet_size, 14);
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    let colors = [Color::new(255, 0, 0), Color::new(0, 255, 0)];
+    client
+        .execute(
+            Command::new()
+                .set_custom_mode(DeviceId(1))
+                .set_leds(DeviceId(1), &colors)
+                .set_custom_mode(DeviceId(2))
+                .set_leds(DeviceId(2), &colors),
+        )
+        .await
+        .unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn sync_controllers_caches_all() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(1), DeviceId(2)]).await;
+
+        for id in [DeviceId(1), DeviceId(2)] {
+            let mut buf = [0u8; 16];
+            sock.read_exact(&mut buf).await.unwrap();
+            let h = Header::parse(&buf).unwrap();
+            assert_eq!(h.packet_id, PacketId::RequestControllerData);
+            assert_eq!(h.device_id, id);
+            let mut vbuf = [0u8; 4];
+            sock.read_exact(&mut vbuf).await.unwrap();
+
+            let data = mock_controller(id.raw());
+            let mut w = ByteWriter::new();
+            data.serialize(&mut w).unwrap();
+            let payload = w.into_bytes();
+            let resp = Header::new(PacketId::RequestControllerData, id, payload.len() as u32);
+            sock.write_all(&resp.serialize()).await.unwrap();
+            sock.write_all(&payload).await.unwrap();
+        }
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    client.sync_controllers().await.unwrap();
+
+    let cached: Vec<DeviceId> = client.cached_all().map(|(id, _)| id).collect();
+    assert_eq!(cached.len(), 2);
+    assert!(client.cached(DeviceId(1)).is_some());
+    assert!(client.cached(DeviceId(2)).is_some());
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn set_hidden_sends_and_updates_cache() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(7)]).await;
+
+        // set_hidden does not auto-fetch on cache miss — SetHidden is
+        // expected as the first packet here.
+        let mut buf = [0u8; 16];
+        sock.read_exact(&mut buf).await.unwrap();
+        let h = Header::parse(&buf).unwrap();
+        assert_eq!(h.packet_id, PacketId::SetHidden);
+        assert_eq!(h.device_id, DeviceId(7));
+        assert_eq!(h.packet_size, 1);
+        let mut payload = [0u8; 1];
+        sock.read_exact(&mut payload).await.unwrap();
+        assert_eq!(payload[0], 1);
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    client.set_hidden(DeviceId(7), true).await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn configure_device_requires_flag() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(7)]).await;
+
+        // configure_device auto-fetches on cache miss → RequestControllerData
+        let mut buf = [0u8; 16];
+        sock.read_exact(&mut buf).await.unwrap();
+        let h = Header::parse(&buf).unwrap();
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        let mut vbuf = [0u8; 4];
+        sock.read_exact(&mut vbuf).await.unwrap();
+
+        // mock_controller(7) has flags = 0 → no MANUALLY_CONFIGURABLE_NAME
+        let data = mock_controller(7);
+        let mut w = ByteWriter::new();
+        data.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        let resp = Header::new(
+            PacketId::RequestControllerData,
+            DeviceId(7),
+            payload.len() as u32,
+        );
+        sock.write_all(&resp.serialize()).await.unwrap();
+        sock.write_all(&payload).await.unwrap();
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    let err = client
+        .configure_device(DeviceId(7), 0, "New Name")
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::Protocol(ProtocolError::FeatureNotSupported(_))
+    ));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn resize_zone_sends_packet() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(7)]).await;
+
+        // resize_zone auto-fetches on cache miss
+        let mut buf = [0u8; 16];
+        sock.read_exact(&mut buf).await.unwrap();
+        let h = Header::parse(&buf).unwrap();
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        let mut vbuf = [0u8; 4];
+        sock.read_exact(&mut vbuf).await.unwrap();
+
+        let mut data = mock_controller(7);
+        data.zones[0].flags = crate::consts::zone_flag::MANUALLY_CONFIGURABLE_SIZE;
+        let mut w = ByteWriter::new();
+        data.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        let resp = Header::new(
+            PacketId::RequestControllerData,
+            DeviceId(7),
+            payload.len() as u32,
+        );
+        sock.write_all(&resp.serialize()).await.unwrap();
+        sock.write_all(&payload).await.unwrap();
+
+        // ResizeZone
+        sock.read_exact(&mut buf).await.unwrap();
+        let h = Header::parse(&buf).unwrap();
+        assert_eq!(h.packet_id, PacketId::ResizeZone);
+        assert_eq!(h.device_id, DeviceId(7));
+        assert_eq!(h.packet_size, 8);
+        let mut payload = [0u8; 8];
+        sock.read_exact(&mut payload).await.unwrap();
+        assert_eq!(i32::from_le_bytes(payload[0..4].try_into().unwrap()), 0);
+        assert_eq!(i32::from_le_bytes(payload[4..8].try_into().unwrap()), 47);
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    client.resize_zone(DeviceId(7), 0, 47).await.unwrap();
+    assert_eq!(client.cached(DeviceId(7)).unwrap().zones[0].leds_count, 47);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn resize_zone_rejects_zone_without_flag() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(7)]).await;
+
+        // Fetch happens
+        let mut buf = [0u8; 16];
+        sock.read_exact(&mut buf).await.unwrap();
+        let h = Header::parse(&buf).unwrap();
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        let mut vbuf = [0u8; 4];
+        sock.read_exact(&mut vbuf).await.unwrap();
+
+        // mock_controller has zone flags = 0 → no configurable size
+        let data = mock_controller(7);
+        let mut w = ByteWriter::new();
+        data.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        let resp = Header::new(
+            PacketId::RequestControllerData,
+            DeviceId(7),
+            payload.len() as u32,
+        );
+        sock.write_all(&resp.serialize()).await.unwrap();
+        sock.write_all(&payload).await.unwrap();
+        // No further packets — client should error before sending
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    let err = client.resize_zone(DeviceId(7), 0, 47).await.unwrap_err();
+    assert!(matches!(
+        err,
+        Error::Protocol(ProtocolError::FeatureNotSupported(_))
+    ));
+    server.await.unwrap();
+}

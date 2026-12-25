@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use openrgb_rs_helper::consts::device_type;
-use openrgb_rs_helper::{Color, Error, OpenRgbClient};
+use openrgb_rs_helper::{Client, Color, Error};
 
 #[tokio::main]
 async fn main() -> Result<(), openrgb_rs_helper::Error> {
@@ -19,7 +19,7 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:6742".to_string());
 
-    let mut client = OpenRgbClient::connect(&addr).await?;
+    let mut client = Client::connect(&addr).await?;
     client.sync_controllers().await?;
 
     println!("cached controllers ({}):", client.cached_all().count());

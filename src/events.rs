@@ -1,6 +1,14 @@
+//! Server-initiated events (OpenRGB "push" packets).
+//!
+//! The server sends these unsolicited: name/flags on connect, device list
+//! changes, LED/mode signals from other clients, ACKs, detection progress,
+//! profile and log notifications.
+//!
+//! # Example
+//!
 //! ```no_run
 //! # use openrgb_rs_helper::*;
-//! # async fn example(client: &mut OpenRgbClient) -> Result<(), Error> {
+//! # async fn example(client: &mut Client) -> Result<(), Error> {
 //! loop {
 //!     // React to everything the server told us since the last poll.
 //!     for event in client.poll_events() {
@@ -74,14 +82,14 @@ pub enum Event {
 
     /// Device list changed — call [`refresh_device_ids`] to sync.
     ///
-    /// [`refresh_device_ids`]: crate::OpenRgbClient::refresh_device_ids
+    /// [`refresh_device_ids`]: crate::Client::refresh_device_ids
     DeviceListUpdated,
 
     /// A controller's state changed (mode, color, config, etc.).
     ///
     /// `payload` is the raw `description_data` bytes from the wire. Format
     /// depends on `reason` — see [`signal_reason`]. Use
-    /// [`signal_update_colors`] as a shortcut for `UPDATELEDS`.
+    /// [`signal_update_colors`](Self::signal_update_colors) as a shortcut for `UPDATELEDS`.
     SignalUpdate {
         device_id: DeviceId,
         reason: u32,
@@ -198,6 +206,7 @@ pub enum AckStatus {
 }
 
 impl AckStatus {
+    /// Map a raw wire status code to an [`AckStatus`] variant.
     pub fn from_raw(v: u32) -> Self {
         match v {
             0 => Self::Ok,

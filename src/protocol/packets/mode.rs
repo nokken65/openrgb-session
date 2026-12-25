@@ -24,6 +24,7 @@ pub enum ColorMode {
 }
 
 impl ColorMode {
+    /// Map a raw wire value to a color mode.
     pub const fn from_raw(v: u32) -> Self {
         match v {
             0 => Self::None,
@@ -34,6 +35,7 @@ impl ColorMode {
         }
     }
 
+    /// Raw wire value of this color mode.
     pub const fn as_raw(self) -> u32 {
         match self {
             Self::None => 0,
@@ -67,6 +69,7 @@ pub struct ModeData {
 }
 
 impl ModeData {
+    /// Parse from a Mode Data block.
     pub fn parse(r: &mut ByteReader<'_>) -> Result<Self, ProtocolError> {
         let name = r.read_string()?;
         let flags = r.read_u32()?;
@@ -103,6 +106,7 @@ impl ModeData {
         })
     }
 
+    /// Serialize into a writer, matching the wire field order.
     pub fn serialize(&self, w: &mut ByteWriter) -> Result<(), ProtocolError> {
         w.write_string(&self.name)?;
         w.write_u32(self.flags);
@@ -116,7 +120,7 @@ impl ModeData {
         w.write_u32(self.brightness);
         w.write_u32(self.direction);
         w.write_u32(self.color_mode.as_raw());
-        w.write_u16(self.colors.len() as u16);
+        w.write_u16_count(self.colors.len())?;
         for c in &self.colors {
             w.write_u32_color(*c);
         }

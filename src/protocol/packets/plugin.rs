@@ -15,6 +15,7 @@ pub struct PluginInfo {
     pub protocol_version: u32,
 }
 
+/// Parse a `GetPluginList` response payload.
 pub fn parse_plugin_list(payload: &[u8]) -> Result<Vec<PluginInfo>, ProtocolError> {
     let mut r = ByteReader::new(payload);
     let _data_size = r.read_u32()?;

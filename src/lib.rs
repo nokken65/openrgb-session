@@ -12,6 +12,16 @@
 //! - **`#[non_exhaustive]`** on public enums, so we can add variants without
 //!   breaking downstream code.
 
+// No `unsafe` anywhere in this crate — enforce it so a future dependency
+// bump or refactor can't silently introduce it (free trust signal).
+#![forbid(unsafe_code)]
+
+// NOTE (review item #44): `#![warn(missing_docs)]` is intentionally not
+// enabled yet. The crate documents its modules and functions thoroughly,
+// but ~280 public struct fields / enum variants are still undocumented,
+// so the lint would emit a wall of warnings (and fail a `clippy -D
+// warnings` CI gate). Document those fields first, then flip this on.
+
 pub mod client;
 pub mod error;
 pub mod events;
@@ -22,7 +32,7 @@ pub mod consts;
 
 pub mod fingerprint;
 
-pub use client::{Command, OpenRgbClient, ProtocolStream};
+pub use client::{Client, Command, ProtocolStream};
 pub use error::{Error, ProtocolError};
 pub use events::{signal_reason, AckStatus, Event};
 pub use fingerprint::{DeviceChanges, DeviceFingerprint};

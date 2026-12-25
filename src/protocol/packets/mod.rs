@@ -1,3 +1,10 @@
+//! Wire-format payloads for individual OpenRGB v6 packets.
+//!
+//! Each submodule covers one group of packet IDs (LED updates, mode control,
+//! zone configuration, profiles, plugins, settings, device info). Types here
+//! implement `parse` (from [`ByteReader`](crate::protocol::ByteReader)) and
+//! `serialize` (to [`ByteWriter`](crate::protocol::ByteWriter)) helpers.
+
 pub mod configure;
 pub mod configure_zone;
 pub mod controller;

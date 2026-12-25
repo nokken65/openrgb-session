@@ -1,8 +1,16 @@
+//! Fire-and-forget command batches for
+//! [`Client::execute`](crate::Client::execute).
+//!
+//! Serialize multiple LED updates into a single TCP write — the low-latency
+//! path for animations.
+//!
+//! # Example
+//!
 //! ```no_run
 //! # async fn example() -> Result<(), openrgb_rs_helper::Error> {
-//! use openrgb_rs_helper::{Color, Command, DeviceId, OpenRgbClient};
+//! use openrgb_rs_helper::{Color, Command, DeviceId, Client};
 //!
-//! let mut client = OpenRgbClient::connect("127.0.0.1:6742").await?;
+//! let mut client = Client::connect("127.0.0.1:6742").await?;
 //! let ids = client.device_ids().to_vec();
 //! let colors = vec![Color::new(255, 0, 0); 10];
 //!
@@ -17,8 +25,9 @@
 //!     .await?;
 //! # Ok(())
 //! # }
-//! ``````
+//! ```
 
+use crate::error::Error;
 use crate::protocol::{
     packets::{UpdateSingleLed, UpdateZoneLeds},
     ByteWriter, Color, DeviceId, Header, PacketId,
@@ -28,10 +37,9 @@ use crate::protocol::{
 ///
 /// Every op in the batch is serialized into the output buffer in order and
 /// sent without waiting for any reply. Do **not** put `request`-style
-/// operations here — for those, call [`AsyncOpenRgbClient::get_controller_data`]
-/// (or the sync equivalent) directly.
-///
-/// [`AsyncOpenRgbClient::get_controller_data`]: crate::AsyncOpenRgbClient::get_controller_data
+/// operations here — for those, call
+/// [`Client::get_controller_data`](crate::Client::get_controller_data)
+/// directly.
 #[derive(Debug, Default)]
 pub struct Command {
     ops: Vec<CommandOp>,
@@ -46,7 +54,7 @@ enum CommandOp {
     },
     ZoneLeds {
         device: DeviceId,
-        zone_idx: u32,
+        zone_idx: i32,
         colors: Vec<Color>,
     },
     SingleLed {
@@ -99,11 +107,12 @@ impl Command {
 
     /// Serialize the whole batch into `buf`.
     ///
-    /// Cannot fail: all field writes go to a `Vec<u8>` with no length limits
-    /// that could be exceeded (color count is bounded by `colors.len()` which
-    /// is a `usize` — already fits the `u32` wire field for any realistic
-    /// controller).
-    pub(crate) fn write_into(&self, buf: &mut Vec<u8>) {
+    /// Returns [`Error`] if any op's payload exceeds its wire counter (e.g.
+    /// more than `u16::MAX` colors, or a negative `zone_idx`) — the same
+    /// validation [`Client::set_leds`](crate::Client::set_leds)
+    /// applies, so the two paths can't diverge. On error `buf` may be
+    /// partially written; callers should discard it.
+    pub(crate) fn write_into(&self, buf: &mut Vec<u8>) -> Result<(), Error> {
         // Rough estimate: 12 bytes header per op + 4 bytes count + 4 bytes
         // per color. Avoids repeated reallocs for typical batches.
         let capacity_hint = self
@@ -126,7 +135,7 @@ impl Command {
                 }
                 CommandOp::Leds { device, colors } => {
                     let mut w = ByteWriter::new();
-                    crate::protocol::UpdateLeds::serialize_colors(colors, &mut w).unwrap();
+                    crate::protocol::UpdateLeds::serialize_colors(colors, &mut w)?;
                     let payload = w.into_bytes();
                     let header = Header::new(PacketId::UpdateLeds, *device, payload.len() as u32);
                     buf.extend_from_slice(&header.serialize());
@@ -138,7 +147,7 @@ impl Command {
                     colors,
                 } => {
                     let mut w = ByteWriter::new();
-                    UpdateZoneLeds::serialize(*zone_idx, colors, &mut w).unwrap();
+                    UpdateZoneLeds::serialize(*zone_idx, colors, &mut w)?;
                     let payload = w.into_bytes();
                     let header =
                         Header::new(PacketId::UpdateZoneLeds, *device, payload.len() as u32);
@@ -160,10 +169,15 @@ impl Command {
                 }
             }
         }
+        Ok(())
     }
 
     /// Append an `UpdateZoneLeds` — updates only one zone.
-    pub fn set_zone_leds(mut self, device: DeviceId, zone_idx: u32, colors: &[Color]) -> Self {
+    ///
+    /// `zone_idx` is signed to match the rest of the zone-addressed API
+    /// (see [`Client::set_zone_leds`](crate::Client::set_zone_leds));
+    /// a negative index is rejected when the batch is serialized.
+    pub fn set_zone_leds(mut self, device: DeviceId, zone_idx: i32, colors: &[Color]) -> Self {
         self.ops.push(CommandOp::ZoneLeds {
             device,
             zone_idx,
@@ -190,7 +204,7 @@ mod tests {
     #[test]
     fn empty_command_produces_no_bytes() {
         let mut buf = Vec::new();
-        Command::new().write_into(&mut buf);
+        Command::new().write_into(&mut buf).unwrap();
         assert!(buf.is_empty());
         assert!(Command::new().is_empty());
     }
@@ -200,7 +214,8 @@ mod tests {
         let mut buf = Vec::new();
         Command::new()
             .set_custom_mode(DeviceId(7))
-            .write_into(&mut buf);
+            .write_into(&mut buf)
+            .unwrap();
         assert_eq!(buf.len(), 16);
 
         let h = Header::parse(&buf).unwrap();
@@ -216,7 +231,8 @@ mod tests {
         Command::new()
             .set_custom_mode(DeviceId(1))
             .set_leds(DeviceId(1), &colors)
-            .write_into(&mut buf);
+            .write_into(&mut buf)
+            .unwrap();
 
         // CustomMode: 16
         // UpdateLeds:    16 (hdr) + 14 (payload: 4 + 2 + 8) = 30
@@ -243,7 +259,8 @@ mod tests {
             .set_leds(DeviceId(1), &colors)
             .set_custom_mode(DeviceId(2))
             .set_leds(DeviceId(2), &colors)
-            .write_into(&mut buf);
+            .write_into(&mut buf)
+            .unwrap();
 
         // Per device: 16 (custom mode) + 16 (hdr) + 10 (payload: 4 + 2 + 4) = 42
         // 2 devices = 84
@@ -270,7 +287,8 @@ mod tests {
         let mut buf = Vec::new();
         Command::new()
             .set_zone_leds(DeviceId(1), 2, &colors)
-            .write_into(&mut buf);
+            .write_into(&mut buf)
+            .unwrap();
 
         // hdr(16) + data_size(4) + zone_idx(4) + count(2) + 1*4 = 30
         assert_eq!(buf.len(), 30);
@@ -286,7 +304,8 @@ mod tests {
         let mut buf = Vec::new();
         Command::new()
             .set_led(DeviceId(1), 7, Color::new(255, 0, 0))
-            .write_into(&mut buf);
+            .write_into(&mut buf)
+            .unwrap();
 
         // hdr(16) + led_idx(4) + color(4) = 24
         assert_eq!(buf.len(), 24);

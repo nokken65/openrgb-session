@@ -1,28 +1,32 @@
-// Byte-level reader for protocol payloads.
-// All integers are little-endian, matching the OpenRGB wire format.
+//! Byte-level reader for protocol payloads.
+//!
+//! All integers are little-endian, matching the OpenRGB wire format.
 
 use super::Color;
 use crate::error::ProtocolError;
 
 /// A cursor over a byte slice that yields protocol primitives.
 ///
-/// Slices returned by [`take`](Self::take) have the lifetime of the underlying
-/// buffer, not of `&mut self`, so the reader can keep advancing while callers
-/// hold onto parsed data.
+/// Slices returned by the internal `take` helper have the lifetime of the
+/// underlying buffer, not of `&mut self`, so the reader can keep advancing
+/// while callers hold onto parsed data.
 pub struct ByteReader<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl<'a> ByteReader<'a> {
+    /// Create a reader positioned at the start of `buf`.
     pub fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
+    /// Number of bytes left to read.
     pub fn remaining(&self) -> usize {
         self.buf.len() - self.pos
     }
 
+    /// Whether the reader has consumed the whole buffer.
     pub fn is_empty(&self) -> bool {
         self.remaining() == 0
     }
@@ -40,20 +44,24 @@ impl<'a> ByteReader<'a> {
         Ok(slice)
     }
 
+    /// Read one unsigned byte.
     pub fn read_u8(&mut self) -> Result<u8, ProtocolError> {
         Ok(self.take(1)?[0])
     }
 
+    /// Read a little-endian `u16`.
     pub fn read_u16(&mut self) -> Result<u16, ProtocolError> {
         let b = self.take(2)?;
         Ok(u16::from_le_bytes([b[0], b[1]]))
     }
 
+    /// Read a little-endian `u32`.
     pub fn read_u32(&mut self) -> Result<u32, ProtocolError> {
         let b = self.take(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    /// Read a boolean byte; errors on any value other than 0 or 1.
     pub fn read_bool(&mut self) -> Result<bool, ProtocolError> {
         match self.read_u8()? {
             0 => Ok(false),
@@ -62,7 +70,7 @@ impl<'a> ByteReader<'a> {
         }
     }
 
-    // Read a `u16`-length-prefixed UTF-8 string.
+    /// Read a `u16`-length-prefixed UTF-8 string.
     pub fn read_string(&mut self) -> Result<String, ProtocolError> {
         let len = self.read_u16()? as usize;
         let bytes = self.take(len)?;
@@ -77,18 +85,21 @@ impl<'a> ByteReader<'a> {
     }
 
     /// Read `count` 4-byte `RGBColor` entries (`[r, g, b, 0]`).
+    ///
+    /// The trailing padding byte is ignored; packing is delegated to
+    /// [`Color::from_u32`] so reader and writer can't drift apart.
     pub fn read_colors(&mut self, count: usize) -> Result<Vec<Color>, ProtocolError> {
-        let mut colors = Vec::with_capacity(count);
+        // Cap the pre-allocation by what the buffer can actually hold
+        // (4 bytes per color) so a malicious count can't OOM us.
+        let capacity = count.min(self.remaining() / 4);
+        let mut colors = Vec::with_capacity(capacity);
         for _ in 0..count {
-            let r = self.read_u8()?;
-            let g = self.read_u8()?;
-            let b = self.read_u8()?;
-            let _padding = self.read_u8()?;
-            colors.push(Color { r, g, b });
+            colors.push(Color::from_u32(self.read_u32()?));
         }
         Ok(colors)
     }
 
+    /// Read a little-endian `i32`.
     pub fn read_i32(&mut self) -> Result<i32, ProtocolError> {
         let b = self.take(4)?;
         Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -100,12 +111,7 @@ impl<'a> ByteReader<'a> {
     /// When serialized little-endian, wire bytes are `[r, g, b, 0]`, which
     /// matches `read_colors`.
     pub fn read_u32_color(&mut self) -> Result<Color, ProtocolError> {
-        let v = self.read_u32()?;
-        Ok(Color {
-            r: (v & 0xFF) as u8,
-            g: ((v >> 8) & 0xFF) as u8,
-            b: ((v >> 16) & 0xFF) as u8,
-        })
+        Ok(Color::from_u32(self.read_u32()?))
     }
 
     /// Read a `u32`-length-prefixed UTF-8 string (null-terminated, length includes null).

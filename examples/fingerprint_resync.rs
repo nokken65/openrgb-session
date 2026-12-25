@@ -15,7 +15,7 @@
 
 use std::time::Duration;
 
-use openrgb_rs_helper::{DeviceChanges, DeviceFingerprint, Event, OpenRgbClient};
+use openrgb_rs_helper::{Client, DeviceChanges, Event};
 
 #[tokio::main]
 async fn main() -> Result<(), openrgb_rs_helper::Error> {
@@ -23,7 +23,7 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:6742".to_string());
 
-    let mut client = OpenRgbClient::connect(&addr).await?;
+    let mut client = Client::connect(&addr).await?;
     client.sync_controllers().await?;
 
     println!("initial fingerprint map:");
@@ -140,6 +140,3 @@ fn print_changes(changes: &DeviceChanges) {
         }
     }
 }
-
-#[allow(dead_code)]
-fn _unused(_: DeviceFingerprint) {}

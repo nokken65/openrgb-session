@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use openrgb_rs_helper::consts::server_flag;
-use openrgb_rs_helper::{Color, Command, ControllerData, DeviceId, Event, OpenRgbClient};
+use openrgb_rs_helper::{Client, Color, Command, ControllerData, DeviceId, Event};
 use tokio::sync::Mutex;
 
 // ── Test harness helpers ────────────────────────────────────────────────
@@ -33,8 +33,8 @@ fn addr() -> String {
     std::env::var("OPENRGB_ADDR").unwrap_or_else(|_| "127.0.0.1:6742".to_string())
 }
 
-async fn connect() -> OpenRgbClient {
-    OpenRgbClient::connect(addr()).await.unwrap_or_else(|e| {
+async fn connect() -> Client {
+    Client::connect(addr()).await.unwrap_or_else(|e| {
         panic!(
             "failed to connect to OpenRGB at {}: {e}\n\
              Is `openrgb --server` running?",
@@ -44,7 +44,7 @@ async fn connect() -> OpenRgbClient {
 }
 
 /// Fetch all controllers and return cloned data for convenience.
-async fn synced_devices(client: &mut OpenRgbClient) -> Vec<(DeviceId, ControllerData)> {
+async fn synced_devices(client: &mut Client) -> Vec<(DeviceId, ControllerData)> {
     client.sync_controllers().await.expect("sync_controllers");
     client
         .cached_all()
@@ -53,7 +53,7 @@ async fn synced_devices(client: &mut OpenRgbClient) -> Vec<(DeviceId, Controller
 }
 
 /// Restore a controller to its pre-test colors and active mode (best-effort).
-async fn restore(client: &mut OpenRgbClient, id: DeviceId, data: &ControllerData) {
+async fn restore(client: &mut Client, id: DeviceId, data: &ControllerData) {
     // Colors: only if we know the exact array length.
     if data.colors.len() == data.leds.len() && !data.leds.is_empty() {
         let _ = client.set_leds(id, &data.colors).await;
@@ -209,7 +209,7 @@ async fn live_set_zone_leds_and_single_led() {
         .iter()
         .find(|(_, d)| d.zones.iter().any(|z| z.leds_count > 0))
     {
-        let zone_idx = data.zones.iter().position(|z| z.leds_count > 0).unwrap() as u32;
+        let zone_idx = data.zones.iter().position(|z| z.leds_count > 0).unwrap() as i32;
         let count = data.zones[zone_idx as usize].leds_count as usize;
         let colors = vec![Color::BLUE; count];
 

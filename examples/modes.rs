@@ -9,7 +9,7 @@
 //!   cargo run --example modes
 
 use openrgb_rs_helper::consts::mode_flag;
-use openrgb_rs_helper::{Color, ColorMode, DeviceId, OpenRgbClient};
+use openrgb_rs_helper::{Client, Color, ColorMode, DeviceId};
 
 #[tokio::main]
 async fn main() -> Result<(), openrgb_rs_helper::Error> {
@@ -17,7 +17,7 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:6742".to_string());
 
-    let mut client = OpenRgbClient::connect(&addr).await?;
+    let mut client = Client::connect(&addr).await?;
     client.sync_controllers().await?;
 
     let devices: Vec<(DeviceId, _)> = client
@@ -75,7 +75,7 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
                 zone.leds_count
             );
             let colors = Color::gradient(Color::RED, Color::BLUE, zone.leds_count as usize);
-            client.set_zone_leds(*id, zi as u32, &colors).await?;
+            client.set_zone_leds(*id, zi as i32, &colors).await?;
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
 

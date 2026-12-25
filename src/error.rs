@@ -1,5 +1,9 @@
 //! Error hierarchy for the crate.
 
+use std::time::Duration;
+
+use crate::events::AckStatus;
+use crate::protocol::DeviceId;
 use thiserror::Error;
 
 /// Top-level error type used throughout the crate.
@@ -12,6 +16,21 @@ pub enum Error {
     /// Malformed or invalid protocol message.
     #[error("protocol error: {0}")]
     Protocol(#[from] ProtocolError),
+
+    /// An operation (connect, read, request) exceeded its deadline.
+    ///
+    /// Prefer matching on this variant instead of inspecting
+    /// [`Error::Io`] for `ErrorKind::TimedOut`.
+    #[error("operation timed out after {0:?}")]
+    Timeout(Duration),
+
+    /// The server rejected our request with a non-OK `Ack`.
+    ///
+    /// Raised immediately when the server answers an error ACK (e.g.
+    /// `ErrorInvalidId`) instead of the expected response — no need to
+    /// wait for the read timeout.
+    #[error("server rejected the request: {0:?}")]
+    ServerRejected(AckStatus),
 }
 
 /// Errors that occur while parsing or serializing wire-level messages.
@@ -20,10 +39,6 @@ pub enum ProtocolError {
     /// Buffer ended before we could read the requested number of bytes.
     #[error("unexpected end of buffer: needed {needed} bytes, got {got}")]
     UnexpectedEof { needed: usize, got: usize },
-
-    /// Packet ID does not correspond to any known v6 packet type.
-    #[error("unknown packet id: {0}")]
-    InvalidPacketId(u32),
 
     /// Claimed packet size exceeds our safety limit.
     ///
@@ -40,15 +55,11 @@ pub enum ProtocolError {
     #[error("invalid boolean value {0}, expected 0 or 1")]
     InvalidBool(u8),
 
-    /// String is too long for the u16 length prefix.
-    #[error("string too long for u16 length prefix: {0} bytes")]
-    StringTooLong(usize),
+    /// String is too long for its length prefix (`max` is the prefix limit).
+    #[error("string too long: {len} bytes (limit {max})")]
+    StringTooLong { len: usize, max: u32 },
 
-    /// Server replied with a packet ID we weren't expecting for this request.
-    #[error("unexpected packet id: expected {expected:#x}, got {got:#x}")]
-    UnexpectedPacketId { expected: u32, got: u32 },
-
-    /// Header magic was not `"ORGB"`.
+    /// Header magic was not `b"ORGB"`.
     #[error("invalid header magic: {got:?}, expected b\"ORGB\"")]
     InvalidMagic { got: [u8; 4] },
 
@@ -64,9 +75,37 @@ pub enum ProtocolError {
     #[error("invalid data_size: {0} (must be >= 4)")]
     InvalidDataSize(u32),
 
+    /// Server replied with a packet ID we weren't expecting for this request.
+    #[error("unexpected packet id: expected {expected:#x}, got {got:#x}")]
+    UnexpectedPacketId { expected: u32, got: u32 },
+
     /// Received a packet while waiting for an event, but it wasn't an event.
     #[error("received packet id {got} while waiting for an event")]
     NotAnEvent { got: u32 },
+
+    /// More items than the wire format's counter field can represent.
+    ///
+    /// Guards against silent truncation: a `u16` counter wrapping to a
+    /// small value would produce a corrupt packet with a lying `data_size`.
+    #[error("too many items: {count} (wire counter max is {max})")]
+    TooManyItems { count: usize, max: u32 },
+
+    /// Matrix map `len` field is malformed.
+    ///
+    /// The wire layout is `u32 height + u32 width + u32 positions...`, so
+    /// the length must be at least 8 and `(len - 8)` must be divisible by 4.
+    /// Anything else would make the parser eat neighbouring fields.
+    #[error("invalid matrix map: length {0} (must be >= 8 and (len - 8) divisible by 4)")]
+    InvalidMatrixMap(u16),
+
+    /// Matrix map dimensions don't match the number of positions.
+    #[error("matrix map size mismatch: {height}x{width} expects {expected} entries, got {actual}")]
+    MatrixMapSizeMismatch {
+        height: u32,
+        width: u32,
+        expected: usize,
+        actual: usize,
+    },
 
     /// Required controller capability flag isn't set.
     #[error("feature not supported by this controller: {0}")]
@@ -75,4 +114,17 @@ pub enum ProtocolError {
     /// A zone index is out of range for the controller.
     #[error("zone index {idx} out of range (controller has {count} zones)")]
     ZoneIndexOutOfRange { idx: usize, count: usize },
+
+    /// Controller data is not in the client's cache.
+    ///
+    /// This is a client-side state problem, not a server capability
+    /// problem — fetch the controller with
+    /// [`get_controller_data`](crate::Client::get_controller_data)
+    /// first.
+    #[error("controller {0:?} is not in the cache — call get_controller_data first")]
+    NotCached(DeviceId),
+
+    /// Negative zone index where the wire format carries an unsigned one.
+    #[error("invalid zone index {0}: must be >= 0 for this packet")]
+    InvalidZoneIndex(i32),
 }

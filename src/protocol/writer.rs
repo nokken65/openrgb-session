@@ -1,4 +1,6 @@
-// Byte-level writer for protocol payloads.
+//! Byte-level writer for protocol payloads.
+//!
+//! All integers are little-endian, matching the OpenRGB wire format.
 
 use super::Color;
 use crate::error::ProtocolError;
@@ -10,76 +12,103 @@ pub struct ByteWriter {
 }
 
 impl ByteWriter {
+    /// Create an empty writer.
     pub fn new() -> Self {
         Self { buf: Vec::new() }
     }
 
+    /// Create an empty writer with pre-allocated capacity.
     pub fn with_capacity(cap: usize) -> Self {
         Self {
             buf: Vec::with_capacity(cap),
         }
     }
 
+    /// Consume the writer and return the accumulated bytes.
     pub fn into_bytes(self) -> Vec<u8> {
         self.buf
     }
 
+    /// Current number of bytes written.
     pub fn len(&self) -> usize {
         self.buf.len()
     }
 
+    /// Whether nothing has been written yet.
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
     }
 
+    /// Append one unsigned byte.
     pub fn write_u8(&mut self, v: u8) {
         self.buf.push(v);
     }
 
+    /// Append a little-endian `u16`.
     pub fn write_u16(&mut self, v: u16) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
+    /// Append a little-endian `u32`.
     pub fn write_u32(&mut self, v: u32) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
+    /// Append a boolean as a single byte (0 or 1).
     pub fn write_bool(&mut self, v: bool) {
         self.write_u8(v as u8);
     }
 
-    // Write a `u16`-length-prefixed UTF-8 string.
+    /// Write a `u16`-length-prefixed UTF-8 string.
     ///
-    // Returns [`ProtocolError::StringTooLong`] if `s.len() > u16::MAX`.
+    /// Returns [`ProtocolError::StringTooLong`] if `s.len() + 1` exceeds
+    /// `u16::MAX`.
     pub fn write_string(&mut self, s: &str) -> Result<(), ProtocolError> {
         let len = s.len();
         let total = len + 1; // include null terminator
-        let total_u16 = u16::try_from(total).map_err(|_| ProtocolError::StringTooLong(len))?;
+        let total_u16 = u16::try_from(total).map_err(|_| ProtocolError::StringTooLong {
+            len,
+            max: u16::MAX as u32,
+        })?;
         self.write_u16(total_u16);
         self.buf.extend_from_slice(s.as_bytes());
         self.buf.push(0);
         Ok(())
     }
 
-    // Write `colors` as 4-byte `RGBColor` entries (`[r, g, b, 0]`).
+    /// Write `colors` as 4-byte `RGBColor` entries (`[r, g, b, 0]`).
+    ///
+    /// Delegates the packing to [`Color::to_u32`] so the wire layout and
+    /// the `u32 = 0x00BBGGRR` format can never drift apart.
     pub fn write_colors(&mut self, colors: &[Color]) {
         self.buf.reserve(colors.len() * 4);
         for c in colors {
-            self.write_u8(c.r);
-            self.write_u8(c.g);
-            self.write_u8(c.b);
-            self.write_u8(0); // padding
+            self.buf.extend_from_slice(&c.to_u32().to_le_bytes());
         }
     }
 
+    /// Append a little-endian `i32`.
     pub fn write_i32(&mut self, v: i32) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
-    // Write a single color packed as `u32 = 0x00BBGGRR` (OpenRGB RGBColor format).
+    /// Append an item count as a `u16` wire counter.
+    ///
+    /// Returns [`ProtocolError::TooManyItems`] instead of silently
+    /// truncating — a wrapped counter would produce a corrupt packet
+    /// whose `data_size` lies.
+    pub fn write_u16_count(&mut self, v: usize) -> Result<(), ProtocolError> {
+        let v = u16::try_from(v).map_err(|_| ProtocolError::TooManyItems {
+            count: v,
+            max: u16::MAX as u32,
+        })?;
+        self.write_u16(v);
+        Ok(())
+    }
+
+    /// Write a single color packed as `u32 = 0x00BBGGRR` (OpenRGB RGBColor format).
     pub fn write_u32_color(&mut self, c: Color) {
-        let v = (c.r as u32) | ((c.g as u32) << 8) | ((c.b as u32) << 16);
-        self.write_u32(v);
+        self.write_u32(c.to_u32());
     }
 
     /// Append raw bytes to the buffer.
@@ -89,8 +118,10 @@ impl ByteWriter {
 
     /// Write a `u32`-length-prefixed UTF-8 string (null-terminated, length includes null).
     pub fn write_string_u32(&mut self, s: &str) -> Result<(), ProtocolError> {
-        let total = s.len() + 1;
-        let total_u32 = u32::try_from(total).map_err(|_| ProtocolError::StringTooLong(s.len()))?;
+        let len = s.len();
+        let total = len + 1;
+        let total_u32 = u32::try_from(total)
+            .map_err(|_| ProtocolError::StringTooLong { len, max: u32::MAX })?;
         self.write_u32(total_u32);
         self.buf.extend_from_slice(s.as_bytes());
         self.buf.push(0);
@@ -124,8 +155,19 @@ mod tests {
         let huge = "a".repeat(u16::MAX as usize + 1);
         assert!(matches!(
             w.write_string(&huge).unwrap_err(),
-            ProtocolError::StringTooLong(_)
+            ProtocolError::StringTooLong { .. }
         ));
+    }
+
+    #[test]
+    fn write_u16_count_rejects_overflow() {
+        let mut w = ByteWriter::new();
+        assert!(matches!(
+            w.write_u16_count(u16::MAX as usize + 1).unwrap_err(),
+            ProtocolError::TooManyItems { .. }
+        ));
+        w.write_u16_count(300).unwrap();
+        assert_eq!(w.into_bytes(), 300u16.to_le_bytes());
     }
 
     #[test]

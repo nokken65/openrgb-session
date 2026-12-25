@@ -13,12 +13,14 @@ pub struct LedData {
 }
 
 impl LedData {
+    /// Parse from a `RequestControllerData` payload.
     pub fn parse(r: &mut ByteReader<'_>) -> Result<Self, ProtocolError> {
         Ok(Self {
             name: r.read_string()?,
         })
     }
 
+    /// Serialize into a writer, matching the wire field order.
     pub fn serialize(&self, w: &mut ByteWriter) -> Result<(), ProtocolError> {
         w.write_string(&self.name)?;
         Ok(())

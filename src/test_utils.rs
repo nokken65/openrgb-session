@@ -5,13 +5,13 @@
 //! # Usage
 //!
 //! ```ignore
-//! use openrgb_rs_helper::{DeviceId, OpenRgbClient, ControllerData};
+//! use openrgb_rs_helper::{DeviceId, Client, ControllerData};
 //! use openrgb_rs_helper::test_utils::MockServer;
 //!
 //! let server = MockServer::start().await?;
 //! server.state().add_device(DeviceId(1), ControllerData::mock_simple("Keyboard", 10)).await;
 //!
-//! let mut client = OpenRgbClient::connect(server.addr()).await?;
+//! let mut client = Client::connect(server.addr()).await?;
 //! assert_eq!(client.device_ids(), &[DeviceId(1)]);
 //!
 //! // Inject an event, verify client sees it:
@@ -441,7 +441,7 @@ impl ControllerData {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Event, OpenRgbClient};
+    use crate::{Client, Event};
     use std::time::Duration;
 
     #[tokio::test]
@@ -456,7 +456,7 @@ mod tests {
             .add_device(DeviceId(2), ControllerData::mock_simple("Mouse", 2))
             .await;
 
-        let mut client = OpenRgbClient::connect(server.addr()).await.unwrap();
+        let mut client = Client::connect(server.addr()).await.unwrap();
         assert_eq!(client.device_ids(), &[DeviceId(1), DeviceId(2)]);
 
         let kb = client.get_controller_data(DeviceId(1)).await.unwrap();
@@ -486,7 +486,7 @@ mod tests {
             .add_device(DeviceId(1), ControllerData::mock_simple("KB", 1))
             .await;
 
-        let mut client = OpenRgbClient::connect(server.addr()).await.unwrap();
+        let mut client = Client::connect(server.addr()).await.unwrap();
         let _ = client.poll_events(); // drain any connect-time events
 
         server.emit_device_list_updated().await.unwrap();
@@ -505,7 +505,7 @@ mod tests {
             .add_device(DeviceId(1), ControllerData::mock_simple("KB", 2))
             .await;
 
-        let mut client = OpenRgbClient::connect(server.addr()).await.unwrap();
+        let mut client = Client::connect(server.addr()).await.unwrap();
         let _ = client.poll_events();
 
         let colors = [Color::new(255, 0, 0), Color::new(0, 255, 0)];
@@ -529,7 +529,7 @@ mod tests {
             .add_device(DeviceId(1), ControllerData::mock_simple("KB", 3))
             .await;
 
-        let mut client = OpenRgbClient::connect(server.addr()).await.unwrap();
+        let mut client = Client::connect(server.addr()).await.unwrap();
         assert_eq!(client.device_ids(), &[DeviceId(1)]);
 
         server.disconnect().await;
@@ -552,7 +552,7 @@ mod tests {
             )
             .await;
 
-        let mut client = OpenRgbClient::connect(server.addr()).await.unwrap();
+        let mut client = Client::connect(server.addr()).await.unwrap();
         client.sync_controllers().await.unwrap();
 
         // Server reassigns the device ID (like after a rescan).
@@ -581,7 +581,7 @@ mod tests {
         let server = MockServer::start().await.unwrap();
         server.state().set_protocol_version(5).await;
 
-        let err = OpenRgbClient::connect(server.addr()).await.unwrap_err();
+        let err = Client::connect(server.addr()).await.unwrap_err();
         assert!(matches!(
             err,
             Error::Protocol(crate::ProtocolError::UnsupportedProtocolVersion(5))

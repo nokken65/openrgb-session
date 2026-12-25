@@ -15,16 +15,20 @@ pub struct ControllerList {
 }
 
 impl ControllerList {
+    /// Parse from a `RequestControllerCount` response payload.
     pub fn parse(bytes: &[u8]) -> Result<Self, ProtocolError> {
         let mut r = ByteReader::new(bytes);
         let count = r.read_u32()? as usize;
-        let mut device_ids = Vec::with_capacity(count);
+        // Cap the pre-allocation by the remaining buffer (4 bytes per ID)
+        // so a bogus count can't trigger a huge allocation.
+        let mut device_ids = Vec::with_capacity(count.min(r.remaining() / 4));
         for _ in 0..count {
             device_ids.push(DeviceId::new(r.read_u32()?));
         }
         Ok(Self { device_ids })
     }
 
+    /// Serialize into a writer, matching the wire field order.
     pub fn serialize(&self, w: &mut ByteWriter) -> Result<(), ProtocolError> {
         w.write_u32(self.device_ids.len() as u32);
         for id in &self.device_ids {

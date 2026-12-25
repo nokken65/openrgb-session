@@ -10,7 +10,7 @@
 use std::env;
 use std::time::Duration;
 
-use openrgb_rs_helper::{Color, OpenRgbClient};
+use openrgb_rs_helper::{Client, Color};
 
 #[tokio::main]
 async fn main() -> Result<(), openrgb_rs_helper::Error> {
@@ -19,7 +19,7 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
         .unwrap_or_else(|| "127.0.0.1:6742".to_string());
 
     println!("Connecting to {addr}...");
-    let mut client = OpenRgbClient::connect(&addr).await?;
+    let mut client = Client::connect(&addr).await?;
 
     let ids = client.device_ids().to_vec();
     println!("Found {} controller(s): {:?}", ids.len(), ids);

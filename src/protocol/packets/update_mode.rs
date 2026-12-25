@@ -17,6 +17,7 @@ use crate::protocol::ByteWriter;
 pub struct UpdateMode;
 
 impl UpdateMode {
+    /// Serialize `mode_idx` + full `ModeData` into a writer, including `data_size`.
     pub fn serialize(
         mode_idx: i32,
         mode: &ModeData,
@@ -41,6 +42,7 @@ impl UpdateMode {
 pub struct SaveMode;
 
 impl SaveMode {
+    /// Serialize `mode_idx` + full `ModeData` (same layout as [`UpdateMode`]).
     pub fn serialize(
         mode_idx: i32,
         mode: &ModeData,
@@ -62,6 +64,7 @@ impl SaveMode {
 pub struct UpdateZoneMode;
 
 impl UpdateZoneMode {
+    /// Serialize `zone_idx` + `mode_idx` + full `ModeData`, including `data_size`.
     pub fn serialize(
         zone_idx: i32,
         mode_idx: i32,

@@ -1,0 +1,270 @@
+//! Device discovery, controller-data cache, and search methods on
+//! [`Client`](super::Client).
+
+use std::collections::HashMap;
+
+use crate::error::Error;
+use crate::fingerprint::{DeviceChanges, DeviceFingerprint};
+use crate::protocol::packets::{ControllerData, ControllerList};
+use crate::protocol::{ByteReader, ByteWriter, DeviceId, Header, PacketId};
+
+use super::Client;
+
+impl Client {
+    // ── Device list ─────────────────────────────────────────────────────
+
+    /// Currently cached list of device IDs (populated on connect and by
+    /// [`refresh_device_ids`](Self::refresh_device_ids)).
+    pub fn device_ids(&self) -> &[DeviceId] {
+        &self.device_ids
+    }
+
+    /// Re-fetch the device list from the server.
+    ///
+    /// Also drops cached `ControllerData` for devices that are no longer
+    /// present.
+    pub async fn refresh_device_ids(&mut self) -> Result<(), Error> {
+        let payload = self
+            .request(PacketId::RequestControllerCount, DeviceId(0), &[])
+            .await?;
+        let list = ControllerList::parse(&payload)?;
+        self.device_ids = list.device_ids;
+        self.cache.retain(|id, _| self.device_ids.contains(id));
+        Ok(())
+    }
+
+    // ── Controller data ─────────────────────────────────────────────────
+
+    /// Fetch the full descriptor for one controller and cache it.
+    pub async fn get_controller_data(&mut self, id: DeviceId) -> Result<ControllerData, Error> {
+        let mut w = ByteWriter::new();
+        w.write_u32(6); // highest protocol version we support
+        let payload = w.into_bytes();
+        let resp = self
+            .request(PacketId::RequestControllerData, id, &payload)
+            .await?;
+        let mut r = ByteReader::new(&resp);
+        let data = ControllerData::parse(&mut r)?;
+        if !r.is_empty() {
+            // Route through the `log` facade rather than writing to stderr
+            // directly — a library must not dictate where diagnostics go.
+            // No-op when the host application installs no logger.
+            log::warn!("{} trailing bytes in ControllerData", r.remaining());
+        }
+        self.cache.insert(id, data.clone());
+        Ok(data)
+    }
+
+    /// Fetch and cache data for every device in `device_ids()`.
+    ///
+    /// After this returns, [`cached`](Self::cached) and
+    /// [`cached_all`](Self::cached_all) are fully populated. Recommended
+    /// one-time call after `connect()`.
+    pub async fn sync_controllers(&mut self) -> Result<(), Error> {
+        let ids: Vec<DeviceId> = self.device_ids.clone();
+        for id in ids {
+            self.get_controller_data(id).await?;
+        }
+        Ok(())
+    }
+
+    /// Borrow a cached `ControllerData` (populated by
+    /// [`get_controller_data`](Self::get_controller_data) or
+    /// [`sync_controllers`](Self::sync_controllers)).
+    pub fn cached(&self, id: DeviceId) -> Option<&ControllerData> {
+        self.cache.get(&id)
+    }
+
+    /// Iterate over all cached controllers.
+    pub fn cached_all(&self) -> impl Iterator<Item = (DeviceId, &ControllerData)> + '_ {
+        self.cache.iter().map(|(id, data)| (*id, data))
+    }
+
+    // ── Search ──────────────────────────────────────────────────────────
+
+    /// Find a controller by exact name (case-insensitive).
+    ///
+    /// Populates the cache on demand if the target isn't already there.
+    pub async fn find_by_name(&mut self, name: &str) -> Result<Option<DeviceId>, Error> {
+        if let Some(id) = self.search_cache_by_name(name) {
+            return Ok(Some(id));
+        }
+        if self.cache.len() < self.device_ids.len() {
+            self.sync_controllers().await?;
+        }
+        Ok(self.search_cache_by_name(name))
+    }
+
+    /// Find a controller whose name contains the given substring
+    /// (case-insensitive).
+    pub async fn find_by_name_contains(
+        &mut self,
+        substring: &str,
+    ) -> Result<Option<DeviceId>, Error> {
+        let lower = substring.to_ascii_lowercase();
+        if let Some(id) = self
+            .cache
+            .iter()
+            .find(|(_, d)| d.name.to_ascii_lowercase().contains(&lower))
+            .map(|(id, _)| *id)
+        {
+            return Ok(Some(id));
+        }
+        if self.cache.len() < self.device_ids.len() {
+            self.sync_controllers().await?;
+        }
+        Ok(self
+            .cache
+            .iter()
+            .find(|(_, d)| d.name.to_ascii_lowercase().contains(&lower))
+            .map(|(id, _)| *id))
+    }
+
+    /// Find a controller by exact serial number.
+    pub async fn find_by_serial(&mut self, serial: &str) -> Result<Option<DeviceId>, Error> {
+        if let Some(id) = self
+            .cache
+            .iter()
+            .find(|(_, d)| d.serial == serial)
+            .map(|(id, _)| *id)
+        {
+            return Ok(Some(id));
+        }
+        if self.cache.len() < self.device_ids.len() {
+            self.sync_controllers().await?;
+        }
+        Ok(self
+            .cache
+            .iter()
+            .find(|(_, d)| d.serial == serial)
+            .map(|(id, _)| *id))
+    }
+
+    /// Find all controllers of the given device type.
+    ///
+    /// Device types per RGBController API: `0=Motherboard`, `1=DRAM`,
+    /// `2=GPU`, `3=Cooler`, `4=LED Strip`, `5=Keyboard`, `6=Mouse`,
+    /// `7=Mousemat`, `8=Headset`, `9=Headset Stand`, `10=Gamepad`,
+    /// `11=Light`, `12=Speaker`, `13=Virtual`, `14=Storage`, `15=Case`,
+    /// `16=Microphone`, `17=Accessory`, `18=Keypad`, `19=Laptop`,
+    /// `20=Monitor`, `21=Unknown`.
+    pub async fn find_by_type(&mut self, device_type: i32) -> Result<Vec<DeviceId>, Error> {
+        if self.cache.len() < self.device_ids.len() {
+            self.sync_controllers().await?;
+        }
+        Ok(self
+            .cache
+            .iter()
+            .filter(|(_, d)| d.device_type == device_type)
+            .map(|(id, _)| *id)
+            .collect())
+    }
+
+    fn search_cache_by_name(&self, name: &str) -> Option<DeviceId> {
+        self.cache
+            .iter()
+            .find(|(_, d)| d.name.eq_ignore_ascii_case(name))
+            .map(|(id, _)| *id)
+    }
+
+    // ── Fingerprints & resync ──────────────────────────────────────────
+
+    /// Look up a controller by its stable fingerprint.
+    ///
+    /// Only searches the cache — does not fetch. Populate the cache
+    /// first with `sync_controllers()` / `get_controller_data()`.
+    pub fn find_by_fingerprint(&self, fp: &str) -> Option<DeviceId> {
+        self.cache
+            .iter()
+            .find(|(_, data)| data.fingerprint().as_str() == fp)
+            .map(|(id, _)| *id)
+    }
+
+    /// Re-fetch the device list and all controller data, returning a diff
+    /// keyed by stable [`DeviceFingerprint`] (not `DeviceId`).
+    ///
+    /// **Atomic on error:** if any request fails, the cache is left
+    /// untouched (the old snapshot stays usable).
+    ///
+    /// **Does not wait for a rescan to finish.** If you triggered
+    /// `rescan_devices()`, wait for `Event::DetectionComplete` (or
+    /// `DeviceListUpdated` after it settles) before calling this —
+    /// otherwise you'll diff against a half-populated list.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use openrgb_rs_helper::*;
+    /// # async fn demo(client: &mut Client) -> Result<(), Error> {
+    /// let changes = client.resync_devices().await?;
+    /// for (fp, old, new) in &changes.id_changed {
+    ///     println!("{fp}: {old:?} -> {new:?}");
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn resync_devices(&mut self) -> Result<DeviceChanges, Error> {
+        // Snapshot before — keyed by fingerprint.
+        let before: HashMap<DeviceFingerprint, DeviceId> = self
+            .cache
+            .iter()
+            .map(|(id, data)| (data.fingerprint(), *id))
+            .collect();
+
+        // Fetch fresh list.
+        let list_payload = self
+            .request(PacketId::RequestControllerCount, DeviceId(0), &[])
+            .await?;
+        let list = ControllerList::parse(&list_payload)?;
+
+        // Fetch all controller data into a fresh map (no mutation of
+        // `self.cache` until all fetches succeed).
+        let mut new_cache: HashMap<DeviceId, ControllerData> =
+            HashMap::with_capacity(list.device_ids.len());
+        for &id in &list.device_ids {
+            let mut w = ByteWriter::new();
+            w.write_u32(6);
+            let payload = w.into_bytes();
+            let resp = self
+                .request(PacketId::RequestControllerData, id, &payload)
+                .await?;
+            let mut r = ByteReader::new(&resp);
+            let data = ControllerData::parse(&mut r)?;
+            new_cache.insert(id, data);
+        }
+
+        // Commit both atomically.
+        self.device_ids = list.device_ids;
+        self.cache = new_cache;
+
+        // Diff.
+        let after: HashMap<DeviceFingerprint, DeviceId> = self
+            .cache
+            .iter()
+            .map(|(id, data)| (data.fingerprint(), *id))
+            .collect();
+
+        let mut changes = DeviceChanges::default();
+        for (fp, new_id) in &after {
+            match before.get(fp) {
+                Some(old_id) if old_id == new_id => changes.unchanged.push(fp.clone()),
+                Some(old_id) => changes.id_changed.push((fp.clone(), *old_id, *new_id)),
+                None => changes.added.push(fp.clone()),
+            }
+        }
+        for fp in before.keys() {
+            if !after.contains_key(fp) {
+                changes.removed.push(fp.clone());
+            }
+        }
+        Ok(changes)
+    }
+
+    // ── Rescan ──────────────────────────────────────────────────────────
+
+    /// Ask the server to rescan devices.
+    pub async fn rescan_devices(&mut self) -> Result<(), Error> {
+        let header = Header::new(PacketId::RequestRescanDevices, DeviceId(0), 0);
+        self.stream.send(&header, &[]).await
+    }
+}

@@ -1,0 +1,312 @@
+//! Device- and zone-configuration methods on [`Client`](super::Client).
+
+use crate::consts::{controller_flag, zone_flag};
+use crate::error::{Error, ProtocolError};
+use crate::protocol::packets::{configure, configure_zone, ZoneData, ZoneSegment};
+use crate::protocol::{ByteWriter, DeviceId, Header, PacketId};
+
+use super::Client;
+
+impl Client {
+    // ── Device configuration ────────────────────────────────────────────
+
+    /// Hide or unhide a controller.
+    ///
+    /// Hidden controllers stay addressable by `DeviceId` but are filtered
+    /// out of OpenRGB GUI. Sets/clears [`controller_flag::HIDDEN`].
+    ///
+    /// Optimistically updates the cache; the server also sends a
+    /// `SignalUpdate` with reason [`HIDDEN`](crate::signal_reason::HIDDEN)
+    /// or [`UNHIDDEN`](crate::signal_reason::UNHIDDEN).
+    pub async fn set_hidden(&mut self, id: DeviceId, hidden: bool) -> Result<(), Error> {
+        let mut w = ByteWriter::new();
+        configure::serialize_set_hidden(hidden, &mut w);
+        let payload = w.into_bytes();
+        let header = Header::new(PacketId::SetHidden, id, payload.len() as u32);
+        self.stream.send(&header, &payload).await?;
+
+        if let Some(cached) = self.cache.get_mut(&id) {
+            if hidden {
+                cached.flags |= controller_flag::HIDDEN;
+            } else {
+                cached.flags &= !controller_flag::HIDDEN;
+            }
+        }
+        Ok(())
+    }
+
+    /// Configure a controller's display name and flags.
+    ///
+    /// Requires [`controller_flag::MANUALLY_CONFIGURABLE_NAME`] to be set on
+    /// the controller. If the controller isn't in the cache, it's fetched
+    /// automatically.
+    ///
+    /// `new_flags` is the **complete** new flags word — to change only the
+    /// name, pass `client.cached(id).unwrap().flags`. After this call, the
+    /// server sets [`controller_flag::MANUALLY_CONFIGURED_NAME`] and uses
+    /// `display_name` instead of `name` in GUI output.
+    pub async fn configure_device(
+        &mut self,
+        id: DeviceId,
+        new_flags: u32,
+        display_name: &str,
+    ) -> Result<(), Error> {
+        if !self.cache.contains_key(&id) {
+            self.get_controller_data(id).await?;
+        }
+        let flags = self.cache[&id].flags;
+        if flags & controller_flag::MANUALLY_CONFIGURABLE_NAME == 0 {
+            return Err(Error::Protocol(ProtocolError::FeatureNotSupported(
+                "controller_flag::MANUALLY_CONFIGURABLE_NAME",
+            )));
+        }
+
+        let mut w = ByteWriter::new();
+        configure::serialize_configure_device(new_flags, display_name, &mut w)?;
+        let payload = w.into_bytes();
+        let header = Header::new(PacketId::ConfigureDevice, id, payload.len() as u32);
+        self.stream.send(&header, &payload).await?;
+
+        if let Some(cached) = self.cache.get_mut(&id) {
+            cached.flags = new_flags | controller_flag::MANUALLY_CONFIGURED_NAME;
+            cached.display_name = display_name.to_string();
+        }
+        Ok(())
+    }
+
+    /// Send a device-specific configuration JSON to the server.
+    ///
+    /// Requires [`controller_flag::MANUALLY_CONFIGURABLE_DEVICE_SPECIFIC`] —
+    /// checked against the cache (fetches if not cached).
+    ///
+    /// The JSON schema is device-specific and provided by the server in
+    /// [`ControllerData::configuration`](crate::ControllerData::configuration).
+    pub async fn set_device_specific_configuration(
+        &mut self,
+        id: DeviceId,
+        json: &str,
+    ) -> Result<(), Error> {
+        if !self.cache.contains_key(&id) {
+            self.get_controller_data(id).await?;
+        }
+        let flags = self.cache[&id].flags;
+        if flags & controller_flag::MANUALLY_CONFIGURABLE_DEVICE_SPECIFIC == 0 {
+            return Err(Error::Protocol(ProtocolError::FeatureNotSupported(
+                "controller_flag::MANUALLY_CONFIGURABLE_DEVICE_SPECIFIC",
+            )));
+        }
+
+        let mut w = ByteWriter::new();
+        configure::serialize_device_specific_configuration(json, &mut w);
+        let payload = w.into_bytes();
+        let header = Header::new(
+            PacketId::SetDeviceSpecificConfiguration,
+            id,
+            payload.len() as u32,
+        );
+        self.stream.send(&header, &payload).await?;
+
+        if let Some(cached) = self.cache.get_mut(&id) {
+            cached.flags |= controller_flag::MANUALLY_CONFIGURED_DEVICE_SPECIFIC;
+            cached.configuration = json.to_string();
+        }
+        Ok(())
+    }
+
+    /// Send a device-specific configuration JSON for one zone.
+    ///
+    /// Requires [`controller_flag::MANUALLY_CONFIGURABLE_DEVICE_SPECIFIC`] on
+    /// the controller. `zone_idx` is the index into
+    /// [`ControllerData::zones`](crate::ControllerData::zones).
+    pub async fn set_device_specific_zone_configuration(
+        &mut self,
+        id: DeviceId,
+        zone_idx: i32,
+        json: &str,
+    ) -> Result<(), Error> {
+        if !self.cache.contains_key(&id) {
+            self.get_controller_data(id).await?;
+        }
+        let flags = self.cache[&id].flags;
+        if flags & controller_flag::MANUALLY_CONFIGURABLE_DEVICE_SPECIFIC == 0 {
+            return Err(Error::Protocol(ProtocolError::FeatureNotSupported(
+                "controller_flag::MANUALLY_CONFIGURABLE_DEVICE_SPECIFIC",
+            )));
+        }
+
+        let mut w = ByteWriter::new();
+        configure::serialize_device_specific_zone_configuration(zone_idx, json, &mut w)?;
+        let payload = w.into_bytes();
+        let header = Header::new(
+            PacketId::SetDeviceSpecificZoneConfiguration,
+            id,
+            payload.len() as u32,
+        );
+        self.stream.send(&header, &payload).await?;
+        Ok(())
+    }
+
+    // ── Zone geometry ───────────────────────────────────────────────────
+
+    /// Resize a zone's LED count.
+    ///
+    /// Requires `zone_flag::MANUALLY_CONFIGURABLE_SIZE` (or
+    /// `MANUALLY_CONFIGURABLE_SIZE_EFFECTS_ONLY`) on the zone. The controller
+    /// is fetched into cache on demand if not present.
+    pub async fn resize_zone(
+        &mut self,
+        id: DeviceId,
+        zone_idx: u32,
+        new_size: u32,
+    ) -> Result<(), Error> {
+        if !self.cache.contains_key(&id) {
+            self.get_controller_data(id).await?;
+        }
+        let flags = self.zone_flags(id, zone_idx)?;
+        let configurable = zone_flag::MANUALLY_CONFIGURABLE_SIZE
+            | zone_flag::MANUALLY_CONFIGURABLE_SIZE_EFFECTS_ONLY;
+        if flags & configurable == 0 {
+            return Err(Error::Protocol(ProtocolError::FeatureNotSupported(
+                "zone_flag::MANUALLY_CONFIGURABLE_SIZE",
+            )));
+        }
+
+        let mut w = ByteWriter::new();
+        configure_zone::serialize_resize_zone(zone_idx, new_size, &mut w);
+        let payload = w.into_bytes();
+        let header = Header::new(PacketId::ResizeZone, id, payload.len() as u32);
+        self.stream.send(&header, &payload).await?;
+
+        if let Some(cached) = self.cache.get_mut(&id) {
+            if let Some(zone) = cached.zones.get_mut(zone_idx as usize) {
+                zone.leds_count = new_size;
+                zone.flags |= zone_flag::MANUALLY_CONFIGURED_SIZE;
+            }
+        }
+        Ok(())
+    }
+
+    /// Clear all segments from a zone.
+    ///
+    /// Requires `zone_flag::MANUALLY_CONFIGURABLE_SEGMENTS` on the zone.
+    pub async fn clear_segments(&mut self, id: DeviceId, zone_idx: u32) -> Result<(), Error> {
+        if !self.cache.contains_key(&id) {
+            self.get_controller_data(id).await?;
+        }
+        let flags = self.zone_flags(id, zone_idx)?;
+        if flags & zone_flag::MANUALLY_CONFIGURABLE_SEGMENTS == 0 {
+            return Err(Error::Protocol(ProtocolError::FeatureNotSupported(
+                "zone_flag::MANUALLY_CONFIGURABLE_SEGMENTS",
+            )));
+        }
+
+        let mut w = ByteWriter::new();
+        configure_zone::serialize_clear_segments(zone_idx, &mut w);
+        let payload = w.into_bytes();
+        let header = Header::new(PacketId::ClearSegments, id, payload.len() as u32);
+        self.stream.send(&header, &payload).await?;
+
+        if let Some(cached) = self.cache.get_mut(&id) {
+            if let Some(zone) = cached.zones.get_mut(zone_idx as usize) {
+                zone.segments.clear();
+                zone.flags &= !zone_flag::MANUALLY_CONFIGURED_SEGMENTS;
+            }
+        }
+        Ok(())
+    }
+
+    /// Append a segment to a zone.
+    ///
+    /// Requires `zone_flag::MANUALLY_CONFIGURABLE_SEGMENTS` on the zone.
+    pub async fn add_segment(
+        &mut self,
+        id: DeviceId,
+        zone_idx: u32,
+        segment: &ZoneSegment,
+    ) -> Result<(), Error> {
+        if !self.cache.contains_key(&id) {
+            self.get_controller_data(id).await?;
+        }
+        let flags = self.zone_flags(id, zone_idx)?;
+        if flags & zone_flag::MANUALLY_CONFIGURABLE_SEGMENTS == 0 {
+            return Err(Error::Protocol(ProtocolError::FeatureNotSupported(
+                "zone_flag::MANUALLY_CONFIGURABLE_SEGMENTS",
+            )));
+        }
+
+        let mut w = ByteWriter::new();
+        configure_zone::serialize_add_segment(zone_idx, segment, &mut w)?;
+        let payload = w.into_bytes();
+        let header = Header::new(PacketId::AddSegment, id, payload.len() as u32);
+        self.stream.send(&header, &payload).await?;
+
+        if let Some(cached) = self.cache.get_mut(&id) {
+            if let Some(zone) = cached.zones.get_mut(zone_idx as usize) {
+                zone.segments.push(segment.clone());
+                zone.flags |= zone_flag::MANUALLY_CONFIGURED_SEGMENTS;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace a zone's configuration.
+    ///
+    /// `zone` is the complete new zone descriptor. The server decides which
+    /// properties to update based on the `MANUALLY_CONFIGURED_*` flags in
+    /// `zone.flags` — set those flags to mark what you're changing.
+    ///
+    /// Requires at least one `MANUALLY_CONFIGURABLE_*` flag on the current
+    /// zone; returns `FeatureNotSupported` if none is set.
+    pub async fn configure_zone(
+        &mut self,
+        id: DeviceId,
+        zone_idx: u32,
+        zone: &ZoneData,
+    ) -> Result<(), Error> {
+        if !self.cache.contains_key(&id) {
+            self.get_controller_data(id).await?;
+        }
+        let flags = self.zone_flags(id, zone_idx)?;
+        let any_configurable = zone_flag::MANUALLY_CONFIGURABLE_SIZE
+            | zone_flag::MANUALLY_CONFIGURABLE_SIZE_EFFECTS_ONLY
+            | zone_flag::MANUALLY_CONFIGURABLE_NAME
+            | zone_flag::MANUALLY_CONFIGURABLE_TYPE
+            | zone_flag::MANUALLY_CONFIGURABLE_MATRIX_MAP
+            | zone_flag::MANUALLY_CONFIGURABLE_SEGMENTS
+            | zone_flag::MANUALLY_CONFIGURABLE_DEVICE_SPECIFIC;
+        if flags & any_configurable == 0 {
+            return Err(Error::Protocol(ProtocolError::FeatureNotSupported(
+                "no MANUALLY_CONFIGURABLE_* flags on zone",
+            )));
+        }
+
+        let mut w = ByteWriter::new();
+        configure_zone::serialize_configure_zone(zone_idx, zone, &mut w)?;
+        let payload = w.into_bytes();
+        let header = Header::new(PacketId::ConfigureZone, id, payload.len() as u32);
+        self.stream.send(&header, &payload).await?;
+
+        if let Some(cached) = self.cache.get_mut(&id) {
+            if let Some(cached_zone) = cached.zones.get_mut(zone_idx as usize) {
+                *cached_zone = zone.clone();
+            }
+        }
+        Ok(())
+    }
+
+    /// Look up a zone's flags from the cache.
+    fn zone_flags(&self, id: DeviceId, zone_idx: u32) -> Result<u32, Error> {
+        let data = self
+            .cache
+            .get(&id)
+            .ok_or(Error::Protocol(ProtocolError::NotCached(id)))?;
+        let idx = zone_idx as usize;
+        let zone = data.zones.get(idx).ok_or({
+            Error::Protocol(ProtocolError::ZoneIndexOutOfRange {
+                idx,
+                count: data.zones.len(),
+            })
+        })?;
+        Ok(zone.flags)
+    }
+}

@@ -11,7 +11,7 @@
 use std::env;
 use std::time::{Duration, Instant};
 
-use openrgb_rs_helper::{Color, Command, DeviceId, OpenRgbClient};
+use openrgb_rs_helper::{Client, Color, Command, DeviceId};
 
 const FPS: u64 = 60;
 
@@ -21,7 +21,7 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:6742".to_string());
 
-    let mut client = OpenRgbClient::connect(&addr).await?;
+    let mut client = Client::connect(&addr).await?;
     client.sync_controllers().await?;
 
     // Collect (id, led_count) pairs up front — cache is read-only during

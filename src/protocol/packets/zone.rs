@@ -6,6 +6,8 @@ use crate::protocol::{ByteReader, ByteWriter};
 use super::mode::ModeData;
 
 /// Physical layout of a zone.
+///
+/// Values per the `Zone Type` field in the SDK docs.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -22,6 +24,7 @@ pub enum ZoneType {
 }
 
 impl ZoneType {
+    /// Map a raw wire value to a zone type.
     pub const fn from_raw(v: i32) -> Self {
         match v {
             0 => Self::Single,
@@ -35,6 +38,7 @@ impl ZoneType {
         }
     }
 
+    /// Raw wire value of this zone type.
     pub const fn as_raw(self) -> i32 {
         match self {
             Self::Single => 0,
@@ -60,25 +64,70 @@ pub struct MatrixMap {
 
 impl MatrixMap {
     /// Wire size in bytes: 8 (height+width) + 4 * H * W.
-    pub fn wire_size(&self) -> u16 {
-        (8 + 4 * self.positions.len()) as u16
+    ///
+    /// The size travels in a `u16` length prefix, so maps larger than
+    /// 16383 entries are rejected with [`ProtocolError::TooManyItems`]
+    /// instead of wrapping around.
+    pub fn wire_size(&self) -> Result<u16, ProtocolError> {
+        let size = 8usize
+            .checked_add(4 * self.positions.len())
+            .and_then(|s| u16::try_from(s).ok());
+        size.ok_or(ProtocolError::TooManyItems {
+            count: self.positions.len(),
+            max: (u16::MAX as u32 - 8) / 4,
+        })
+    }
+
+    /// Check that `positions.len() == height * width`.
+    ///
+    /// The SDK mandates exactly `Height * Width` entries; a mismatch means
+    /// the map was built incorrectly (or, when parsed off the wire, that
+    /// the server sent garbage).
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        let expected = (self.height as usize)
+            .checked_mul(self.width as usize)
+            .ok_or(ProtocolError::MatrixMapSizeMismatch {
+                height: self.height,
+                width: self.width,
+                expected: usize::MAX,
+                actual: self.positions.len(),
+            })?;
+        if expected != self.positions.len() {
+            return Err(ProtocolError::MatrixMapSizeMismatch {
+                height: self.height,
+                width: self.width,
+                expected,
+                actual: self.positions.len(),
+            });
+        }
+        Ok(())
     }
 
     /// Read matrix map from `r` — assumes `matrix_len` was already read and
     /// was `> 0`.
+    ///
+    /// Validates the length field before touching the buffer: a `len`
+    /// below 8 or not 4-byte aligned after the height/width header would
+    /// make the parser eat neighbouring fields, so it's rejected with
+    /// [`ProtocolError::InvalidMatrixMap`] instead.
     fn parse_body(r: &mut ByteReader<'_>, matrix_len: u16) -> Result<Self, ProtocolError> {
+        if matrix_len < 8 || (matrix_len - 8) % 4 != 0 {
+            return Err(ProtocolError::InvalidMatrixMap(matrix_len));
+        }
         let height = r.read_u32()?;
         let width = r.read_u32()?;
-        let expected_entries = matrix_len.saturating_sub(8) as usize / 4;
-        let mut positions = Vec::with_capacity(expected_entries);
-        for _ in 0..expected_entries {
+        let entries = (matrix_len - 8) as usize / 4;
+        let mut positions = Vec::with_capacity(entries);
+        for _ in 0..entries {
             positions.push(r.read_u32()?);
         }
-        Ok(Self {
+        let map = Self {
             height,
             width,
             positions,
-        })
+        };
+        map.validate()?;
+        Ok(map)
     }
 
     fn serialize_body(&self, w: &mut ByteWriter) {
@@ -103,6 +152,7 @@ pub struct ZoneSegment {
 }
 
 impl ZoneSegment {
+    /// Parse from a Segment Data block.
     pub fn parse(r: &mut ByteReader<'_>) -> Result<Self, ProtocolError> {
         let name = r.read_string()?;
         let segment_type = r.read_i32()?;
@@ -125,6 +175,7 @@ impl ZoneSegment {
         })
     }
 
+    /// Serialize into a writer, matching the wire field order.
     pub fn serialize(&self, w: &mut ByteWriter) -> Result<(), ProtocolError> {
         w.write_string(&self.name)?;
         w.write_i32(self.segment_type);
@@ -132,7 +183,8 @@ impl ZoneSegment {
         w.write_u32(self.leds_count);
         match &self.matrix {
             Some(m) => {
-                w.write_u16(m.wire_size());
+                m.validate()?;
+                w.write_u16(m.wire_size()?);
                 m.serialize_body(w);
             }
             None => w.write_u16(0),
@@ -160,6 +212,7 @@ pub struct ZoneData {
 }
 
 impl ZoneData {
+    /// Parse from a Zone Data block.
     pub fn parse(r: &mut ByteReader<'_>) -> Result<Self, ProtocolError> {
         let name = r.read_string()?;
         let zone_type = ZoneType::from_raw(r.read_i32()?);
@@ -175,7 +228,9 @@ impl ZoneData {
         };
 
         let num_segments = r.read_u16()? as usize;
-        let mut segments = Vec::with_capacity(num_segments);
+        // Cap the pre-allocation by the remaining buffer: every segment
+        // occupies far more than one byte, so a bogus count can't OOM us.
+        let mut segments = Vec::with_capacity(num_segments.min(r.remaining()));
         for _ in 0..num_segments {
             segments.push(ZoneSegment::parse(r)?);
         }
@@ -184,7 +239,7 @@ impl ZoneData {
         let active_mode = r.read_i32()?;
 
         let num_modes = r.read_u16()? as usize;
-        let mut modes = Vec::with_capacity(num_modes);
+        let mut modes = Vec::with_capacity(num_modes.min(r.remaining()));
         for _ in 0..num_modes {
             modes.push(ModeData::parse(r)?);
         }
@@ -206,6 +261,7 @@ impl ZoneData {
         })
     }
 
+    /// Serialize into a writer, matching the wire field order.
     pub fn serialize(&self, w: &mut ByteWriter) -> Result<(), ProtocolError> {
         w.write_string(&self.name)?;
         w.write_i32(self.zone_type.as_raw());
@@ -215,20 +271,21 @@ impl ZoneData {
 
         match &self.matrix {
             Some(m) => {
-                w.write_u16(m.wire_size());
+                m.validate()?;
+                w.write_u16(m.wire_size()?);
                 m.serialize_body(w);
             }
             None => w.write_u16(0),
         }
 
-        w.write_u16(self.segments.len() as u16);
+        w.write_u16_count(self.segments.len())?;
         for s in &self.segments {
             s.serialize(w)?;
         }
 
         w.write_u32(self.flags);
         w.write_i32(self.active_mode);
-        w.write_u16(self.modes.len() as u16);
+        w.write_u16_count(self.modes.len())?;
         for m in &self.modes {
             m.serialize(w)?;
         }
@@ -241,7 +298,6 @@ impl ZoneData {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::Color;
 
     fn empty_mode() -> ModeData {
         ModeData {
@@ -335,7 +391,49 @@ mod tests {
             assert_eq!(ZoneType::from_raw(raw), expected);
             assert_eq!(expected.as_raw(), raw);
         }
-        // Reference unused Color import
-        let _ = Color::new(0, 0, 0);
+    }
+
+    #[test]
+    fn matrix_wire_size_rejects_overflow() {
+        // u16 prefix holds 8 + 4*n, so at most (65535 - 8) / 4 = 16382 entries.
+        let map = MatrixMap {
+            height: 0,
+            width: 0,
+            positions: vec![0; 16_383],
+        };
+        assert!(matches!(
+            map.wire_size().unwrap_err(),
+            ProtocolError::TooManyItems { .. }
+        ));
+    }
+
+    #[test]
+    fn matrix_validate_checks_dimensions() {
+        let map = MatrixMap {
+            height: 2,
+            width: 2,
+            positions: vec![0, 1, 2], // only 3 of 4
+        };
+        assert!(matches!(
+            map.validate().unwrap_err(),
+            ProtocolError::MatrixMapSizeMismatch { .. }
+        ));
+    }
+
+    #[test]
+    fn matrix_parse_body_rejects_short_len() {
+        // len < 8 would make the parser eat neighbouring fields.
+        let bytes = [0u8; 32];
+        let mut r = ByteReader::new(&bytes);
+        assert!(matches!(
+            MatrixMap::parse_body(&mut r, 4).unwrap_err(),
+            ProtocolError::InvalidMatrixMap(4)
+        ));
+        // len not 4-aligned after the 8-byte header.
+        let mut r = ByteReader::new(&bytes);
+        assert!(matches!(
+            MatrixMap::parse_body(&mut r, 9).unwrap_err(),
+            ProtocolError::InvalidMatrixMap(9)
+        ));
     }
 }

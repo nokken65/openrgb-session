@@ -1,30 +1,30 @@
-// OpenRGB packet header — 16 bytes, always starts with magic `ORGB`.
+//! OpenRGB packet header — 16 bytes, always starts with magic `ORGB`.
 
 use super::packet_id::PacketId;
 use super::DeviceId;
 use crate::error::ProtocolError;
 
-// Size of the packet header in bytes.
+/// Size of the packet header in bytes.
 pub const HEADER_SIZE: usize = 16;
 
-// Magic bytes at the start of every OpenRGB packet.
+/// Magic bytes at the start of every OpenRGB packet.
 pub const MAGIC: [u8; 4] = *b"ORGB";
 
-// Maximum payload size we'll accept.
+/// Maximum payload size we'll accept.
 pub const MAX_PACKET_SIZE: u32 = 4 * 1024 * 1024;
 
-// A parsed OpenRGB packet header.
-//
-// # Wire format
-//
-// ```text
-// offset  size  field
-// ──────  ────  ────────────────────────────────────────────
-// 0       4     magic         — always "ORGB"
-// 4       4     device_id     — v6: stable device ID
-// 8       4     packet_id     — packet type
-// 12      4     packet_size   — payload length, excl. header
-// ```
+/// A parsed OpenRGB packet header.
+///
+/// # Wire format
+///
+/// ```text
+/// offset  size  field
+/// ──────  ────  ────────────────────────────────────────────
+/// 0       4     magic         — always "ORGB"
+/// 4       4     device_id     — v6: stable device ID
+/// 8       4     packet_id     — packet type
+/// 12      4     packet_size   — payload length, excl. header
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
     pub packet_size: u32,
@@ -33,6 +33,7 @@ pub struct Header {
 }
 
 impl Header {
+    /// Build a header from its fields.
     pub const fn new(packet_id: PacketId, device_id: DeviceId, packet_size: u32) -> Self {
         Self {
             packet_size,
@@ -41,6 +42,12 @@ impl Header {
         }
     }
 
+    /// Parse a header from a 16-byte buffer.
+    ///
+    /// Validates the magic and the size limit; returns the corresponding
+    /// [`ProtocolError`] on any mismatch. Packet IDs we don't know are
+    /// **not** an error — they map to [`PacketId::Unknown`] so callers can
+    /// skip them and keep the stream in sync with future protocol versions.
     pub fn parse(bytes: &[u8]) -> Result<Self, ProtocolError> {
         if bytes.len() < HEADER_SIZE {
             return Err(ProtocolError::UnexpectedEof {
@@ -49,7 +56,6 @@ impl Header {
             });
         }
 
-// Magic check — this is what was missing before.
         if bytes[0..4] != MAGIC {
             return Err(ProtocolError::InvalidMagic {
                 got: bytes[0..4].try_into().unwrap(),
@@ -60,8 +66,8 @@ impl Header {
         let packet_id_raw = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         let packet_size = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
 
-        let packet_id = PacketId::from_raw(packet_id_raw)
-            .ok_or(ProtocolError::InvalidPacketId(packet_id_raw))?;
+        let packet_id =
+            PacketId::from_raw(packet_id_raw).unwrap_or(PacketId::Unknown(packet_id_raw));
 
         if packet_size > MAX_PACKET_SIZE {
             return Err(ProtocolError::PacketTooLarge {
@@ -77,6 +83,7 @@ impl Header {
         })
     }
 
+    /// Serialize into the 16-byte wire representation.
     pub fn serialize(&self) -> [u8; HEADER_SIZE] {
         let mut out = [0u8; HEADER_SIZE];
         out[0..4].copy_from_slice(&MAGIC);
@@ -130,12 +137,15 @@ mod tests {
     }
 
     #[test]
-    fn unknown_packet_id_fails() {
+    fn unknown_packet_id_maps_to_unknown_variant() {
         let mut bytes = [0u8; HEADER_SIZE];
         bytes[0..4].copy_from_slice(b"ORGB");
         bytes[8..12].copy_from_slice(&9999u32.to_le_bytes());
-        let err = Header::parse(&bytes).unwrap_err();
-        assert!(matches!(err, ProtocolError::InvalidPacketId(9999)));
+        // Unknown IDs must parse (forward compatibility) instead of
+        // breaking the stream.
+        let h = Header::parse(&bytes).unwrap();
+        assert_eq!(h.packet_id, PacketId::Unknown(9999));
+        assert_eq!(h.packet_id.as_raw(), 9999);
     }
 
     #[test]

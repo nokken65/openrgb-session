@@ -2,6 +2,13 @@
 //!
 //! Named `ProtocolStream` (not `AsyncProtocolStream`) since the sync
 //! variant was removed — the `Async` prefix would be redundant.
+//!
+//! # Cancel safety
+//!
+//! Incoming bytes are accumulated in an internal buffer owned by the
+//! struct, so a `read` future that is dropped mid-packet — a cancelled
+//! `tokio::select!` branch, a fired timeout — loses nothing: the next
+//! `read` continues from the buffer and framing stays intact.
 
 use std::io;
 use std::net::SocketAddr;
@@ -10,19 +17,30 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, ToSocketAddrs};
 
-use crate::error::Error;
-use crate::protocol::{Header, HEADER_SIZE};
+use crate::error::{Error, ProtocolError};
+use crate::protocol::{Header, HEADER_SIZE, MAX_PACKET_SIZE};
 
-/// Default read timeout per packet.
+/// Default read timeout per socket read attempt.
 ///
-/// If a `request` doesn't get a response in this window, we surface an
-/// `io::ErrorKind::TimedOut` instead of hanging forever.
+/// If a packet doesn't arrive within this window, [`read`](ProtocolStream::read)
+/// surfaces an [`Error::Timeout`] instead of hanging forever. Partially
+/// received packets stay buffered, so a timeout never corrupts framing.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default timeout for the initial TCP connect.
+///
+/// [`connect`](ProtocolStream::connect) wraps the socket connect in
+/// [`tokio::time::timeout`] with this budget so an unreachable server
+/// fails fast instead of hanging for the OS's default (tens of seconds).
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Async OpenRGB packet stream over TCP.
 #[derive(Debug)]
 pub struct ProtocolStream {
     stream: TcpStream,
+    /// Bytes read from the socket but not yet returned as a full packet.
+    /// Owned by the struct so partial/cancelled reads lose nothing.
+    buf: Vec<u8>,
     timeout: Duration,
 }
 
@@ -30,14 +48,22 @@ impl ProtocolStream {
     /// Open a TCP connection and configure the socket for low-latency
     /// packet exchange.
     ///
-    /// Sets `TCP_NODELAY` (kills Nagle's algorithm — critical for high-FPS
-    /// LED updates, since our packets are tiny) and applies
-    /// [`DEFAULT_TIMEOUT`] to each `read`.
+    /// - Wraps the connect in [`DEFAULT_CONNECT_TIMEOUT`].
+    /// - Sets `TCP_NODELAY` (kills Nagle's algorithm — critical for
+    ///   high-FPS LED updates, since our packets are tiny).
+    /// - Enables TCP keepalive (OS defaults) so half-open connections on
+    ///   long-lived bridges are eventually detected.
+    ///
+    /// Applies [`DEFAULT_TIMEOUT`] to each subsequent `read`.
     pub async fn connect(addr: impl ToSocketAddrs) -> Result<Self, Error> {
-        let stream = TcpStream::connect(addr).await?;
+        let stream = tokio::time::timeout(DEFAULT_CONNECT_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .map_err(|_| Error::Timeout(DEFAULT_CONNECT_TIMEOUT))??;
         stream.set_nodelay(true)?;
+        let stream = enable_keepalive(stream)?;
         Ok(Self {
             stream,
+            buf: Vec::new(),
             timeout: DEFAULT_TIMEOUT,
         })
     }
@@ -53,49 +79,90 @@ impl ProtocolStream {
     }
 
     /// Send one full packet (header + payload).
+    ///
+    /// The header's `packet_size` is rebuilt from `payload.len()` so a
+    /// stale size field can never desync the stream. Header and payload
+    /// go out in a single concatenated `write_all` (one syscall with
+    /// `TCP_NODELAY`) instead of two.
     pub async fn send(&mut self, header: &Header, payload: &[u8]) -> Result<(), Error> {
-        debug_assert_eq!(
-            header.packet_size as usize,
-            payload.len(),
-            "header.packet_size must equal payload length"
-        );
-        self.stream.write_all(&header.serialize()).await?;
-        if !payload.is_empty() {
-            self.stream.write_all(payload).await?;
+        let packet_size = u32::try_from(payload.len()).map_err(|_| {
+            Error::Protocol(ProtocolError::PacketTooLarge {
+                // Unreachable in practice (payloads are built in memory);
+                // clamp so the error message stays well-formed.
+                size: u32::MAX,
+                max: MAX_PACKET_SIZE,
+            })
+        })?;
+        if packet_size > MAX_PACKET_SIZE {
+            return Err(Error::Protocol(ProtocolError::PacketTooLarge {
+                size: packet_size,
+                max: MAX_PACKET_SIZE,
+            }));
         }
+
+        let mut header = *header;
+        header.packet_size = packet_size;
+        // Concatenate header + payload and write once. `write_all` on a
+        // small buffer with a free socket send buffer (and `TCP_NODELAY`)
+        // is a single syscall. Tokio's `AsyncWriteExt` has no
+        // `write_all_vectored`, and a bare `write_vectored` could stop
+        // part-way with no way to resume, so we concatenate instead —
+        // explicitly allowed by the design review ("vectored write or
+        // concatenation").
+        let mut frame = Vec::with_capacity(HEADER_SIZE + payload.len());
+        frame.extend_from_slice(&header.serialize());
+        frame.extend_from_slice(payload);
+        self.stream.write_all(&frame).await?;
         Ok(())
     }
 
-    /// Read one full packet from the server, with a per-read timeout.
+    /// Read one full packet from the server.
     ///
-    /// The timeout applies to the header read and the payload read
-    /// separately — a slow-drip server could stretch total time to
-    /// `2 * timeout`, but cannot hang forever.
+    /// Each socket read attempt is bounded by the current timeout; on
+    /// expiry this returns [`Error::Timeout`]. Bytes already received
+    /// stay in the internal buffer, so neither a timeout nor dropping
+    /// this future mid-packet corrupts the stream — the next `read`
+    /// simply continues where the previous one stopped.
     pub async fn read(&mut self) -> Result<(Header, Vec<u8>), Error> {
-        let mut header_buf = [0u8; HEADER_SIZE];
-        tokio::time::timeout(self.timeout, self.stream.read_exact(&mut header_buf))
-            .await
-            .map_err(|_| {
-                Error::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "timed out reading packet header",
-                ))
-            })??;
-        let header = Header::parse(&header_buf)?;
+        let timeout = self.timeout;
+        self.read_with_timeout(timeout).await
+    }
 
-        let size = header.packet_size as usize;
-        let mut payload = vec![0u8; size];
-        if size > 0 {
-            tokio::time::timeout(self.timeout, self.stream.read_exact(&mut payload))
+    /// Read one full packet, bounding each socket read attempt by `timeout`
+    /// for **this call only**.
+    ///
+    /// Unlike [`set_timeout`](Self::set_timeout) + [`read`](Self::read),
+    /// this never mutates the stream's default timeout — so a cancelled or
+    /// timed-out call cannot leave the stream with a stale (e.g. shortened)
+    /// timeout for subsequent reads. Partial reads stay buffered either way.
+    pub(crate) async fn read_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<(Header, Vec<u8>), Error> {
+        loop {
+            // Fast path: a full packet may already be buffered.
+            if self.buf.len() >= HEADER_SIZE {
+                let header = Header::parse(&self.buf[..HEADER_SIZE])?;
+                let total = HEADER_SIZE + header.packet_size as usize;
+                if self.buf.len() >= total {
+                    let frame: Vec<u8> = self.buf.drain(..total).collect();
+                    return Ok((header, frame[HEADER_SIZE..].to_vec()));
+                }
+            }
+
+            // Pull more bytes. `read_buf` appends to `self.buf`, so
+            // partial progress survives cancellation and timeouts.
+            let n = tokio::time::timeout(timeout, self.stream.read_buf(&mut self.buf))
                 .await
-                .map_err(|_| {
-                    Error::Io(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "timed out reading packet payload",
-                    ))
-                })??;
+                .map_err(|_| Error::Timeout(timeout))?
+                .map_err(Error::Io)?;
+            if n == 0 {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "connection closed by peer",
+                )));
+            }
         }
-        Ok((header, payload))
     }
 
     /// Write raw bytes to the socket (one `write_all` for the whole slice).
@@ -122,5 +189,167 @@ impl ProtocolStream {
     pub async fn shutdown(&mut self) -> Result<(), Error> {
         self.stream.shutdown().await?;
         Ok(())
+    }
+}
+
+/// Enable TCP keepalive on a freshly connected stream.
+///
+/// Long-lived bridges benefit: a half-open connection (cable pulled,
+/// server host vanished) is eventually detected by the OS instead of
+/// lingering forever. OS default timings apply.
+///
+/// tokio doesn't expose keepalive, so the stream makes a short round trip
+/// through `std::net::TcpStream` and `socket2` (which encapsulates the
+/// `setsockopt` call — no `unsafe` in this crate).
+fn enable_keepalive(stream: TcpStream) -> Result<TcpStream, Error> {
+    let std_stream = stream.into_std()?;
+    let socket = socket2::Socket::from(std_stream);
+    socket.set_keepalive(true)?;
+    let std_stream: std::net::TcpStream = socket.into();
+    Ok(TcpStream::from_std(std_stream)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{DeviceId, PacketId};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    /// Helper: bind a listener and connect a client to it.
+    async fn pair() -> (TcpListener, ProtocolStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move { ProtocolStream::connect(addr).await.unwrap() })
+            .await
+            .unwrap();
+        (listener, client)
+    }
+
+    #[tokio::test]
+    async fn reads_whole_packet() {
+        let (listener, mut client) = pair().await;
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let payload = b"hello".to_vec();
+            let header = Header::new(
+                PacketId::DeviceListUpdated,
+                DeviceId(0),
+                payload.len() as u32,
+            );
+            sock.write_all(&header.serialize()).await.unwrap();
+            sock.write_all(&payload).await.unwrap();
+        });
+
+        let (header, payload) = client.read().await.unwrap();
+        assert_eq!(header.packet_id, PacketId::DeviceListUpdated);
+        assert_eq!(payload, b"hello");
+        server.await.unwrap();
+    }
+
+    /// A timeout mid-packet must not corrupt framing: the bytes read so
+    /// far stay buffered and the next `read` completes the packet.
+    #[tokio::test]
+    async fn timeout_mid_packet_keeps_framing() {
+        let (listener, mut client) = pair().await;
+        client.set_timeout(Duration::from_millis(100));
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let payload = b"world".to_vec();
+            let header = Header::new(PacketId::Ack, DeviceId(3), payload.len() as u32);
+            let mut frame = header.serialize().to_vec();
+            frame.extend_from_slice(&payload);
+            // Drip-feed: 5 bytes, wait, then the rest.
+            sock.write_all(&frame[..5]).await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            sock.write_all(&frame[5..]).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        // First read: only 5 bytes arrive in time → timeout, no data lost.
+        let err = client.read().await.unwrap_err();
+        assert!(matches!(err, Error::Timeout(_)), "got {err:?}");
+
+        // Second read: completes from the buffer + remaining bytes. The
+        // server's delayed write lands ~300 ms in, so widen the window —
+        // the point is that framing survived, not the timer.
+        client.set_timeout(Duration::from_secs(5));
+        let (header, payload) = client.read().await.unwrap();
+        assert_eq!(header.packet_id, PacketId::Ack);
+        assert_eq!(header.device_id, DeviceId(3));
+        assert_eq!(payload, b"world");
+        server.await.unwrap();
+    }
+
+    /// Even a partially received *header* must survive a timeout.
+    #[tokio::test]
+    async fn timeout_mid_header_keeps_framing() {
+        let (listener, mut client) = pair().await;
+        client.set_timeout(Duration::from_millis(100));
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let payload = b"!".to_vec();
+            let header = Header::new(
+                PacketId::DetectionComplete,
+                DeviceId(0),
+                payload.len() as u32,
+            );
+            let mut frame = header.serialize().to_vec();
+            frame.extend_from_slice(&payload);
+            sock.write_all(&frame[..8]).await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            sock.write_all(&frame[8..]).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let err = client.read().await.unwrap_err();
+        assert!(matches!(err, Error::Timeout(_)), "got {err:?}");
+
+        // Widen the window so the server's delayed write lands well within
+        // it — the point is that the partial header survived, not the timer.
+        client.set_timeout(Duration::from_secs(5));
+        let (header, payload) = client.read().await.unwrap();
+        assert_eq!(header.packet_id, PacketId::DetectionComplete);
+        assert_eq!(payload, b"!");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_close_returns_eof_error() {
+        let (listener, mut client) = pair().await;
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            drop(sock); // FIN
+        });
+
+        let err = client.read().await.unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Io(ref e) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_rebuilds_packet_size_from_payload() {
+        let (listener, mut client) = pair().await;
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16 + 3];
+            sock.read_exact(&mut buf).await.unwrap();
+            let header = Header::parse(&buf[..16]).unwrap();
+            assert_eq!(header.packet_id, PacketId::UpdateLeds);
+            assert_eq!(header.packet_size, 3); // fixed up by `send`
+            assert_eq!(&buf[16..], b"abc");
+        });
+
+        // Deliberately wrong packet_size in the header — `send` corrects it.
+        let bad_header = Header::new(PacketId::UpdateLeds, DeviceId(1), 999);
+        client.send(&bad_header, b"abc").await.unwrap();
+        server.await.unwrap();
     }
 }

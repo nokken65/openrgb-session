@@ -66,19 +66,21 @@ impl ControllerData {
 
         let num_modes = r.read_u16()? as usize;
         let active_mode = r.read_i32()?;
-        let mut modes = Vec::with_capacity(num_modes);
+        // Cap pre-allocation by the remaining buffer so a bogus count
+        // from a malicious server can't trigger a huge allocation.
+        let mut modes = Vec::with_capacity(num_modes.min(r.remaining()));
         for _ in 0..num_modes {
             modes.push(ModeData::parse(r)?);
         }
 
         let num_zones = r.read_u16()? as usize;
-        let mut zones = Vec::with_capacity(num_zones);
+        let mut zones = Vec::with_capacity(num_zones.min(r.remaining()));
         for _ in 0..num_zones {
             zones.push(ZoneData::parse(r)?);
         }
 
         let num_leds = r.read_u16()? as usize;
-        let mut leds = Vec::with_capacity(num_leds);
+        let mut leds = Vec::with_capacity(num_leds.min(r.remaining()));
         for _ in 0..num_leds {
             leds.push(LedData::parse(r)?);
         }
@@ -87,7 +89,7 @@ impl ControllerData {
         let colors = r.read_colors(num_colors)?;
 
         let num_led_display_names = r.read_u16()? as usize;
-        let mut led_display_names = Vec::with_capacity(num_led_display_names);
+        let mut led_display_names = Vec::with_capacity(num_led_display_names.min(r.remaining()));
         for _ in 0..num_led_display_names {
             led_display_names.push(r.read_string()?);
         }
@@ -116,8 +118,6 @@ impl ControllerData {
         })
     }
 
-    // serialize() остаётся без изменений
-
     pub fn serialize(&self, w: &mut ByteWriter) -> Result<(), ProtocolError> {
         // Build device_data separately so we can prepend its size.
         let mut dw = ByteWriter::new();
@@ -129,26 +129,26 @@ impl ControllerData {
         dw.write_string(&self.serial)?;
         dw.write_string(&self.location)?;
 
-        dw.write_u16(self.modes.len() as u16);
+        dw.write_u16_count(self.modes.len())?;
         dw.write_i32(self.active_mode);
         for m in &self.modes {
             m.serialize(&mut dw)?;
         }
 
-        dw.write_u16(self.zones.len() as u16);
+        dw.write_u16_count(self.zones.len())?;
         for z in &self.zones {
             z.serialize(&mut dw)?;
         }
 
-        dw.write_u16(self.leds.len() as u16);
+        dw.write_u16_count(self.leds.len())?;
         for l in &self.leds {
             l.serialize(&mut dw)?;
         }
 
-        dw.write_u16(self.colors.len() as u16);
+        dw.write_u16_count(self.colors.len())?;
         dw.write_colors(&self.colors);
 
-        dw.write_u16(self.led_display_names.len() as u16);
+        dw.write_u16_count(self.led_display_names.len())?;
         for n in &self.led_display_names {
             dw.write_string(n)?;
         }
@@ -165,6 +165,7 @@ impl ControllerData {
         w.write_bytes(&device_bytes);
         Ok(())
     }
+
     /// Find a mode by exact name.
     pub fn find_mode(&self, name: &str) -> Option<(usize, &ModeData)> {
         self.modes.iter().enumerate().find(|(_, m)| m.name == name)

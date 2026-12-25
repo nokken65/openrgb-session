@@ -24,11 +24,11 @@ Async Rust client for the [OpenRGB SDK](https://openrgb.org/), **protocol v6 onl
 ## Quick start
 
 ~~~rust
-use openrgb_rs_helper::{Color, OpenRgbClient};
+use openrgb_rs_helper::{Client, Color};
 
 #[tokio::main]
 async fn main() -> Result<(), openrgb_rs_helper::Error> {
-    let mut client = OpenRgbClient::connect("127.0.0.1:6742").await?;
+    let mut client = Client::connect("127.0.0.1:6742").await?;
 
     for id in client.device_ids().to_vec() {
         let data = client.get_controller_data(id).await?;
@@ -152,8 +152,8 @@ cargo run --example basic 192.168.1.5:6742
 
 ## Known limitations
 
-- **Single connection.** One `OpenRgbClient` = one TCP stream. For concurrent
-  access, wrap in `Arc<tokio::sync::Mutex<OpenRgbClient>>`.
+- **Single connection.** One `Client` = one TCP stream. For concurrent
+  access, wrap in `Arc<tokio::sync::Mutex<Client>>`.
 - **`next_event` is not cancel-safe.** Don't use it in `tokio::select!`
   without acknowledging that a dropped future can leave the stream in an
   unknown state.

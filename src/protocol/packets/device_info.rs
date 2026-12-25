@@ -12,6 +12,7 @@ pub fn parse_i2c_bus_info(payload: &[u8]) -> Result<(u16, Vec<u8>), ProtocolErro
     Ok((count, payload[6..].to_vec()))
 }
 
+/// One HID device entry from a `GetHidDeviceInfo` response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct HidDeviceInfo {
@@ -27,6 +28,7 @@ pub struct HidDeviceInfo {
     pub path: String,
 }
 
+/// Parse a `GetHidDeviceInfo` response payload.
 pub fn parse_hid_device_info(payload: &[u8]) -> Result<Vec<HidDeviceInfo>, ProtocolError> {
     let mut r = ByteReader::new(payload);
     let _data_size = r.read_u32()?;
@@ -49,6 +51,7 @@ pub fn parse_hid_device_info(payload: &[u8]) -> Result<Vec<HidDeviceInfo>, Proto
     Ok(devices)
 }
 
+/// One USB device entry from a `GetUsbDeviceInfo` response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct UsbDeviceInfo {
@@ -59,6 +62,7 @@ pub struct UsbDeviceInfo {
     pub product: String,
 }
 
+/// Parse a `GetUsbDeviceInfo` response payload.
 pub fn parse_usb_device_info(payload: &[u8]) -> Result<Vec<UsbDeviceInfo>, ProtocolError> {
     let mut r = ByteReader::new(payload);
     let _data_size = r.read_u32()?;
@@ -76,6 +80,7 @@ pub fn parse_usb_device_info(payload: &[u8]) -> Result<Vec<UsbDeviceInfo>, Proto
     Ok(devices)
 }
 
+/// Parse a `GetSerialPorts` response payload.
 pub fn parse_serial_ports(payload: &[u8]) -> Result<Vec<String>, ProtocolError> {
     let mut r = ByteReader::new(payload);
     let _data_size = r.read_u32()?;
@@ -87,6 +92,7 @@ pub fn parse_serial_ports(payload: &[u8]) -> Result<Vec<String>, ProtocolError> 
     Ok(ports)
 }
 
+/// One USB serial port entry from a `GetUsbSerialPorts` response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct UsbSerialPort {
@@ -96,6 +102,7 @@ pub struct UsbSerialPort {
     pub usb_path: String,
 }
 
+/// Parse a `GetUsbSerialPorts` response payload.
 pub fn parse_usb_serial_ports(payload: &[u8]) -> Result<Vec<UsbSerialPort>, ProtocolError> {
     let mut r = ByteReader::new(payload);
     let _data_size = r.read_u32()?;
