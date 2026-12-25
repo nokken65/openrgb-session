@@ -28,7 +28,7 @@ impl Client {
         configure::serialize_set_hidden(hidden, &mut w);
         let payload = w.into_bytes();
         let header = Header::new(PacketId::SetHidden, id, payload.len() as u32);
-        self.stream.send(&header, &payload).await?;
+        self.conn.send(&header, &payload).await?;
 
         if let Some(cached) = self.cache.get_mut(&id) {
             if hidden {
@@ -70,7 +70,7 @@ impl Client {
         configure::serialize_configure_device(new_flags, display_name, &mut w)?;
         let payload = w.into_bytes();
         let header = Header::new(PacketId::ConfigureDevice, id, payload.len() as u32);
-        self.stream.send(&header, &payload).await?;
+        self.conn.send(&header, &payload).await?;
 
         if let Some(cached) = self.cache.get_mut(&id) {
             cached.flags = new_flags | controller_flag::MANUALLY_CONFIGURED_NAME;
@@ -109,7 +109,7 @@ impl Client {
             id,
             payload.len() as u32,
         );
-        self.stream.send(&header, &payload).await?;
+        self.conn.send(&header, &payload).await?;
 
         if let Some(cached) = self.cache.get_mut(&id) {
             cached.flags |= controller_flag::MANUALLY_CONFIGURED_DEVICE_SPECIFIC;
@@ -147,7 +147,7 @@ impl Client {
             id,
             payload.len() as u32,
         );
-        self.stream.send(&header, &payload).await?;
+        self.conn.send(&header, &payload).await?;
         // No per-zone `configuration` field exists in `ZoneData`, so the
         // cache keeps only the "manually configured" marker — mirroring the
         // device-level method's flag update.
@@ -187,7 +187,7 @@ impl Client {
         configure_zone::serialize_resize_zone(zone_idx, new_size, &mut w)?;
         let payload = w.into_bytes();
         let header = Header::new(PacketId::ResizeZone, id, payload.len() as u32);
-        self.stream.send(&header, &payload).await?;
+        self.conn.send(&header, &payload).await?;
 
         if let Some(cached) = self.cache.get_mut(&id) {
             if let Ok(idx) = usize::try_from(zone_idx) {
@@ -226,7 +226,7 @@ impl Client {
         configure_zone::serialize_clear_segments(zone_idx, &mut w);
         let payload = w.into_bytes();
         let header = Header::new(PacketId::ClearSegments, id, payload.len() as u32);
-        self.stream.send(&header, &payload).await?;
+        self.conn.send(&header, &payload).await?;
 
         if let Some(cached) = self.cache.get_mut(&id) {
             if let Ok(idx) = usize::try_from(zone_idx) {
@@ -262,7 +262,7 @@ impl Client {
         configure_zone::serialize_add_segment(zone_idx, segment, &mut w)?;
         let payload = w.into_bytes();
         let header = Header::new(PacketId::AddSegment, id, payload.len() as u32);
-        self.stream.send(&header, &payload).await?;
+        self.conn.send(&header, &payload).await?;
 
         if let Some(cached) = self.cache.get_mut(&id) {
             if let Ok(idx) = usize::try_from(zone_idx) {
@@ -310,7 +310,7 @@ impl Client {
         configure_zone::serialize_configure_zone(zone_idx, zone, &mut w)?;
         let payload = w.into_bytes();
         let header = Header::new(PacketId::ConfigureZone, id, payload.len() as u32);
-        self.stream.send(&header, &payload).await?;
+        self.conn.send(&header, &payload).await?;
 
         if let Some(cached) = self.cache.get_mut(&id) {
             if let Ok(idx) = usize::try_from(zone_idx) {

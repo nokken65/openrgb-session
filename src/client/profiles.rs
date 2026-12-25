@@ -39,7 +39,7 @@ impl Client {
             DeviceId(0),
             payload.len() as u32,
         );
-        self.stream.send(&header, &payload).await
+        self.conn.send(&header, &payload).await
     }
 
     /// Load a profile by name.
@@ -93,7 +93,7 @@ impl Client {
             DeviceId(0),
             payload.len() as u32,
         );
-        self.stream.send(&header, &payload).await
+        self.conn.send(&header, &payload).await
     }
 
     /// Delete a profile by name.
@@ -117,7 +117,7 @@ impl Client {
             DeviceId(0),
             payload.len() as u32,
         );
-        self.stream.send(&header, &payload).await
+        self.conn.send(&header, &payload).await
     }
 
     /// Upload a JSON-formatted profile to the server.
@@ -137,7 +137,7 @@ impl Client {
         serialize_json(json, &mut w);
         let payload = w.into_bytes();
         let header = Header::new(PacketId::UploadProfile, DeviceId(0), payload.len() as u32);
-        self.stream.send(&header, &payload).await
+        self.conn.send(&header, &payload).await
     }
 
     /// Download a profile as JSON from the server.
@@ -162,6 +162,6 @@ impl Client {
     /// Clear the active profile.
     pub async fn clear_active_profile(&mut self) -> Result<(), Error> {
         let header = Header::new(PacketId::ClearActiveProfile, DeviceId(0), 0);
-        self.stream.send(&header, &[]).await
+        self.conn.send(&header, &[]).await
     }
 }

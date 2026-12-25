@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use std::io::IoSlice;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpStream, ToSocketAddrs};
 
 use crate::error::{Error, ProtocolError};
@@ -237,6 +238,17 @@ impl ProtocolStream {
     pub async fn shutdown(&mut self) -> Result<(), Error> {
         self.stream.shutdown().await?;
         Ok(())
+    }
+
+    /// Split into owned read and write halves.
+    ///
+    /// Any bytes already buffered in this stream are lost — call this
+    /// only on a freshly connected stream, or after draining with
+    /// [`read`](Self::read). Used by
+    /// [`Connection`](super::connection::Connection) to hand the read
+    /// half to a background reader task.
+    pub fn into_split(self) -> (OwnedReadHalf, OwnedWriteHalf) {
+        self.stream.into_split()
     }
 }
 

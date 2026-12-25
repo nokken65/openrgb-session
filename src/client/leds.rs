@@ -17,7 +17,7 @@ impl Client {
         crate::protocol::UpdateLeds::serialize_colors(colors, &mut w)?;
         let payload = w.into_bytes();
         let header = Header::new(PacketId::UpdateLeds, id, payload.len() as u32);
-        self.stream.send(&header, &payload).await
+        self.conn.send(&header, &payload).await
     }
 
     /// Update only LEDs in one zone. Colors are relative to the zone.
@@ -39,7 +39,7 @@ impl Client {
         UpdateZoneLeds::serialize(zone_idx, colors, &mut w)?;
         let payload = w.into_bytes();
         let header = Header::new(PacketId::UpdateZoneLeds, id, payload.len() as u32);
-        self.stream.send(&header, &payload).await
+        self.conn.send(&header, &payload).await
     }
 
     /// Update a single LED by its index in the controller's LED array.
@@ -52,7 +52,7 @@ impl Client {
         UpdateSingleLed::serialize(led_idx, color, &mut w);
         let payload = w.into_bytes();
         let header = Header::new(PacketId::UpdateSingleLed, id, payload.len() as u32);
-        self.stream.send(&header, &payload).await
+        self.conn.send(&header, &payload).await
     }
 
     /// Set every LED on a controller to the same color.
@@ -69,6 +69,6 @@ impl Client {
         UpdateLeds::serialize_repeated(color, count, &mut w)?;
         let payload = w.into_bytes();
         let header = Header::new(PacketId::UpdateLeds, id, payload.len() as u32);
-        self.stream.send(&header, &payload).await
+        self.conn.send(&header, &payload).await
     }
 }

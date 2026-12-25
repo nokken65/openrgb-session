@@ -25,7 +25,7 @@ impl Client {
         UpdateMode::serialize(mode_idx, mode, &mut w)?;
         let payload = w.into_bytes();
         let header = Header::new(PacketId::UpdateMode, id, payload.len() as u32);
-        self.stream.send(&header, &payload).await
+        self.conn.send(&header, &payload).await
     }
 
     /// Save the current mode to the controller's non-volatile memory.
@@ -42,7 +42,7 @@ impl Client {
         SaveMode::serialize(mode_idx, mode, &mut w)?;
         let payload = w.into_bytes();
         let header = Header::new(PacketId::SaveMode, id, payload.len() as u32);
-        self.stream.send(&header, &payload).await
+        self.conn.send(&header, &payload).await
     }
 
     /// Change the active mode of a specific zone.
@@ -59,14 +59,14 @@ impl Client {
         UpdateZoneMode::serialize(zone_idx, mode_idx, mode, &mut w)?;
         let payload = w.into_bytes();
         let header = Header::new(PacketId::UpdateZoneMode, id, payload.len() as u32);
-        self.stream.send(&header, &payload).await
+        self.conn.send(&header, &payload).await
     }
 
     /// Switch a controller into "custom mode" — the direct per-LED control
     /// mode. Most controllers ignore `set_leds` until this has been sent.
     pub async fn set_custom_mode(&mut self, id: DeviceId) -> Result<(), Error> {
         let header = Header::new(PacketId::SetCustomMode, id, 0);
-        self.stream.send(&header, &[]).await
+        self.conn.send(&header, &[]).await
     }
 
     /// Execute a batch of fire-and-forget commands as a single TCP write.
@@ -76,6 +76,6 @@ impl Client {
     pub async fn execute(&mut self, command: Command) -> Result<(), Error> {
         let mut buf = Vec::new();
         command.write_into(&mut buf)?;
-        self.stream.write_raw(&buf).await
+        self.conn.write_raw(&buf).await
     }
 }

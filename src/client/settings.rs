@@ -46,7 +46,7 @@ impl Client {
         settings::serialize_settings_json(json, &mut w);
         let payload = w.into_bytes();
         let header = Header::new(PacketId::SetSettings, DeviceId(0), payload.len() as u32);
-        self.stream.send(&header, &payload).await
+        self.conn.send(&header, &payload).await
     }
 
     /// Merge-patch settings (JSON string). Requires local client status.
@@ -66,7 +66,7 @@ impl Client {
         settings::serialize_settings_json(json, &mut w);
         let payload = w.into_bytes();
         let header = Header::new(PacketId::ModifySettings, DeviceId(0), payload.len() as u32);
-        self.stream.send(&header, &payload).await
+        self.conn.send(&header, &payload).await
     }
 
     /// Persist settings to disk. Requires local client status.
@@ -83,7 +83,7 @@ impl Client {
             return Err(Error::Client(ClientError::NotLocalClient));
         }
         let header = Header::new(PacketId::SaveSettings, DeviceId(0), 0);
-        self.stream.send(&header, &[]).await
+        self.conn.send(&header, &[]).await
     }
 
     /// Read a settings value and deserialize it into `T`.

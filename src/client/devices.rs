@@ -287,7 +287,7 @@ impl Client {
     /// Ask the server to rescan devices.
     pub async fn rescan_devices(&mut self) -> Result<(), Error> {
         let header = Header::new(PacketId::RequestRescanDevices, DeviceId(0), 0);
-        self.stream.send(&header, &[]).await
+        self.conn.send(&header, &[]).await
     }
 }
 
