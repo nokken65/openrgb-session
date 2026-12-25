@@ -34,7 +34,7 @@
 //! [`recv`](Self::recv) returns `None` once the event channel closes.
 
 use std::collections::HashMap;
-use std::io::{ErrorKind, IoSlice};
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,7 +43,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot, Mutex};
 
-use crate::error::{Error, ProtocolError};
+use crate::error::{ClientError, Error, ProtocolError};
 use crate::events::{parse_event, AckStatus, Event};
 use crate::protocol::{ByteWriter, DeviceId, Header, PacketId, HEADER_SIZE, MAX_PACKET_SIZE};
 
@@ -61,6 +61,25 @@ type Table = Arc<Mutex<HashMap<(PacketId, DeviceId), InFlight>>>;
 
 /// Channel capacity for unsolicited events.
 const EVENT_CHANNEL_CAP: usize = 1024;
+
+/// Send `event` into the event channel, dropping the **newest** event
+/// (the one we were given) if the queue is full — the reader must never
+/// block on a slow consumer, since blocking would also stall delivery of
+/// replies to in-flight requests. The queue keeps the oldest events, so
+/// the *sequence* of state changes is preserved (important for animation
+/// frames); only the latest snapshot is skipped under overflow.
+///
+/// Returns `false` if the channel is closed (reader/owner gone).
+fn send_or_drop_if_full(events_tx: &mpsc::Sender<Event>, event: Event) -> bool {
+    match events_tx.try_send(event) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            log::warn!("event channel full; dropping newest event (queue keeps oldest)");
+            false
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
 
 /// A split connection: background reader task + mutex-guarded write half.
 #[derive(Debug)]
@@ -128,6 +147,16 @@ impl Connection {
         self.timeout
     }
 
+    /// Override the per-packet deadline used by [`request`](Self::request)
+    /// and the reader task's framing window.
+    ///
+    /// The reader task snapshots its timeout at spawn, so this only
+    /// affects *new* requests' reply deadlines until the connection is
+    /// recreated — intended for tests and diagnostics, not routine use.
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+    }
+
     /// Send one full packet (header + payload), mirroring
     /// [`ProtocolStream::send`](super::stream::ProtocolStream::send).
     pub async fn send(&self, header: &Header, payload: &[u8]) -> Result<(), Error> {
@@ -149,7 +178,7 @@ impl Connection {
         let mut header = *header;
         header.packet_size = packet_size;
         let mut w = self.write.lock().await;
-        write_packet_vectored(&mut w, &header, payload).await
+        crate::protocol::write_packet_vectored(&mut *w, &header, payload).await
     }
 
     /// Write raw bytes to the socket (one `write_all` for the whole slice).
@@ -186,6 +215,18 @@ impl Connection {
     /// resolves with [`Error::ServerRejected`] immediately. If the future
     /// is cancelled, the slot is removed and a late reply is routed to
     /// [`recv`](Self::recv) as [`Event::UnknownResponse`].
+    ///
+    /// The wait is bounded by [`timeout`](Self::timeout): a server that
+    /// never replies surfaces [`Error::Timeout`] instead of hanging the
+    /// caller forever.
+    ///
+    /// # Errors
+    ///
+    /// - [`ClientError::DuplicateRequest`] if a request with the same
+    ///   (packet_id, device_id) is already awaiting its reply — the v6
+    ///   wire format can't distinguish two identical in-flight requests,
+    ///   so the second is rejected rather than stealing the first's slot.
+    /// - [`Error::Timeout`] if no reply arrives within `timeout`.
     pub async fn request(
         &mut self,
         packet_id: PacketId,
@@ -197,13 +238,21 @@ impl Connection {
         }
 
         // Register the slot *before* sending, so a fast reply can never
-        // arrive before we are ready to receive it.
+        // arrive before we are ready to receive it. A plain `insert`
+        // would silently overwrite an identical in-flight slot and
+        // orphan its caller — reject duplicates instead.
         let (tx, rx) = oneshot::channel();
         let key = (packet_id, device_id);
-        self.table
-            .lock()
-            .await
-            .insert(key, InFlight { tx: Some(tx) });
+        {
+            let mut table = self.table.lock().await;
+            if table.contains_key(&key) {
+                return Err(Error::Client(ClientError::DuplicateRequest {
+                    packet_id,
+                    device_id,
+                }));
+            }
+            table.insert(key, InFlight { tx: Some(tx) });
+        }
 
         let header = Header::new(packet_id, device_id, payload.len() as u32);
         if let Err(e) = self.send(&header, payload).await {
@@ -211,22 +260,30 @@ impl Connection {
             return Err(e);
         }
 
-        // Wait for the reader to deliver the reply. The table lock is
-        // deliberately NOT held here — the reader needs it to complete
-        // the slot, so holding it across the await would deadlock.
+        // Wait for the reader to deliver the reply, bounded by the
+        // per-packet deadline. The table lock is deliberately NOT held
+        // here — the reader needs it to complete the slot, so holding it
+        // across the await would deadlock.
         //
-        // If this future is dropped (cancelled / timeout), the slot is
-        // removed on the way out so a late reply can't be misrouted to a
-        // future request with the same packet ID.
-        let result = rx.await;
+        // On timeout or cancellation the slot is removed on the way out
+        // so a late reply can't be misrouted to a future request with the
+        // same packet ID. Cancellation safety is guaranteed because the
+        // slot removal happens after the await unconditionally — even if
+        // this future is dropped mid-wait, the `InFlight` sender is
+        // dropped with it, and the reader's `tx.send` then fails harmlessly.
+        let result = tokio::time::timeout(self.timeout, rx).await;
         self.table.lock().await.remove(&key);
 
         match result {
-            Ok(result) => result,
+            Ok(Ok(result)) => result,
+            // Deadline fired: the server accepted the packet but never
+            // answered. The slot is already released, so a late reply
+            // becomes an UnknownResponse event.
+            Err(_) => Err(Error::Timeout(self.timeout)),
             // The reader task died mid-request (EOF / malformed frame):
             // the oneshot sender was dropped. Surface the failure
             // instead of hanging.
-            Err(_) => Err(dead_reader_error()),
+            Ok(Err(_)) => Err(dead_reader_error()),
         }
     }
 
@@ -257,9 +314,9 @@ impl Connection {
     /// Returns `false` if the channel is full — the caller should decide
     /// whether dropping is acceptable (it is for reconnect).
     pub fn try_send_event(&self, event: Event) -> bool {
-        // The reader task holds a sender clone; when it's gone and the
-        // owner still holds one, `try_send` on the receiver's side isn't
-        // possible — instead we keep a sender on the Connection too.
+        // The owner keeps a sender clone so it can re-queue events it
+        // pulled off the channel while waiting for a specific packet
+        // (e.g. `send_client_flags`).
         self.events_tx.try_send(event).is_ok()
     }
 
@@ -289,50 +346,6 @@ fn dead_reader_error() -> Error {
         ErrorKind::NotConnected,
         "connection reader task ended",
     ))
-}
-
-/// Send one packet with a vectored (header + payload) write, resuming
-/// from partial writes so a short write can never desync the stream.
-async fn write_packet_vectored(
-    w: &mut OwnedWriteHalf,
-    header: &Header,
-    payload: &[u8],
-) -> Result<(), Error> {
-    let header_bytes = header.serialize();
-    let total = [header_bytes.len(), payload.len()];
-    let mut off = [0usize, 0usize];
-    loop {
-        let written = {
-            let buffers = [
-                IoSlice::new(&header_bytes[off[0]..]),
-                IoSlice::new(&payload[off[1]..]),
-            ];
-            w.write_vectored(&buffers).await?
-        };
-        if written == 0 {
-            return Err(Error::Io(std::io::Error::new(
-                ErrorKind::WriteZero,
-                "write zeroed while sending packet",
-            )));
-        }
-        let mut consumed = written;
-        for i in 0..2 {
-            if consumed == 0 {
-                break;
-            }
-            let remaining_in_slice = total[i] - off[i];
-            if remaining_in_slice <= consumed {
-                consumed -= remaining_in_slice;
-                off[i] = total[i];
-            } else {
-                off[i] += consumed;
-                consumed = 0;
-            }
-        }
-        if off[0] >= total[0] && off[1] >= total[1] {
-            return Ok(());
-        }
-    }
 }
 
 /// The reader task loop: frame packets, route replies, buffer events.
@@ -465,7 +478,8 @@ async fn dispatch(
         let mut guard = write.lock().await;
         // Write errors are ignored — the next socket read surfaces the
         // broken connection to the owner.
-        let _ = write_packet_vectored(&mut guard, &ack_header, &ack_payload).await;
+        let _ =
+            crate::protocol::write_packet_vectored(&mut *guard, &ack_header, &ack_payload).await;
     }
 
     // 4. Otherwise: a known event, or an opaque stray response.
@@ -473,11 +487,21 @@ async fn dispatch(
         Some(Ok(event)) => event,
         // A malformed event or an unknown packet: surface it opaquely
         // instead of killing the reader task.
-        _ => Event::UnknownResponse {
-            device_id: header.device_id,
-            packet_id: header.packet_id.as_raw(),
-            payload,
-        },
+        _ => {
+            log::debug!(
+                "unhandled packet id {} for device {:?} ({} payload bytes)",
+                header.packet_id.as_raw(),
+                header.device_id,
+                payload.len()
+            );
+            Event::UnknownResponse {
+                device_id: header.device_id,
+                packet_id: header.packet_id.as_raw(),
+                payload,
+            }
+        }
     };
-    let _ = events_tx.send(event).await;
+    // Backpressure policy: never block the reader. If the queue is
+    // full, drop the newest event (see `send_or_drop_if_full`).
+    send_or_drop_if_full(events_tx, event);
 }

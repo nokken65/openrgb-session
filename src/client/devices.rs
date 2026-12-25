@@ -76,13 +76,20 @@ impl Client {
 
     /// Cache one controller's descriptor, keeping the fingerprint index in sync.
     ///
-    /// If a *different* device previously held this fingerprint (e.g. a
-    /// rescan reassigned the ID), the stale mapping is dropped first.
+    /// A fingerprint identifies one physical device, so it must map to
+    /// exactly one ID. If any *other* ID previously held this
+    /// fingerprint (e.g. a rescan reassigned IDs, or the same device was
+    /// re-fetched under a new ID), that stale mapping **and its cache
+    /// entry** are dropped: keeping them would leave the displaced
+    /// device's data readable under an old ID — exactly the staleness
+    /// `refresh_device_ids` clears for, reachable when the ID *set* is
+    /// unchanged but a device was replaced in place.
     fn cache_controller_data(&mut self, id: DeviceId, data: ControllerData) {
         let fp = data.fingerprint();
         if let Some(&old_id) = self.fingerprint_index.get(&fp) {
             if old_id != id {
                 self.fingerprint_index.remove(&fp);
+                self.cache.remove(&old_id);
             }
         }
         self.fingerprint_index.insert(fp, id);

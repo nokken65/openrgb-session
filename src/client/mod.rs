@@ -118,12 +118,23 @@ pub struct Client {
 /// [`ProtocolError::UnsupportedProtocolVersion`](crate::ProtocolError::UnsupportedProtocolVersion).
 pub const PROTOCOL_VERSION: u32 = 6;
 
+/// Total budget (seconds) for the `SetClientFlags` → `SetServerFlags`
+/// handshake step. Generous enough for a busy server that pushes events
+/// first; bounded so a server that never answers fails the handshake
+/// with [`Error::Timeout`] instead of hanging `connect` / `reconnect`.
+const HANDSHAKE_TIMEOUT_SECS: u64 = 10;
+
 impl Client {
     /// Connect with the default client name (`"openrgb-v6"`).
     ///
     /// The address is stored as a string for [`reconnect`](Self::reconnect),
     /// which re-resolves it on every call (DNS may have changed since the
     /// first connection).
+    ///
+    /// Accepts anything [`ToString`] — pass `"127.0.0.1:6742"`, a
+    /// `SocketAddr`, or an owned `String`. Tuple forms like
+    /// `("host", 6742)` are **not** accepted; format them first
+    /// (`format!("{host}:{port}")`).
     pub async fn connect(addr: impl ToString) -> Result<Self, Error> {
         Self::connect_with_name(addr.to_string(), "openrgb-v6").await
     }
@@ -227,6 +238,11 @@ impl Client {
     ///
     /// Useful after a `ConnectionReset` / timeout. Fire-and-forget writes
     /// (`set_leds`, etc.) between failure and reconnect are lost.
+    /// **Concurrent requests:** any `request` still parked on the old
+    /// connection when `reconnect` is called fails with
+    /// [`Error::Io`] (`NotConnected`) — `shutdown` aborts the reader and
+    /// drops its oneshot senders. Callers awaiting a reply at reconnect
+    /// time must treat that as "retry after reconnect".
     pub async fn reconnect(&mut self) -> Result<(), Error> {
         // Tear down the old reader task and socket first.
         self.conn.shutdown().await;
@@ -299,28 +315,35 @@ impl Client {
 
         // `SetServerFlags` is a response-style packet with no request
         // counterpart, so it can't go through `Connection::request`'s
-        // slot table. Wait for it on the event channel instead.
+        // slot table. Wait for it on the event channel instead — bounded
+        // by the connection's read timeout so a server that never sends
+        // it fails the handshake instead of hanging connect/reconnect.
         let header = Header::new(PacketId::SetClientFlags, DeviceId(0), payload.len() as u32);
         self.conn.send(&header, &payload).await?;
 
+        // Total handshake budget: generous enough for a busy server that
+        // pushes events first, bounded so a server that never sends
+        // SetServerFlags fails connect/reconnect instead of hanging.
+        let deadline = Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
+        let started = std::time::Instant::now();
         loop {
-            match self.conn.recv().await {
-                Some(Event::ServerFlags(flags)) => {
+            let remaining = deadline.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(Error::Timeout(deadline));
+            }
+            match self.conn.recv_timeout(remaining).await {
+                Ok(Some(Event::ServerFlags(flags))) => {
                     self.server_flags = flags;
                     return Ok(());
                 }
-                Some(other) => {
+                Ok(Some(other)) => {
                     // Keep unsolicited packets instead of dropping them.
                     if !self.conn.try_send_event(other) {
                         log::warn!("event channel full during send_client_flags; dropping event");
                     }
                 }
-                None => {
-                    return Err(Error::Io(std::io::Error::new(
-                        std::io::ErrorKind::NotConnected,
-                        "connection closed while waiting for SetServerFlags",
-                    )));
-                }
+                Ok(None) => continue, // per-call timeout, keep waiting within the deadline
+                Err(e) => return Err(e),
             }
         }
     }

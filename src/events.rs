@@ -145,9 +145,12 @@ pub enum Event {
     /// A profile was loaded by the local client; payload is the full profile JSON.
     ProfileLoaded(String),
 
-    /// A profile is about to load — server waits for ACK.
+    /// A profile is about to load.
     ///
-    /// The client sends an ACK automatically when this event is parsed.
+    /// The connection's reader task ACKs this packet **immediately** on
+    /// arrival (before the event is queued), so the server is never
+    /// blocked on a slow consumer. The event is still surfaced for
+    /// observability — consumers don't need to ACK anything themselves.
     ProfileAboutToLoad,
 
     /// Profile list changed; payload is the new list.

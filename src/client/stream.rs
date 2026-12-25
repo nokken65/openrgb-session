@@ -14,8 +14,6 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use std::io::IoSlice;
-
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpStream, ToSocketAddrs};
@@ -73,7 +71,13 @@ impl ProtocolStream {
         })
     }
 
-    /// Override the timeout applied to each `read` call.
+    /// Override the timeout applied to each [`read`](Self::read) call.
+    ///
+    /// **Note:** once the stream is handed to
+    /// [`Connection::spawn`](crate::client::Connection), the reader task
+    /// snapshots the timeout a single time — later calls here do **not**
+    /// affect the client's request/event path. Use this only while
+    /// driving a [`ProtocolStream`] directly.
     pub fn set_timeout(&mut self, timeout: Duration) {
         self.timeout = timeout;
     }
@@ -111,45 +115,9 @@ impl ProtocolStream {
         header.packet_size = packet_size;
         // Vectored write: header + payload leave without copying either
         // into a scratch buffer (matters for large UpdateLeds payloads).
-        // `write_vectored` may stop part-way, so track per-slice offsets
-        // and resume from there — a partial write can never desync the
-        // stream.
-        let header_bytes = header.serialize();
-        let total = [header_bytes.len(), payload.len()];
-        let mut off = [0usize, 0usize];
-        loop {
-            let written = {
-                let buffers = [
-                    IoSlice::new(&header_bytes[off[0]..]),
-                    IoSlice::new(&payload[off[1]..]),
-                ];
-                self.stream.write_vectored(&buffers).await?
-            };
-            if written == 0 {
-                return Err(Error::Io(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "write zeroed while sending packet",
-                )));
-            }
-            // Advance the offsets past what was written.
-            let mut consumed = written;
-            for i in 0..2 {
-                if consumed == 0 {
-                    break;
-                }
-                let remaining_in_slice = total[i] - off[i];
-                if remaining_in_slice <= consumed {
-                    consumed -= remaining_in_slice;
-                    off[i] = total[i];
-                } else {
-                    off[i] += consumed;
-                    consumed = 0;
-                }
-            }
-            if off[0] >= total[0] && off[1] >= total[1] {
-                return Ok(());
-            }
-        }
+        // Partial-write resumption lives in the shared helper so this
+        // path and the connection's write path can't drift apart.
+        crate::protocol::write_packet_vectored(&mut self.stream, &header, payload).await
     }
 
     /// Read one full packet from the server.

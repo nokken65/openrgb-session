@@ -234,4 +234,22 @@ pub enum ClientError {
     /// from the server.
     #[error("operation requires local client status (server did not grant {LOCAL_CLIENT})", LOCAL_CLIENT = crate::consts::server_flag::LOCAL_CLIENT)]
     NotLocalClient,
+
+    /// A request with the same (packet id, device id) is already awaiting
+    /// its reply.
+    ///
+    /// The v6 protocol matches replies by (packet_id, device_id) alone,
+    /// so two concurrent requests to the same target are
+    /// indistinguishable on the wire. The second request is rejected
+    /// client-side instead of silently stealing the first one's reply
+    /// slot.
+    #[error(
+        "a request with packet id {packet_id:?} for device {device_id:?} is already in flight"
+    )]
+    DuplicateRequest {
+        /// Packet ID of the conflicting request.
+        packet_id: crate::protocol::PacketId,
+        /// Device ID of the conflicting request.
+        device_id: crate::protocol::DeviceId,
+    },
 }

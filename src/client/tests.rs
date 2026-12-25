@@ -592,3 +592,121 @@ async fn resize_zone_rejects_zone_without_flag() {
     ));
     server.await.unwrap();
 }
+
+/// A server that accepts a request but never replies must surface
+/// `Error::Timeout` instead of hanging the caller (C2).
+#[tokio::test]
+async fn request_times_out_when_server_silent() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(7)]).await;
+
+        // Accept the RequestControllerData but never answer it.
+        let mut buf = [0u8; 16];
+        sock.read_exact(&mut buf).await.unwrap();
+        let h = Header::parse(&buf).unwrap();
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        let mut vbuf = [0u8; 4];
+        sock.read_exact(&mut vbuf).await.unwrap();
+        // Hold the socket open briefly so the client sees a live
+        // connection, then drop — the test only cares about the timeout.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    // Shrink the per-packet deadline so the test doesn't wait 5s.
+    client
+        .conn
+        .set_timeout(std::time::Duration::from_millis(200));
+
+    let started = std::time::Instant::now();
+    let err = client
+        .request(PacketId::RequestControllerData, DeviceId(7), &[0, 0, 0, 0])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Timeout(_)),
+        "expected Error::Timeout, got {err:?}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    let _ = server.await;
+}
+
+/// When the same physical device (same fingerprint) is re-cached under a
+/// *different* ID, the stale ID's mapping and cache entry must be evicted
+/// (A1) — a fingerprint must resolve to exactly one ID.
+#[tokio::test]
+async fn cache_evicts_stale_entry_on_id_reassignment() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        // Two IDs, one physical device (serial SAME) behind each fetch.
+        mock_controller_count(&mut sock, vec![DeviceId(7), DeviceId(8)]).await;
+
+        // Fetch #1 → device served under ID 7.
+        let mut buf = [0u8; 16];
+        sock.read_exact(&mut buf).await.unwrap();
+        let h = Header::parse(&buf).unwrap();
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        let mut vbuf = [0u8; 4];
+        sock.read_exact(&mut vbuf).await.unwrap();
+
+        let mut dev = mock_controller(7);
+        dev.serial = "SAME".into();
+        let mut w = ByteWriter::new();
+        dev.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        let resp = Header::new(
+            PacketId::RequestControllerData,
+            DeviceId(7),
+            payload.len() as u32,
+        );
+        sock.write_all(&resp.serialize()).await.unwrap();
+        sock.write_all(&payload).await.unwrap();
+
+        // Fetch #2 → the *same* device (serial SAME) now answered under ID 8.
+        sock.read_exact(&mut buf).await.unwrap();
+        let h = Header::parse(&buf).unwrap();
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        let mut vbuf = [0u8; 4];
+        sock.read_exact(&mut vbuf).await.unwrap();
+
+        let mut dev = mock_controller(8);
+        dev.serial = "SAME".into();
+        let mut w = ByteWriter::new();
+        dev.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        let resp = Header::new(
+            PacketId::RequestControllerData,
+            DeviceId(8),
+            payload.len() as u32,
+        );
+        sock.write_all(&resp.serialize()).await.unwrap();
+        sock.write_all(&payload).await.unwrap();
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    let fp = client
+        .get_controller_data(DeviceId(7))
+        .await
+        .unwrap()
+        .fingerprint();
+    assert_eq!(client.find_by_fingerprint(fp.as_str()), Some(DeviceId(7)));
+
+    // Same device re-appears under ID 8: the fingerprint must now resolve
+    // to 8, and the stale ID-7 entry must be gone from both index and cache.
+    client.get_controller_data(DeviceId(8)).await.unwrap();
+    assert_eq!(client.find_by_fingerprint(fp.as_str()), Some(DeviceId(8)));
+    assert!(
+        client.cached(DeviceId(7)).is_none(),
+        "stale cache entry for displaced ID survived"
+    );
+    server.await.unwrap();
+}

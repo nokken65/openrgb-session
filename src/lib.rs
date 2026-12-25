@@ -1,4 +1,4 @@
-//! # openrgb-v6
+//! # openrgb-rs-helper
 //!
 //! From-scratch Rust client for the OpenRGB SDK, targeting **protocol v6 only**.
 //!
@@ -6,8 +6,9 @@
 //!
 //! - **v6 only.** No v4/v5 index-based addressing. Devices have a stable
 //!   [`DeviceId`], not an array index.
-//! - **Sync protocol, async client.** Parsing/serialization are sync; `tokio`
-//!   lives only in the client layer (added later).
+//! - **Sync protocol, async client.** Parsing/serialization are sync;
+//!   `tokio` lives only in the client layer, which runs a background
+//!   reader task (see [`client::connection`]).
 //! - **`Result` everywhere.** No panics on malformed server data.
 //! - **`#[non_exhaustive]`** on public enums, so we can add variants without
 //!   breaking downstream code.

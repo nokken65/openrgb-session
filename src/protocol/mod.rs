@@ -68,3 +68,59 @@ impl core::fmt::Display for PluginIndex {
         self.0.fmt(f)
     }
 }
+
+/// Send one packet (header + payload) as a vectored write, resuming from
+/// partial writes so a short write can never desync the stream.
+///
+/// Shared by [`ProtocolStream::send`](crate::client::ProtocolStream::send)
+/// and the connection's write path so the two can't drift apart (audit #24
+/// duplication). `write_vectored` may stop part-way; per-slice offsets
+/// track progress and the loop resumes from there.
+pub async fn write_packet_vectored<W>(
+    w: &mut W,
+    header: &Header,
+    payload: &[u8],
+) -> Result<(), crate::error::Error>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use std::io::{ErrorKind, IoSlice};
+    use tokio::io::AsyncWriteExt;
+
+    let header_bytes = header.serialize();
+    let total = [header_bytes.len(), payload.len()];
+    let mut off = [0usize, 0usize];
+    loop {
+        let written = {
+            let buffers = [
+                IoSlice::new(&header_bytes[off[0]..]),
+                IoSlice::new(&payload[off[1]..]),
+            ];
+            w.write_vectored(&buffers).await?
+        };
+        if written == 0 {
+            return Err(crate::error::Error::Io(std::io::Error::new(
+                ErrorKind::WriteZero,
+                "write zeroed while sending packet",
+            )));
+        }
+        // Advance the offsets past what was written.
+        let mut consumed = written;
+        for i in 0..2 {
+            if consumed == 0 {
+                break;
+            }
+            let remaining_in_slice = total[i] - off[i];
+            if remaining_in_slice <= consumed {
+                consumed -= remaining_in_slice;
+                off[i] = total[i];
+            } else {
+                off[i] += consumed;
+                consumed = 0;
+            }
+        }
+        if off[0] >= total[0] && off[1] >= total[1] {
+            return Ok(());
+        }
+    }
+}
