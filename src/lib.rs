@@ -34,8 +34,8 @@ pub use events::{signal_reason, AckStatus, Event, SignalUpdatePayload};
 pub use fingerprint::{DeviceChanges, DeviceFingerprint};
 pub use protocol::{
     Color, ColorMode, ControllerData, ControllerList, DeviceId, Header, LedData, MatrixMap,
-    ModeData, PacketId, UpdateLeds, UpdateSingleLed, UpdateZoneLeds, ZoneData, ZoneSegment,
-    ZoneType,
+    ModeData, PacketId, PluginIndex, UpdateLeds, UpdateSingleLed, UpdateZoneLeds, ZoneData,
+    ZoneSegment, ZoneType,
 };
 
 #[cfg(feature = "test-utils")]

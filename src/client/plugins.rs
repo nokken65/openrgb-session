@@ -2,7 +2,7 @@
 
 use crate::error::Error;
 use crate::protocol::packets::{plugin, PluginInfo};
-use crate::protocol::{ByteWriter, DeviceId, PacketId};
+use crate::protocol::{ByteWriter, DeviceId, PacketId, PluginIndex};
 
 use super::Client;
 
@@ -22,7 +22,7 @@ impl Client {
     /// If the plugin doesn't reply, the stream timeout fires.
     pub async fn plugin_specific(
         &mut self,
-        plugin_index: u32,
+        plugin_index: PluginIndex,
         packet_type: u32,
         data: &[u8],
     ) -> Result<Vec<u8>, Error> {
@@ -30,7 +30,7 @@ impl Client {
         w.write_u32(packet_type);
         w.write_bytes(data);
         let payload = w.into_bytes();
-        self.request(PacketId::PluginSpecific, DeviceId(plugin_index), &payload)
+        self.request(PacketId::PluginSpecific, DeviceId(plugin_index.raw()), &payload)
             .await
     }
 }

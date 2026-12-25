@@ -73,7 +73,7 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
 
         // ── Zone geometry ────────────────────────────────────────────
         for (zi, zone) in data.zones.iter().enumerate() {
-            let zidx = zi as u32;
+            let zidx = zi as i32;
             println!(
                 "  zone[{zi}] {:?}: type={:?} leds={}/{}..{} flags={:#x}",
                 zone.name,
@@ -89,14 +89,14 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
                     | zone_flag::MANUALLY_CONFIGURABLE_SIZE_EFFECTS_ONLY)
                 != 0;
             if configurable_size && zone.leds_count > zone.leds_min {
-                let new_size = zone.leds_count - 1;
+                let new_size = (zone.leds_count - 1) as i32;
                 println!(
                     "    resize_zone {zidx}: {} -> {}",
                     zone.leds_count, new_size
                 );
                 client.resize_zone(*id, zidx, new_size).await?;
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                client.resize_zone(*id, zidx, zone.leds_count).await?;
+                client.resize_zone(*id, zidx, zone.leds_count as i32).await?;
                 println!("    resized back to {}", zone.leds_count);
             } else {
                 println!("    zone not resizable (or already at min) — skip resize");

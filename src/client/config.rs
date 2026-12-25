@@ -163,13 +163,13 @@ impl Client {
     /// # Errors
     ///
     /// Returns [`ProtocolError::NegativeValue`] if `zone_idx` or `new_size`
-    /// exceeds [`i32::MAX`] — the wire format carries signed 32-bit ints,
-    /// so larger values would silently wrap to negatives.
+    /// is negative — the wire format carries signed 32-bit ints, matching
+    /// the C++ `ResizeZone(int, int)` API.
     pub async fn resize_zone(
         &mut self,
         id: DeviceId,
-        zone_idx: u32,
-        new_size: u32,
+        zone_idx: i32,
+        new_size: i32,
     ) -> Result<(), Error> {
         if !self.cache.contains_key(&id) {
             self.get_controller_data(id).await?;
@@ -190,9 +190,11 @@ impl Client {
         self.stream.send(&header, &payload).await?;
 
         if let Some(cached) = self.cache.get_mut(&id) {
-            if let Some(zone) = cached.zones.get_mut(zone_idx as usize) {
-                zone.leds_count = new_size;
-                zone.flags |= zone_flag::MANUALLY_CONFIGURED_SIZE;
+            if let Ok(idx) = usize::try_from(zone_idx) {
+                if let Some(zone) = cached.zones.get_mut(idx) {
+                    zone.leds_count = new_size as u32;
+                    zone.flags |= zone_flag::MANUALLY_CONFIGURED_SIZE;
+                }
             }
             // The controller-level `leds`/`colors` vectors are a flat layout
             // spanning all zones; the wire protocol gives no way to know how
@@ -209,7 +211,7 @@ impl Client {
     /// Clear all segments from a zone.
     ///
     /// Requires `zone_flag::MANUALLY_CONFIGURABLE_SEGMENTS` on the zone.
-    pub async fn clear_segments(&mut self, id: DeviceId, zone_idx: u32) -> Result<(), Error> {
+    pub async fn clear_segments(&mut self, id: DeviceId, zone_idx: i32) -> Result<(), Error> {
         if !self.cache.contains_key(&id) {
             self.get_controller_data(id).await?;
         }
@@ -227,9 +229,11 @@ impl Client {
         self.stream.send(&header, &payload).await?;
 
         if let Some(cached) = self.cache.get_mut(&id) {
-            if let Some(zone) = cached.zones.get_mut(zone_idx as usize) {
-                zone.segments.clear();
-                zone.flags &= !zone_flag::MANUALLY_CONFIGURED_SEGMENTS;
+            if let Ok(idx) = usize::try_from(zone_idx) {
+                if let Some(zone) = cached.zones.get_mut(idx) {
+                    zone.segments.clear();
+                    zone.flags &= !zone_flag::MANUALLY_CONFIGURED_SEGMENTS;
+                }
             }
         }
         Ok(())
@@ -241,7 +245,7 @@ impl Client {
     pub async fn add_segment(
         &mut self,
         id: DeviceId,
-        zone_idx: u32,
+        zone_idx: i32,
         segment: &ZoneSegment,
     ) -> Result<(), Error> {
         if !self.cache.contains_key(&id) {
@@ -261,9 +265,11 @@ impl Client {
         self.stream.send(&header, &payload).await?;
 
         if let Some(cached) = self.cache.get_mut(&id) {
-            if let Some(zone) = cached.zones.get_mut(zone_idx as usize) {
-                zone.segments.push(segment.clone());
-                zone.flags |= zone_flag::MANUALLY_CONFIGURED_SEGMENTS;
+            if let Ok(idx) = usize::try_from(zone_idx) {
+                if let Some(zone) = cached.zones.get_mut(idx) {
+                    zone.segments.push(segment.clone());
+                    zone.flags |= zone_flag::MANUALLY_CONFIGURED_SEGMENTS;
+                }
             }
         }
         Ok(())
@@ -280,7 +286,7 @@ impl Client {
     pub async fn configure_zone(
         &mut self,
         id: DeviceId,
-        zone_idx: u32,
+        zone_idx: i32,
         zone: &ZoneData,
     ) -> Result<(), Error> {
         if !self.cache.contains_key(&id) {
@@ -307,20 +313,23 @@ impl Client {
         self.stream.send(&header, &payload).await?;
 
         if let Some(cached) = self.cache.get_mut(&id) {
-            if let Some(cached_zone) = cached.zones.get_mut(zone_idx as usize) {
-                *cached_zone = zone.clone();
+            if let Ok(idx) = usize::try_from(zone_idx) {
+                if let Some(cached_zone) = cached.zones.get_mut(idx) {
+                    *cached_zone = zone.clone();
+                }
             }
         }
         Ok(())
     }
 
     /// Look up a zone's flags from the cache.
-    fn zone_flags(&self, id: DeviceId, zone_idx: u32) -> Result<u32, Error> {
+    fn zone_flags(&self, id: DeviceId, zone_idx: i32) -> Result<u32, Error> {
         let data = self
             .cache
             .get(&id)
             .ok_or(Error::Protocol(ProtocolError::NotCached(id)))?;
-        let idx = zone_idx as usize;
+        let idx = usize::try_from(zone_idx)
+            .map_err(|_| ProtocolError::InvalidZoneIndex(zone_idx))?;
         let zone = data.zones.get(idx).ok_or({
             Error::Protocol(ProtocolError::ZoneIndexOutOfRange {
                 idx,

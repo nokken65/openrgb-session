@@ -14,50 +14,58 @@ use crate::protocol::ByteWriter;
 
 /// Payload of `NET_PACKET_ID_RGBCONTROLLER_RESIZEZONE` (1000).
 ///
-/// No `data_size` field — payload is exactly 8 bytes.
+/// No `data_size` field — payload is exactly 8 bytes. Both fields are
+/// signed `i32` on the wire (the C++ API is `ResizeZone(int, int)`).
 ///
 /// # Errors
 ///
-/// Returns [`ProtocolError::NegativeValue`] if either index would wrap
-/// negative through the wire's `i32` fields (i.e. values above
-/// [`i32::MAX as u32`]).
+/// Returns [`ProtocolError::NegativeValue`] if `new_size` is negative.
+/// A negative `zone_idx` is rejected here too — the cache lookup can't
+/// address it, and every real device indexes zones from zero.
 pub fn serialize_resize_zone(
-    zone_idx: u32,
-    new_size: u32,
+    zone_idx: i32,
+    new_size: i32,
     w: &mut ByteWriter,
 ) -> Result<(), ProtocolError> {
-    // The wire carries signed i32s; a u32 above i32::MAX would silently
-    // wrap to a negative number. Reject it instead.
-    if zone_idx > i32::MAX as u32 {
+    if zone_idx < 0 {
         return Err(ProtocolError::NegativeValue {
             field: "zone_idx",
             value: zone_idx as i64,
         });
     }
-    if new_size > i32::MAX as u32 {
+    if new_size < 0 {
         return Err(ProtocolError::NegativeValue {
             field: "new_size",
             value: new_size as i64,
         });
     }
-    w.write_i32(zone_idx as i32);
-    w.write_i32(new_size as i32);
+    w.write_i32(zone_idx);
+    w.write_i32(new_size);
     Ok(())
 }
 
 /// Payload of `NET_PACKET_ID_RGBCONTROLLER_CLEARSEGMENTS` (1001).
 ///
 /// No `data_size` field — payload is exactly 4 bytes.
-pub fn serialize_clear_segments(zone_idx: u32, w: &mut ByteWriter) {
-    w.write_i32(zone_idx as i32);
+pub fn serialize_clear_segments(zone_idx: i32, w: &mut ByteWriter) {
+    w.write_i32(zone_idx);
 }
 
 /// Payload of `NET_PACKET_ID_RGBCONTROLLER_ADDSEGMENT` (1002).
+///
+/// The `zone_idx` field is an unsigned `u32` on the wire (per SDK docs),
+/// while the C++ API takes `int zone` — a negative index is rejected.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::InvalidZoneIndex`] if `zone_idx` is negative.
 pub fn serialize_add_segment(
-    zone_idx: u32,
+    zone_idx: i32,
     segment: &ZoneSegment,
     w: &mut ByteWriter,
 ) -> Result<(), ProtocolError> {
+    let zone_idx =
+        u32::try_from(zone_idx).map_err(|_| ProtocolError::InvalidZoneIndex(zone_idx))?;
     let mut seg_w = ByteWriter::new();
     segment.serialize(&mut seg_w)?;
     let seg_bytes = seg_w.into_bytes();
@@ -74,11 +82,20 @@ pub fn serialize_add_segment(
 /// The `zone`'s `flags` field controls which properties are updated on the
 /// server — set `MANUALLY_CONFIGURED_*` flags to mark the properties you
 /// want to change.
+///
+/// The `zone_idx` field is an unsigned `u32` on the wire (per SDK docs),
+/// while the C++ API takes `int zone_idx` — a negative index is rejected.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::InvalidZoneIndex`] if `zone_idx` is negative.
 pub fn serialize_configure_zone(
-    zone_idx: u32,
+    zone_idx: i32,
     zone: &ZoneData,
     w: &mut ByteWriter,
 ) -> Result<(), ProtocolError> {
+    let zone_idx =
+        u32::try_from(zone_idx).map_err(|_| ProtocolError::InvalidZoneIndex(zone_idx))?;
     let mut zone_w = ByteWriter::new();
     zone.serialize(&mut zone_w)?;
     let zone_bytes = zone_w.into_bytes();
@@ -106,18 +123,54 @@ mod tests {
         assert_eq!(i32::from_le_bytes(bytes[4..8].try_into().unwrap()), 30);
     }
 
-    /// Values above i32::MAX must be rejected instead of silently wrapping
-    /// negative on the wire.
+    /// Negative values must be rejected — the wire carries signed i32s,
+    /// and a negative zone index can't be addressed.
     #[test]
-    fn resize_zone_rejects_overflow() {
+    fn resize_zone_rejects_negative() {
         let mut w = ByteWriter::new();
         assert!(matches!(
-            serialize_resize_zone(2, u32::MAX, &mut w),
+            serialize_resize_zone(2, -1, &mut w),
             Err(ProtocolError::NegativeValue { field: "new_size", .. })
         ));
         assert!(matches!(
-            serialize_resize_zone(u32::MAX, 30, &mut w),
+            serialize_resize_zone(-1, 30, &mut w),
             Err(ProtocolError::NegativeValue { field: "zone_idx", .. })
+        ));
+    }
+
+    /// AddSegment/ConfigureZone carry zone_idx as u32 on the wire; a
+    /// negative i32 must be rejected instead of wrapping.
+    #[test]
+    fn negative_zone_idx_rejected_for_add_segment_and_configure_zone() {
+        let mut w = ByteWriter::new();
+        let seg = ZoneSegment {
+            name: "Top".into(),
+            segment_type: 1,
+            start_idx: 0,
+            leds_count: 3,
+            matrix: None,
+            flags: 0,
+        };
+        assert!(matches!(
+            serialize_add_segment(-1, &seg, &mut w),
+            Err(ProtocolError::InvalidZoneIndex(-1))
+        ));
+        let zone = ZoneData {
+            name: "Zone".into(),
+            zone_type: ZoneType::Linear,
+            leds_min: 1,
+            leds_max: 60,
+            leds_count: 30,
+            matrix: None,
+            segments: vec![],
+            flags: 0,
+            active_mode: -1,
+            modes: vec![],
+            display_name: "".into(),
+        };
+        assert!(matches!(
+            serialize_configure_zone(-1, &zone, &mut w),
+            Err(ProtocolError::InvalidZoneIndex(-1))
         ));
     }
 

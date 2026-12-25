@@ -39,3 +39,32 @@ impl DeviceId {
         self.0
     }
 }
+
+/// Plugin index in the `GetPluginList` response.
+///
+/// `PluginSpecific` packets are addressed by putting this index in the
+/// packet's device-ID field. Like [`DeviceId`], it's a newtype so a raw
+/// device ID can't be passed where a plugin index is expected (and vice
+/// versa).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
+pub struct PluginIndex(pub u32);
+
+impl PluginIndex {
+    /// Wrap a raw u32 into a `PluginIndex`.
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    /// Unwrap into the raw u32 value (as it appears on the wire).
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+impl core::fmt::Display for PluginIndex {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.fmt(f)
+    }
+}

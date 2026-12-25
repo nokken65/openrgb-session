@@ -1,7 +1,7 @@
 //! PluginManager payloads (IDs 200-201).
 
 use crate::error::ProtocolError;
-use crate::protocol::ByteReader;
+use crate::protocol::{ByteReader, PluginIndex};
 
 /// One entry in `GetPluginList` response.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,8 +13,8 @@ pub struct PluginInfo {
     pub description: String,
     /// Plugin version string.
     pub version: String,
-    /// Plugin index — use as `DeviceId(plugin_index)` in `PluginSpecific`.
-    pub index: u32,
+    /// Plugin index — pass to [`Client::plugin_specific`].
+    pub index: PluginIndex,
     /// SDK protocol version the plugin was built against.
     pub protocol_version: u32,
 }
@@ -35,7 +35,7 @@ pub fn parse_plugin_list(payload: &[u8]) -> Result<Vec<PluginInfo>, ProtocolErro
             name,
             description,
             version,
-            index,
+            index: PluginIndex::new(index),
             protocol_version,
         });
     }
@@ -67,7 +67,7 @@ mod tests {
         assert_eq!(parsed[0].name, "Effects");
         assert_eq!(parsed[0].description, "OpenRGB Effects Plugin");
         assert_eq!(parsed[0].version, "0.9");
-        assert_eq!(parsed[0].index, 1);
+        assert_eq!(parsed[0].index, PluginIndex::new(1));
         assert_eq!(parsed[0].protocol_version, 4);
     }
 
