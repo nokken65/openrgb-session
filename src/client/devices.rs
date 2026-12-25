@@ -136,13 +136,19 @@ impl Client {
 
     /// Find all controllers of the given device type.
     ///
-    /// Device types per RGBController API: `0=Motherboard`, `1=DRAM`,
-    /// `2=GPU`, `3=Cooler`, `4=LED Strip`, `5=Keyboard`, `6=Mouse`,
-    /// `7=Mousemat`, `8=Headset`, `9=Headset Stand`, `10=Gamepad`,
-    /// `11=Light`, `12=Speaker`, `13=Virtual`, `14=Storage`, `15=Case`,
-    /// `16=Microphone`, `17=Accessory`, `18=Keypad`, `19=Laptop`,
-    /// `20=Monitor`, `21=Unknown`.
-    pub async fn find_by_type(&mut self, device_type: i32) -> Result<Vec<DeviceId>, Error> {
+    /// Accepts either a raw `i32` or a typed
+    /// [`DeviceType`](crate::DeviceType) via `Into<i32>`:
+    ///
+    /// ```no_run
+    /// # use openrgb_rs_helper::{Client, DeviceType};
+    /// # async fn demo(client: &mut Client) -> Result<(), openrgb_rs_helper::Error> {
+    /// let keyboards = client.find_by_type(DeviceType::Keyboard).await?;
+    /// let gpus = client.find_by_type(2i32).await?; // raw wire value still works
+    /// # let _ = (keyboards, gpus);
+    /// # Ok(()) }
+    /// ```
+    pub async fn find_by_type(&mut self, device_type: impl Into<i32>) -> Result<Vec<DeviceId>, Error> {
+        let device_type = device_type.into();
         if self.cache.len() < self.device_ids.len() {
             self.sync_controllers().await?;
         }

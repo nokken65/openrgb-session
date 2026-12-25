@@ -33,6 +33,7 @@ pub mod consts;
 pub mod fingerprint;
 
 pub use client::{Client, Command, ProtocolStream};
+pub use consts::DeviceType;
 pub use error::{ClientError, Error, ProtocolError};
 pub use events::{signal_reason, AckStatus, Event, SignalUpdatePayload};
 pub use fingerprint::{DeviceChanges, DeviceFingerprint};
