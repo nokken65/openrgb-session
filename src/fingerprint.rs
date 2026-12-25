@@ -1,0 +1,221 @@
+//! Stable device fingerprints that survive rescan / hotplug.
+//!
+//! `DeviceId` in protocol v6 is a unique 32-bit handle, but OpenRGB
+//! reassigns IDs on `RescanDevices` — the "IDs stay the same" promise.
+//! from the SDK doc only holds for hotplug *without* rescan. To key a
+//! device across rescans (e.g., in a bridge's state map, in a GUI's
+//! layout, in user config), use [`ControllerData::fingerprint`].
+//!
+//! # Example
+//!
+//! ```no_run
+//! # use openrgb_rs_helper::*;
+//! # async fn demo(client: &mut OpenRgbClient) -> Result<(), Error> {
+//! client.sync_controllers().await?;
+//! for (id, data) in client.cached_all() {
+//!     println!("{:?} = {}", data.fingerprint(), data.name);
+//! }
+//!
+//! // Later, after a rescan:
+//! client.rescan_devices().await?;
+//! // wait for DetectionComplete …
+//! let changes = client.resync_devices().await?;
+//! for (fp, old_id, new_id) in &changes.id_changed {
+//!     println!("{}: {:?} -> {:?}", fp, old_id, new_id);
+//! }
+//! # Ok(())
+//! # }
+//! ```
+
+use crate::protocol::{ControllerData, DeviceId};
+
+/// A stable key for a physical device that survives rescan and hotplug.
+/// Built by [`ControllerData::fingerprint`]. Not meant to be parsed —
+/// compare for equality or use as a map key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
+pub struct DeviceFingerprint(String);
+
+impl DeviceFingerprint {
+    /// Underlying string. Format is stable enough to log, but don't
+    /// parse it — treat it as an opaque key.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for DeviceFingerprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl ControllerData {
+    /// A stable key for this controller across rescans.
+    ///
+    /// Format:
+    /// 1. `serial:<serial>` — if `serial` is non-empty (after trim).
+    /// 2. `loc:<name>|<vendor>|<location>` — if `location` is non-empty.
+    /// 3. `type:<name>|<vendor>|<device_type>` — last resort.
+    ///
+    /// # Caveats
+    ///
+    /// - Two devices with the same non-empty `serial` will collide (bad
+    ///   manufacturer firmware). `resync_devices` will then see only one
+    ///   of them in the diff.
+    /// - `display_name` (user-renamed via `configure_device`) is **not**
+    ///   used — only the base `name`. Renaming doesn't change the
+    ///   fingerprint.
+    /// - Moving a `serial`-less device to another USB port changes its
+    ///   `location`, hence its fingerprint. Devices with `serial` are
+    ///   immune.
+    pub fn fingerprint(&self) -> DeviceFingerprint {
+        let serial = self.serial.trim();
+        if !serial.is_empty() {
+            return DeviceFingerprint(format!("serial:{serial}"));
+        }
+        let location = self.location.trim();
+        if !location.is_empty() {
+            return DeviceFingerprint(format!("loc:{}|{}|{}", self.name, self.vendor, location));
+        }
+        DeviceFingerprint(format!(
+            "type:{}|{}|{}",
+            self.name, self.vendor, self.device_type
+        ))
+    }
+}
+
+/// Result of [`crate::OpenRgbClient::resync_devices`]: what changed
+/// between the old and new device list, keyed by fingerprint.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DeviceChanges {
+    /// Fingerprints of devices that appeared since the last resync.
+    pub added: Vec<DeviceFingerprint>,
+
+    /// Fingerprints of devices that disappeared.
+    pub removed: Vec<DeviceFingerprint>,
+
+    /// Fingerprints of devices whose `DeviceId` changed (same physical
+    /// device, new handle — typical after `rescan_devices`).
+    pub id_changed: Vec<(DeviceFingerprint, DeviceId, DeviceId)>,
+
+    /// Fingerprints of devices that were present before and after with
+    /// the same `DeviceId`. Their `ControllerData` may still have
+    /// changed — re-read from cache if you need the latest.
+    pub unchanged: Vec<DeviceFingerprint>,
+}
+
+impl DeviceChanges {
+    /// True if nothing was added, removed, or reassigned.
+    ///
+    /// Note: `unchanged` is **not** considered — if all devices are the
+    /// same, `is_empty()` returns `true`.
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.id_changed.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_controller() -> ControllerData {
+        ControllerData {
+            device_type: 0,
+            name: String::new(),
+            vendor: String::new(),
+            description: String::new(),
+            version: String::new(),
+            serial: String::new(),
+            location: String::new(),
+            active_mode: 0,
+            modes: vec![],
+            zones: vec![],
+            leds: vec![],
+            colors: vec![],
+            led_display_names: vec![],
+            flags: 0,
+            display_name: String::new(),
+            configuration: String::new(),
+        }
+    }
+
+    #[test]
+    fn fingerprint_uses_serial_first() {
+        let mut d = minimal_controller();
+        d.serial = "ABC123".into();
+        d.location = "I2C: bus 0".into();
+        d.name = "Board".into();
+        assert_eq!(d.fingerprint().as_str(), "serial:ABC123");
+    }
+
+    #[test]
+    fn fingerprint_falls_back_to_location() {
+        let mut d = minimal_controller();
+        d.location = "I2C: bus 0".into();
+        d.name = "Board".into();
+        d.vendor = "Acme".into();
+        assert_eq!(d.fingerprint().as_str(), "loc:Board|Acme|I2C: bus 0");
+    }
+
+    #[test]
+    fn fingerprint_falls_back_to_type() {
+        let mut d = minimal_controller();
+        d.name = "Unknown".into();
+        d.vendor = "V".into();
+        d.device_type = 5;
+        assert_eq!(d.fingerprint().as_str(), "type:Unknown|V|5");
+    }
+
+    #[test]
+    fn whitespace_serial_falls_through() {
+        let mut d = minimal_controller();
+        d.serial = "   ".into();
+        d.location = "L".into();
+        d.name = "N".into();
+        d.vendor = "V".into();
+        assert!(d.fingerprint().as_str().starts_with("loc:"));
+    }
+
+    #[test]
+    fn whitespace_location_falls_through() {
+        let mut d = minimal_controller();
+        d.serial = "".into();
+        d.location = "   ".into();
+        d.name = "N".into();
+        d.vendor = "V".into();
+        d.device_type = 2;
+        assert!(d.fingerprint().as_str().starts_with("type:"));
+    }
+
+    #[test]
+    fn display_name_does_not_affect_fingerprint() {
+        let mut a = minimal_controller();
+        a.serial = "S1".into();
+        let mut b = minimal_controller();
+        b.serial = "S1".into();
+        b.display_name = "Renamed".into();
+        assert_eq!(a.fingerprint(), b.fingerprint());
+    }
+
+    #[test]
+    fn changes_is_empty() {
+        let c = DeviceChanges::default();
+        assert!(c.is_empty());
+
+        let c = DeviceChanges {
+            unchanged: vec![DeviceFingerprint("x".into())],
+            ..Default::default()
+        };
+        assert!(c.is_empty());
+
+        let c = DeviceChanges {
+            added: vec![DeviceFingerprint("y".into())],
+            ..Default::default()
+        };
+        assert!(!c.is_empty());
+    }
+}

@@ -1,0 +1,267 @@
+//! Color utilities: HSV conversion, interpolation, hex format, named constants.
+//!
+//! `Color` itself is defined in [`crate::protocol`]; this module adds
+//! convenience methods on top.
+
+use crate::protocol::Color;
+
+impl Color {
+    // ── Named constants ────────────────────────────────────────────────
+
+    pub const BLACK: Color = Color::new(0, 0, 0);
+    pub const WHITE: Color = Color::new(255, 255, 255);
+    pub const RED: Color = Color::new(255, 0, 0);
+    pub const GREEN: Color = Color::new(0, 255, 0);
+    pub const BLUE: Color = Color::new(0, 0, 255);
+    pub const YELLOW: Color = Color::new(255, 255, 0);
+    pub const CYAN: Color = Color::new(0, 255, 255);
+    pub const MAGENTA: Color = Color::new(255, 0, 255);
+    pub const ORANGE: Color = Color::new(255, 128, 0);
+
+    // ── HSV ────────────────────────────────────────────────────────────
+
+    /// Convert from HSV.
+    ///
+    /// - `h` — hue in degrees `[0, 360)` (wraps on overflow)
+    /// - `s` — saturation in `[0, 1]`
+    /// - `v` — value (brightness) in `[0, 1]`
+    pub fn from_hsv(h: f32, s: f32, v: f32) -> Self {
+        let h = h.rem_euclid(360.0);
+        let s = s.clamp(0.0, 1.0);
+        let v = v.clamp(0.0, 1.0);
+
+        let c = v * s;
+        let hp = h / 60.0;
+        let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
+        let (r1, g1, b1) = match hp as u32 {
+            0 => (c, x, 0.0),
+            1 => (x, c, 0.0),
+            2 => (0.0, c, x),
+            3 => (0.0, x, c),
+            4 => (x, 0.0, c),
+            _ => (c, 0.0, x),
+        };
+        let m = v - c;
+        let to_u8 = |f: f32| -> u8 { (f * 255.0).round().clamp(0.0, 255.0) as u8 };
+        Color::new(to_u8(r1 + m), to_u8(g1 + m), to_u8(b1 + m))
+    }
+
+    /// Convert to HSV.
+    ///
+    /// Returns `(hue_degrees, saturation, value)` with
+    /// `h ∈ [0, 360)`, `s ∈ [0, 1]`, `v ∈ [0, 1]`.
+    pub fn to_hsv(self) -> (f32, f32, f32) {
+        let r = self.r as f32 / 255.0;
+        let g = self.g as f32 / 255.0;
+        let b = self.b as f32 / 255.0;
+
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let delta = max - min;
+
+        let h = if delta == 0.0 {
+            0.0
+        } else if max == r {
+            60.0 * (((g - b) / delta) % 6.0)
+        } else if max == g {
+            60.0 * ((b - r) / delta + 2.0)
+        } else {
+            60.0 * ((r - g) / delta + 4.0)
+        };
+        let h = if h < 0.0 { h + 360.0 } else { h };
+
+        let s = if max == 0.0 { 0.0 } else { delta / max };
+        (h, s, max)
+    }
+
+    // ── Interpolation ──────────────────────────────────────────────────
+
+    /// Linear interpolation: `self` at `t = 0`, `other` at `t = 1`.
+    ///
+    /// `t` is clamped to `[0, 1]`.
+    pub fn lerp(self, other: Color, t: f32) -> Color {
+        let t = t.clamp(0.0, 1.0);
+        let l = |a: u8, b: u8| -> u8 {
+            (a as f32 + (b as f32 - a as f32) * t)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        Color::new(l(self.r, other.r), l(self.g, other.g), l(self.b, other.b))
+    }
+
+    /// Generate `count` colors evenly spaced from `start` to `end`
+    /// (inclusive of both endpoints).
+    ///
+    /// - `count == 0` → empty
+    /// - `count == 1` → `[start]`
+    /// - `count >= 2` → `start` at index 0, `end` at index `count - 1`
+    pub fn gradient(start: Color, end: Color, count: usize) -> Vec<Color> {
+        if count == 0 {
+            return Vec::new();
+        }
+        if count == 1 {
+            return vec![start];
+        }
+        (0..count)
+            .map(|i| {
+                let t = i as f32 / (count - 1) as f32;
+                start.lerp(end, t)
+            })
+            .collect()
+    }
+
+    /// Scale brightness by `factor` (0.0 = black, 1.0 = unchanged).
+    pub fn scale(self, factor: f32) -> Color {
+        let f = factor.clamp(0.0, 1.0);
+        let s = |v: u8| -> u8 { (v as f32 * f).round().clamp(0.0, 255.0) as u8 };
+        Color::new(s(self.r), s(self.g), s(self.b))
+    }
+
+    // ── OpenRGB wire format (`u32 = 0x00BBGGRR`) ───────────────────────
+
+    /// Pack into `RGBColor` (`u32 = 0x00BBGGRR`).
+    pub const fn to_u32(self) -> u32 {
+        (self.r as u32) | ((self.g as u32) << 8) | ((self.b as u32) << 16)
+    }
+
+    /// Unpack from `RGBColor` (`u32 = 0x00BBGGRR`).
+    pub const fn from_u32(v: u32) -> Self {
+        Color {
+            r: (v & 0xFF) as u8,
+            g: ((v >> 8) & 0xFF) as u8,
+            b: ((v >> 16) & 0xFF) as u8,
+        }
+    }
+
+    // ── Hex ────────────────────────────────────────────────────────────
+
+    /// Format as `#RRGGBB` (uppercase).
+    pub fn to_hex(self) -> String {
+        format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
+    }
+
+    /// Parse `#RRGGBB` or `RRGGBB` (case-insensitive).
+    ///
+    /// Returns `None` if the input isn't 6 hex digits.
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        let h = hex.trim_start_matches('#');
+        if h.len() != 6 || !h.is_ascii() {
+            return None;
+        }
+        let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+        Some(Color::new(r, g, b))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_constants() {
+        assert_eq!(Color::RED, Color::new(255, 0, 0));
+        assert_eq!(Color::BLACK, Color::new(0, 0, 0));
+        assert_eq!(Color::WHITE, Color::new(255, 255, 255));
+    }
+
+    #[test]
+    fn hsv_primary_colors() {
+        assert_eq!(Color::from_hsv(0.0, 1.0, 1.0), Color::RED);
+        assert_eq!(Color::from_hsv(120.0, 1.0, 1.0), Color::GREEN);
+        assert_eq!(Color::from_hsv(240.0, 1.0, 1.0), Color::BLUE);
+        assert_eq!(Color::from_hsv(0.0, 0.0, 0.0), Color::BLACK);
+        assert_eq!(Color::from_hsv(0.0, 0.0, 1.0), Color::WHITE);
+    }
+
+    #[test]
+    fn hsv_hue_wraps() {
+        assert_eq!(Color::from_hsv(360.0, 1.0, 1.0), Color::RED);
+        assert_eq!(Color::from_hsv(480.0, 1.0, 1.0), Color::GREEN);
+        assert_eq!(Color::from_hsv(-120.0, 1.0, 1.0), Color::BLUE);
+    }
+
+    #[test]
+    fn hsv_roundtrip() {
+        for &c in &[
+            Color::RED,
+            Color::GREEN,
+            Color::BLUE,
+            Color::WHITE,
+            Color::BLACK,
+        ] {
+            let (h, s, v) = c.to_hsv();
+            assert_eq!(Color::from_hsv(h, s, v), c, "roundtrip failed for {c:?}");
+        }
+    }
+
+    #[test]
+    fn lerp_endpoints() {
+        let a = Color::new(0, 0, 0);
+        let b = Color::new(255, 255, 255);
+        assert_eq!(a.lerp(b, 0.0), a);
+        assert_eq!(a.lerp(b, 1.0), b);
+        assert_eq!(a.lerp(b, 0.5), Color::new(128, 128, 128));
+    }
+
+    #[test]
+    fn lerp_clamps_t() {
+        let a = Color::new(100, 0, 0);
+        let b = Color::new(200, 0, 0);
+        assert_eq!(a.lerp(b, -1.0), a);
+        assert_eq!(a.lerp(b, 2.0), b);
+    }
+
+    #[test]
+    fn gradient_basic() {
+        let g = Color::gradient(Color::BLACK, Color::WHITE, 3);
+        assert_eq!(g.len(), 3);
+        assert_eq!(g[0], Color::BLACK);
+        assert_eq!(g[1], Color::new(128, 128, 128));
+        assert_eq!(g[2], Color::WHITE);
+    }
+
+    #[test]
+    fn gradient_edge_cases() {
+        assert!(Color::gradient(Color::RED, Color::BLUE, 0).is_empty());
+        assert_eq!(
+            Color::gradient(Color::RED, Color::BLUE, 1),
+            vec![Color::RED]
+        );
+    }
+
+    #[test]
+    fn scale_brightness() {
+        assert_eq!(Color::new(200, 100, 50).scale(0.5), Color::new(100, 50, 25));
+        assert_eq!(Color::new(200, 100, 50).scale(0.0), Color::BLACK);
+        assert_eq!(
+            Color::new(200, 100, 50).scale(1.0),
+            Color::new(200, 100, 50)
+        );
+    }
+
+    #[test]
+    fn u32_roundtrip() {
+        for &c in &[
+            Color::RED,
+            Color::GREEN,
+            Color::BLUE,
+            Color::new(0x12, 0x34, 0x56),
+        ] {
+            assert_eq!(Color::from_u32(c.to_u32()), c);
+        }
+        // Verify wire format: RED = 0x000000FF
+        assert_eq!(Color::RED.to_u32(), 0x0000_00FF);
+    }
+
+    #[test]
+    fn hex_roundtrip() {
+        let c = Color::new(0xAB, 0xCD, 0xEF);
+        assert_eq!(c.to_hex(), "#ABCDEF");
+        assert_eq!(Color::from_hex("#ABCDEF"), Some(c));
+        assert_eq!(Color::from_hex("abcdef"), Some(c)); // lowercase, no #
+        assert_eq!(Color::from_hex("#abc"), None); // too short
+        assert_eq!(Color::from_hex("zzzzzz"), None); // not hex
+    }
+}

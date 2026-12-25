@@ -1,0 +1,76 @@
+//! PluginManager payloads (IDs 200-201).
+
+use crate::error::ProtocolError;
+use crate::protocol::ByteReader;
+
+/// One entry in `GetPluginList` response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PluginInfo {
+    pub name: String,
+    pub description: String,
+    pub version: String,
+    /// Plugin index — use as `DeviceId(plugin_index)` in `PluginSpecific`.
+    pub index: u32,
+    pub protocol_version: u32,
+}
+
+pub fn parse_plugin_list(payload: &[u8]) -> Result<Vec<PluginInfo>, ProtocolError> {
+    let mut r = ByteReader::new(payload);
+    let _data_size = r.read_u32()?;
+    let count = r.read_u16()? as usize;
+    let mut plugins = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = r.read_string()?;
+        let description = r.read_string()?;
+        let version = r.read_string()?;
+        let index = r.read_u32()?;
+        let protocol_version = r.read_u32()?;
+        plugins.push(PluginInfo {
+            name,
+            description,
+            version,
+            index,
+            protocol_version,
+        });
+    }
+    Ok(plugins)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::ByteWriter;
+
+    #[test]
+    fn plugin_list_roundtrip() {
+        let mut w = ByteWriter::new();
+        let mut inner = ByteWriter::new();
+        inner.write_u16(1);
+        inner.write_string("Effects").unwrap();
+        inner.write_string("OpenRGB Effects Plugin").unwrap();
+        inner.write_string("0.9").unwrap();
+        inner.write_u32(1);
+        inner.write_u32(4);
+        let inner_bytes = inner.into_bytes();
+        w.write_u32(4 + inner_bytes.len() as u32);
+        w.write_bytes(&inner_bytes);
+        let bytes = w.into_bytes();
+
+        let parsed = parse_plugin_list(&bytes).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "Effects");
+        assert_eq!(parsed[0].description, "OpenRGB Effects Plugin");
+        assert_eq!(parsed[0].version, "0.9");
+        assert_eq!(parsed[0].index, 1);
+        assert_eq!(parsed[0].protocol_version, 4);
+    }
+
+    #[test]
+    fn empty_plugin_list() {
+        let mut w = ByteWriter::new();
+        w.write_u32(6);
+        w.write_u16(0);
+        assert_eq!(parse_plugin_list(&w.into_bytes()).unwrap(), vec![]);
+    }
+}

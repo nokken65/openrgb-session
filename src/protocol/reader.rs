@@ -1,0 +1,201 @@
+// Byte-level reader for protocol payloads.
+// All integers are little-endian, matching the OpenRGB wire format.
+
+use super::Color;
+use crate::error::ProtocolError;
+
+/// A cursor over a byte slice that yields protocol primitives.
+///
+/// Slices returned by [`take`](Self::take) have the lifetime of the underlying
+/// buffer, not of `&mut self`, so the reader can keep advancing while callers
+/// hold onto parsed data.
+pub struct ByteReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ByteReader<'a> {
+    pub fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.remaining() == 0
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], ProtocolError> {
+        let remaining = self.remaining();
+        if remaining < n {
+            return Err(ProtocolError::UnexpectedEof {
+                needed: n,
+                got: remaining,
+            });
+        }
+        let slice = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(slice)
+    }
+
+    pub fn read_u8(&mut self) -> Result<u8, ProtocolError> {
+        Ok(self.take(1)?[0])
+    }
+
+    pub fn read_u16(&mut self) -> Result<u16, ProtocolError> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    pub fn read_u32(&mut self) -> Result<u32, ProtocolError> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    pub fn read_bool(&mut self) -> Result<bool, ProtocolError> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(ProtocolError::InvalidBool(other)),
+        }
+    }
+
+    // Read a `u16`-length-prefixed UTF-8 string.
+    pub fn read_string(&mut self) -> Result<String, ProtocolError> {
+        let len = self.read_u16()? as usize;
+        let bytes = self.take(len)?;
+        // Protocol strings are u16-length-prefixed AND null-terminated;
+        // the length includes the terminator. Strip it before UTF-8 check.
+        let bytes = match bytes.last() {
+            Some(0) => &bytes[..bytes.len() - 1],
+            _ => bytes,
+        };
+        let s = std::str::from_utf8(bytes)?;
+        Ok(s.to_owned())
+    }
+
+    /// Read `count` 4-byte `RGBColor` entries (`[r, g, b, 0]`).
+    pub fn read_colors(&mut self, count: usize) -> Result<Vec<Color>, ProtocolError> {
+        let mut colors = Vec::with_capacity(count);
+        for _ in 0..count {
+            let r = self.read_u8()?;
+            let g = self.read_u8()?;
+            let b = self.read_u8()?;
+            let _padding = self.read_u8()?;
+            colors.push(Color { r, g, b });
+        }
+        Ok(colors)
+    }
+
+    pub fn read_i32(&mut self) -> Result<i32, ProtocolError> {
+        let b = self.take(4)?;
+        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    /// Read a single RGBColor packed as `u32 = 0x00BBGGRR` (little-endian on wire).
+    ///
+    /// OpenRGB's `RGBColor` type is `0x00BBGGRR` — red in the lowest byte.
+    /// When serialized little-endian, wire bytes are `[r, g, b, 0]`, which
+    /// matches `read_colors`.
+    pub fn read_u32_color(&mut self) -> Result<Color, ProtocolError> {
+        let v = self.read_u32()?;
+        Ok(Color {
+            r: (v & 0xFF) as u8,
+            g: ((v >> 8) & 0xFF) as u8,
+            b: ((v >> 16) & 0xFF) as u8,
+        })
+    }
+
+    /// Read a `u32`-length-prefixed UTF-8 string (null-terminated, length includes null).
+    pub fn read_string_u32(&mut self) -> Result<String, ProtocolError> {
+        let len = self.read_u32()? as usize;
+        let bytes = self.take(len)?;
+        let bytes = match bytes.last() {
+            Some(0) => &bytes[..bytes.len() - 1],
+            _ => bytes,
+        };
+        let s = std::str::from_utf8(bytes)?;
+        Ok(s.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_primitives() {
+        let data = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
+        let mut r = ByteReader::new(&data);
+        assert_eq!(r.read_u8().unwrap(), 0x01);
+        assert_eq!(r.read_u16().unwrap(), 0x0302);
+        assert_eq!(r.read_u32().unwrap(), 0x07060504);
+        assert!(r.is_empty());
+    }
+
+    #[test]
+    fn eof_returns_error() {
+        let mut r = ByteReader::new(&[0x01, 0x02]);
+        let err = r.read_u32().unwrap_err();
+        assert!(matches!(
+            err,
+            ProtocolError::UnexpectedEof { needed: 4, got: 2 }
+        ));
+    }
+
+    #[test]
+    fn read_string_ok() {
+        let mut data = vec![0x06, 0x00]; // length = 6 (includes null)
+        data.extend_from_slice(b"hello");
+        data.push(0);
+        let mut r = ByteReader::new(&data);
+        assert_eq!(r.read_string().unwrap(), "hello");
+    }
+
+    #[test]
+    fn read_string_invalid_utf8() {
+        let mut data = vec![0x03, 0x00]; // length = 3 (2 bytes + null)
+        data.extend_from_slice(&[0xFF, 0xFE]);
+        data.push(0);
+        let mut r = ByteReader::new(&data);
+        assert!(matches!(
+            r.read_string().unwrap_err(),
+            ProtocolError::InvalidUtf8(_)
+        ));
+    }
+
+    #[test]
+    fn read_colors_skips_padding() {
+        let data = [255, 0, 0, 0, 0, 255, 0, 0];
+        let mut r = ByteReader::new(&data);
+        let colors = r.read_colors(2).unwrap();
+        assert_eq!(colors[0], Color::new(255, 0, 0));
+        assert_eq!(colors[1], Color::new(0, 255, 0));
+    }
+
+    #[test]
+    fn bool_rejects_non_binary() {
+        let mut r = ByteReader::new(&[2]);
+        assert!(matches!(
+            r.read_bool().unwrap_err(),
+            ProtocolError::InvalidBool(2)
+        ));
+    }
+
+    #[test]
+    fn read_i32_roundtrip() {
+        let bytes = (-42i32).to_le_bytes();
+        let mut r = ByteReader::new(&bytes);
+        assert_eq!(r.read_i32().unwrap(), -42);
+    }
+
+    #[test]
+    fn read_u32_color_packed() {
+        // 0x00FF8040 means B=0xFF, G=0x80, R=0x40 (0x00BBGGRR format)
+        let bytes = 0x00FF8040u32.to_le_bytes();
+        let mut r = ByteReader::new(&bytes);
+        assert_eq!(r.read_u32_color().unwrap(), Color::new(0x40, 0x80, 0xFF));
+    }
+}

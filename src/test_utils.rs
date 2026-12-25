@@ -1,0 +1,592 @@
+//! Test utilities: mock OpenRGB server for unit/integration tests.
+//!
+//! Gated behind the `test-utils` feature — not compiled in normal builds.
+//!
+//! # Usage
+//!
+//! ```ignore
+//! use openrgb_rs_helper::{DeviceId, OpenRgbClient, ControllerData};
+//! use openrgb_rs_helper::test_utils::MockServer;
+//!
+//! let server = MockServer::start().await?;
+//! server.state().add_device(DeviceId(1), ControllerData::mock_simple("Keyboard", 10)).await;
+//!
+//! let mut client = OpenRgbClient::connect(server.addr()).await?;
+//! assert_eq!(client.device_ids(), &[DeviceId(1)]);
+//!
+//! // Inject an event, verify client sees it:
+//! server.emit_device_list_updated().await?;
+//! let ev = client.next_event().await?;
+//!
+//! server.shutdown().await;
+//! ```
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+
+use crate::consts::server_flag;
+use crate::error::Error;
+use crate::events::signal_reason;
+use crate::protocol::packets::{ControllerData, ControllerList};
+use crate::protocol::{
+    ByteWriter, Color, ColorMode, DeviceId, Header, LedData, ModeData, PacketId, ZoneData,
+    ZoneType, HEADER_SIZE,
+};
+
+/// Running mock OpenRGB server for tests.
+///
+/// Listens on a random local port. Handles one connection at a time
+/// (serial accept loop) — supports reconnect tests. State is exposed via
+/// [`state()`](Self::state). Events are pushed via [`emit_event`](Self::emit_event).
+pub struct MockServer {
+    addr: SocketAddr,
+    state: Arc<MockState>,
+    current_write: Arc<Mutex<Option<OwnedWriteHalf>>>,
+    handle: JoinHandle<()>,
+}
+
+impl MockServer {
+    /// Start a mock server on a random local port.
+    pub async fn start() -> Result<Self, std::io::Error> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let state = Arc::new(MockState::new());
+        let current_write = Arc::new(Mutex::new(None));
+
+        let state_clone = state.clone();
+        let current_write_clone = current_write.clone();
+        let handle = tokio::spawn(async move {
+            server_loop(listener, state_clone, current_write_clone).await;
+        });
+
+        Ok(Self {
+            addr,
+            state,
+            current_write,
+            handle,
+        })
+    }
+
+    /// The address clients should connect to.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Shared mutable state: devices, received packet log, flags.
+    pub fn state(&self) -> &Arc<MockState> {
+        &self.state
+    }
+
+    /// Push a raw packet to the currently active connection.
+    ///
+    /// Returns [`Error::Io`] with `NotConnected` if no client is connected.
+    pub async fn emit_event(
+        &self,
+        packet_id: PacketId,
+        device_id: DeviceId,
+        payload: &[u8],
+    ) -> Result<(), Error> {
+        let mut w = self.current_write.lock().await;
+        let Some(w) = w.as_mut() else {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "no active connection",
+            )));
+        };
+        let header = Header::new(packet_id, device_id, payload.len() as u32);
+        w.write_all(&header.serialize()).await?;
+        if !payload.is_empty() {
+            w.write_all(payload).await?;
+        }
+        Ok(())
+    }
+
+    /// Emit `DeviceListUpdated` (no payload).
+    pub async fn emit_device_list_updated(&self) -> Result<(), Error> {
+        self.emit_event(PacketId::DeviceListUpdated, DeviceId(0), &[])
+            .await
+    }
+
+    /// Emit `SignalUpdate` with `UPDATELEDS` reason and given colors.
+    pub async fn emit_signal_update_colors(
+        &self,
+        device_id: DeviceId,
+        colors: &[Color],
+    ) -> Result<(), Error> {
+        let mut inner = ByteWriter::new();
+        inner.write_u16(colors.len() as u16);
+        inner.write_colors(colors);
+        let inner_bytes = inner.into_bytes();
+
+        let mut w = ByteWriter::new();
+        w.write_u32((8 + inner_bytes.len()) as u32);
+        w.write_u32(signal_reason::UPDATELEDS);
+        w.write_bytes(&inner_bytes);
+
+        self.emit_event(PacketId::SignalUpdate, device_id, &w.into_bytes())
+            .await
+    }
+
+    /// Emit `SignalUpdate` with an arbitrary reason and empty data.
+    pub async fn emit_signal_update(&self, device_id: DeviceId, reason: u32) -> Result<(), Error> {
+        let mut w = ByteWriter::new();
+        w.write_u32(8);
+        w.write_u32(reason);
+        self.emit_event(PacketId::SignalUpdate, device_id, &w.into_bytes())
+            .await
+    }
+
+    /// Emit `Ack` for a specific packet ID with status code.
+    pub async fn emit_ack(
+        &self,
+        device_id: DeviceId,
+        acked_packet_id: u32,
+        status: u32,
+    ) -> Result<(), Error> {
+        let mut w = ByteWriter::new();
+        w.write_u32(acked_packet_id);
+        w.write_u32(status);
+        self.emit_event(PacketId::Ack, device_id, &w.into_bytes())
+            .await
+    }
+
+    /// Wait until a client is connected (up to `timeout`).
+    pub async fn wait_for_connection(&self, timeout: std::time::Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline {
+            if self.current_write.lock().await.is_some() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        false
+    }
+
+    /// Close the current connection; next client `connect()` will open a new one.
+    pub async fn disconnect(&self) {
+        *self.current_write.lock().await = None;
+    }
+
+    /// Stop the accept loop. Does not gracefully close the current connection.
+    pub async fn shutdown(self) {
+        self.handle.abort();
+        let _ = self.handle.await;
+    }
+}
+
+/// Mutable mock state shared between the server task and the test.
+pub struct MockState {
+    inner: Mutex<MockStateInner>,
+}
+
+struct MockStateInner {
+    devices: Vec<(DeviceId, ControllerData)>,
+    protocol_version: u32,
+    server_flags: u32,
+    received: Vec<(PacketId, DeviceId)>,
+}
+
+impl MockState {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(MockStateInner {
+                devices: Vec::new(),
+                protocol_version: 6,
+                server_flags: server_flag::SUPPORTS_RGBCONTROLLER
+                    | server_flag::SUPPORTS_PROFILEMANAGER
+                    | server_flag::SUPPORTS_LOGMANAGER
+                    | server_flag::SUPPORTS_PLUGINMANAGER
+                    | server_flag::SUPPORTS_SETTINGSMANAGER
+                    | server_flag::SUPPORTS_DEVICE_INFO
+                    | server_flag::LOCAL_CLIENT,
+                received: Vec::new(),
+            }),
+        }
+    }
+
+    /// Add a device to the mock server's list.
+    pub async fn add_device(&self, id: DeviceId, data: ControllerData) {
+        self.inner.lock().await.devices.push((id, data));
+    }
+
+    /// Replace the entire device list.
+    pub async fn set_devices(&self, devices: Vec<(DeviceId, ControllerData)>) {
+        self.inner.lock().await.devices = devices;
+    }
+
+    /// Remove a device by ID.
+    pub async fn remove_device(&self, id: DeviceId) {
+        self.inner.lock().await.devices.retain(|(i, _)| *i != id);
+    }
+
+    /// Number of devices currently registered.
+    pub async fn device_count(&self) -> usize {
+        self.inner.lock().await.devices.len()
+    }
+
+    /// Log of packets received from the client since last clear.
+    pub async fn received(&self) -> Vec<(PacketId, DeviceId)> {
+        self.inner.lock().await.received.clone()
+    }
+
+    /// Clear the received packet log.
+    pub async fn clear_received(&self) {
+        self.inner.lock().await.received.clear();
+    }
+
+    /// Set the protocol version reported in `RequestProtocolVersion` response.
+    pub async fn set_protocol_version(&self, version: u32) {
+        self.inner.lock().await.protocol_version = version;
+    }
+
+    /// Set the flags reported in `SetServerFlags` response.
+    pub async fn set_server_flags(&self, flags: u32) {
+        self.inner.lock().await.server_flags = flags;
+    }
+}
+
+async fn server_loop(
+    listener: TcpListener,
+    state: Arc<MockState>,
+    current_write: Arc<Mutex<Option<OwnedWriteHalf>>>,
+) {
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            break;
+        };
+        handle_connection(stream, state.clone(), current_write.clone()).await;
+        *current_write.lock().await = None;
+    }
+}
+
+async fn handle_connection(
+    stream: TcpStream,
+    state: Arc<MockState>,
+    current_write: Arc<Mutex<Option<OwnedWriteHalf>>>,
+) {
+    let (mut read, write) = stream.into_split();
+    *current_write.lock().await = Some(write);
+
+    while let Ok((header, payload)) = read_packet(&mut read).await {
+        state
+            .inner
+            .lock()
+            .await
+            .received
+            .push((header.packet_id, header.device_id));
+
+        if let Some((resp_id, resp_dev, resp_payload)) =
+            handle_packet(&state, &header, &payload).await
+        {
+            let mut w = current_write.lock().await;
+            let Some(w) = w.as_mut() else { break };
+            let h = Header::new(resp_id, resp_dev, resp_payload.len() as u32);
+            if w.write_all(&h.serialize()).await.is_err() {
+                break;
+            }
+            if !resp_payload.is_empty() && w.write_all(&resp_payload).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+async fn read_packet(read: &mut OwnedReadHalf) -> Result<(Header, Vec<u8>), Error> {
+    let mut header_buf = [0u8; HEADER_SIZE];
+    read.read_exact(&mut header_buf).await?;
+    let header = Header::parse(&header_buf)?;
+    let size = header.packet_size as usize;
+    let mut payload = vec![0u8; size];
+    if size > 0 {
+        read.read_exact(&mut payload).await?;
+    }
+    Ok((header, payload))
+}
+
+async fn handle_packet(
+    state: &Arc<MockState>,
+    header: &Header,
+    _payload: &[u8],
+) -> Option<(PacketId, DeviceId, Vec<u8>)> {
+    let inner = state.inner.lock().await;
+    match header.packet_id {
+        PacketId::RequestProtocolVersion => {
+            let mut w = ByteWriter::new();
+            w.write_u32(inner.protocol_version);
+            Some((
+                PacketId::RequestProtocolVersion,
+                DeviceId(0),
+                w.into_bytes(),
+            ))
+        }
+        PacketId::SetClientFlags => {
+            let mut w = ByteWriter::new();
+            w.write_u32(inner.server_flags);
+            Some((PacketId::SetServerFlags, DeviceId(0), w.into_bytes()))
+        }
+        PacketId::RequestControllerCount => {
+            let list = ControllerList {
+                device_ids: inner.devices.iter().map(|(id, _)| *id).collect(),
+            };
+            let mut w = ByteWriter::new();
+            list.serialize(&mut w).ok()?;
+            Some((
+                PacketId::RequestControllerCount,
+                DeviceId(0),
+                w.into_bytes(),
+            ))
+        }
+        PacketId::RequestControllerData => {
+            let data = inner
+                .devices
+                .iter()
+                .find(|(id, _)| *id == header.device_id)?
+                .1
+                .clone();
+            let mut w = ByteWriter::new();
+            data.serialize(&mut w).ok()?;
+            Some((
+                PacketId::RequestControllerData,
+                header.device_id,
+                w.into_bytes(),
+            ))
+        }
+        // Fire-and-forget writes: just logged, no response.
+        _ => None,
+    }
+}
+
+// ── Builders for test data ─────────────────────────────────────────────
+
+impl ControllerData {
+    /// Build a minimal test `ControllerData`.
+    ///
+    /// - `device_type = 5` (Keyboard)
+    /// - `vendor = "Mock"`, `description = "Mock Controller"`, `version = "1.0"`
+    /// - `serial` and `location` empty → fingerprint falls back to
+    ///   `type:<name>|Mock|5`
+    /// - one `Static` mode (per-LED, brightness 100/0..100)
+    /// - one linear zone (if `led_count > 0`) with `led_count` LEDs
+    /// - `colors` initialized to black
+    pub fn mock_simple(name: &str, led_count: usize) -> Self {
+        Self {
+            device_type: 5,
+            name: name.to_string(),
+            vendor: "Mock".to_string(),
+            description: "Mock Controller".to_string(),
+            version: "1.0".to_string(),
+            serial: String::new(),
+            location: String::new(),
+            active_mode: 0,
+            modes: vec![ModeData {
+                name: "Static".to_string(),
+                flags: 0,
+                speed_min: 0,
+                speed_max: 0,
+                brightness_min: 0,
+                brightness_max: 100,
+                colors_min: 0,
+                colors_max: 0,
+                speed: 0,
+                brightness: 100,
+                direction: 0,
+                color_mode: ColorMode::PerLed,
+                colors: vec![],
+            }],
+            zones: if led_count > 0 {
+                vec![ZoneData {
+                    name: "Zone".to_string(),
+                    zone_type: ZoneType::Linear,
+                    leds_min: led_count as u32,
+                    leds_max: led_count as u32,
+                    leds_count: led_count as u32,
+                    matrix: None,
+                    segments: vec![],
+                    flags: 0,
+                    active_mode: -1,
+                    modes: vec![],
+                    display_name: String::new(),
+                }]
+            } else {
+                vec![]
+            },
+            leds: (0..led_count)
+                .map(|i| LedData {
+                    name: format!("LED {i}"),
+                })
+                .collect(),
+            colors: vec![Color::new(0, 0, 0); led_count],
+            led_display_names: vec![],
+            flags: 0,
+            display_name: String::new(),
+            configuration: String::new(),
+        }
+    }
+
+    /// Like [`mock_simple`](Self::mock_simple) but with a serial set
+    /// (fingerprint becomes `serial:<serial>`).
+    pub fn mock_with_serial(name: &str, led_count: usize, serial: &str) -> Self {
+        let mut data = Self::mock_simple(name, led_count);
+        data.serial = serial.to_string();
+        data
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Event, OpenRgbClient};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn mock_server_basic_flow() {
+        let server = MockServer::start().await.unwrap();
+        server
+            .state()
+            .add_device(DeviceId(1), ControllerData::mock_simple("Keyboard", 5))
+            .await;
+        server
+            .state()
+            .add_device(DeviceId(2), ControllerData::mock_simple("Mouse", 2))
+            .await;
+
+        let mut client = OpenRgbClient::connect(server.addr()).await.unwrap();
+        assert_eq!(client.device_ids(), &[DeviceId(1), DeviceId(2)]);
+
+        let kb = client.get_controller_data(DeviceId(1)).await.unwrap();
+        assert_eq!(kb.name, "Keyboard");
+        assert_eq!(kb.leds.len(), 5);
+
+        // fire-and-forget write shows up in received log
+        client
+            .set_leds(DeviceId(1), &[Color::RED; 5])
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let received = server.state().received().await;
+        assert!(received
+            .iter()
+            .any(|(id, dev)| *id == PacketId::UpdateLeds && *dev == DeviceId(1)));
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn emit_device_list_updated_event() {
+        let server = MockServer::start().await.unwrap();
+        server
+            .state()
+            .add_device(DeviceId(1), ControllerData::mock_simple("KB", 1))
+            .await;
+
+        let mut client = OpenRgbClient::connect(server.addr()).await.unwrap();
+        let _ = client.poll_events(); // drain any connect-time events
+
+        server.emit_device_list_updated().await.unwrap();
+
+        let ev = client.next_event().await.unwrap();
+        assert!(matches!(ev, Event::DeviceListUpdated));
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn emit_signal_update_colors_event() {
+        let server = MockServer::start().await.unwrap();
+        server
+            .state()
+            .add_device(DeviceId(1), ControllerData::mock_simple("KB", 2))
+            .await;
+
+        let mut client = OpenRgbClient::connect(server.addr()).await.unwrap();
+        let _ = client.poll_events();
+
+        let colors = [Color::new(255, 0, 0), Color::new(0, 255, 0)];
+        server
+            .emit_signal_update_colors(DeviceId(1), &colors)
+            .await
+            .unwrap();
+
+        let ev = client.next_event().await.unwrap();
+        let parsed = ev.signal_update_colors().unwrap();
+        assert_eq!(parsed, colors);
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reconnect_accepts_new_connection() {
+        let server = MockServer::start().await.unwrap();
+        server
+            .state()
+            .add_device(DeviceId(1), ControllerData::mock_simple("KB", 3))
+            .await;
+
+        let mut client = OpenRgbClient::connect(server.addr()).await.unwrap();
+        assert_eq!(client.device_ids(), &[DeviceId(1)]);
+
+        server.disconnect().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        client.reconnect().await.unwrap();
+        assert_eq!(client.device_ids(), &[DeviceId(1)]);
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn resync_detects_id_change() {
+        let server = MockServer::start().await.unwrap();
+        server
+            .state()
+            .add_device(
+                DeviceId(1),
+                ControllerData::mock_with_serial("KB", 3, "SN-1"),
+            )
+            .await;
+
+        let mut client = OpenRgbClient::connect(server.addr()).await.unwrap();
+        client.sync_controllers().await.unwrap();
+
+        // Server reassigns the device ID (like after a rescan).
+        server
+            .state()
+            .set_devices(vec![(
+                DeviceId(42),
+                ControllerData::mock_with_serial("KB", 3, "SN-1"),
+            )])
+            .await;
+
+        let changes = client.resync_devices().await.unwrap();
+        assert_eq!(changes.added.len(), 0);
+        assert_eq!(changes.removed.len(), 0);
+        assert_eq!(changes.id_changed.len(), 1);
+        let (fp, old_id, new_id) = &changes.id_changed[0];
+        assert_eq!(fp.as_str(), "serial:SN-1");
+        assert_eq!(*old_id, DeviceId(1));
+        assert_eq!(*new_id, DeviceId(42));
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn protocol_version_rejection() {
+        let server = MockServer::start().await.unwrap();
+        server.state().set_protocol_version(5).await;
+
+        let err = OpenRgbClient::connect(server.addr()).await.unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Protocol(crate::ProtocolError::UnsupportedProtocolVersion(5))
+        ));
+
+        server.shutdown().await;
+    }
+}

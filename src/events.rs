@@ -1,0 +1,472 @@
+//! ```no_run
+//! # use openrgb_rs_helper::*;
+//! # async fn example(client: &mut OpenRgbClient) -> Result<(), Error> {
+//! loop {
+//!     // React to everything the server told us since the last poll.
+//!     for event in client.poll_events() {
+//!         match event {
+//!             Event::DeviceListUpdated => client.refresh_device_ids().await?,
+//!             Event::SignalUpdate { device_id, .. } => {
+//!                 let _ = client.get_controller_data(device_id).await?;
+//!             }
+//!             _ => {}
+//!         }
+//!     }
+//!     // ... do normal work (set_leds, mode changes, etc.)
+//! #   break;
+//! }
+//! # Ok(())
+//! # }
+//! ```
+
+use crate::error::ProtocolError;
+use crate::protocol::packets::{parse_null_terminated, parse_profile_list};
+use crate::protocol::{ByteReader, Color, DeviceId, PacketId};
+use crate::ControllerData;
+
+/// Reason codes for [`Event::SignalUpdate`], per RGBController API doc.
+pub mod signal_reason {
+    pub const UPDATELEDS: u32 = 0;
+    pub const UPDATEMODE: u32 = 1;
+    pub const SAVEMODE: u32 = 2;
+    pub const CONFIGUREZONE: u32 = 3;
+    pub const CLEARSEGMENTS: u32 = 4;
+    pub const ADDSEGMENT: u32 = 5;
+    pub const HIDDEN: u32 = 6;
+    pub const UNHIDDEN: u32 = 7;
+    pub const SETDEVICESPECIFICCONFIGURATION: u32 = 8;
+    pub const SETDEVICESPECIFICZONECONFIGURATION: u32 = 9;
+    pub const CONFIGUREDEVICE: u32 = 10;
+
+    /// Human-readable name of a signal update reason code.
+    ///
+    /// Useful for JSON APIs: instead of returning a bare number, return
+    /// both `reason: 1` and `reason_name: "update_mode"`.
+    pub fn name(reason: u32) -> &'static str {
+        match reason {
+            UPDATELEDS => "update_leds",
+            UPDATEMODE => "update_mode",
+            SAVEMODE => "save_mode",
+            CONFIGUREZONE => "configure_zone",
+            CLEARSEGMENTS => "clear_segments",
+            ADDSEGMENT => "add_segment",
+            HIDDEN => "hidden",
+            UNHIDDEN => "unhidden",
+            SETDEVICESPECIFICCONFIGURATION => "set_device_specific_configuration",
+            SETDEVICESPECIFICZONECONFIGURATION => "set_device_specific_zone_configuration",
+            CONFIGUREDEVICE => "configure_device",
+            _ => "unknown",
+        }
+    }
+}
+
+/// Server-initiated packet.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum Event {
+    /// Server's null-terminated name (sent once on connect).
+    ServerName(String),
+
+    /// Server's capability flags (sent once on connect).
+    ServerFlags(u32),
+
+    /// Device list changed — call [`refresh_device_ids`] to sync.
+    ///
+    /// [`refresh_device_ids`]: crate::OpenRgbClient::refresh_device_ids
+    DeviceListUpdated,
+
+    /// A controller's state changed (mode, color, config, etc.).
+    ///
+    /// `payload` is the raw `description_data` bytes from the wire. Format
+    /// depends on `reason` — see [`signal_reason`]. Use
+    /// [`signal_update_colors`] as a shortcut for `UPDATELEDS`.
+    SignalUpdate {
+        device_id: DeviceId,
+        reason: u32,
+        payload: Vec<u8>,
+    },
+
+    /// Server acknowledged a packet we sent.
+    ///
+    /// Useful for confirming that `set_leds` etc. actually arrived — see
+    /// [`AckStatus`]. `acked_packet_id` is the raw u32; compare against
+    /// `PacketId::UpdateLeds.as_raw()` or use
+    /// [`PacketId::from_raw`](crate::PacketId::from_raw).
+    Ack {
+        device_id: DeviceId,
+        acked_packet_id: u32,
+        status: AckStatus,
+    },
+
+    /// Server started detecting devices.
+    DetectionStarted,
+
+    /// Detection progress update.
+    DetectionProgress { percent: u32, message: String },
+
+    /// Detection finished.
+    DetectionComplete,
+
+    /// Active profile changed (server notification).
+    ActiveProfileChanged(String),
+
+    /// A profile was loaded by the local client; payload is the full profile JSON.
+    ProfileLoaded(String),
+
+    /// A profile is about to load — server waits for ACK.
+    ///
+    /// The client sends an ACK automatically when this event is parsed.
+    ProfileAboutToLoad,
+
+    /// Profile list changed; payload is the new list.
+    ProfileListUpdated(Vec<String>),
+
+    /// A log entry from the server (LogManager).
+    LoggedEntry {
+        log_level: u32,
+        line: u32,
+        timestamp: u32,
+        filename: String,
+        text: String,
+    },
+}
+
+impl Event {
+    /// If this is a `SignalUpdate` for `UPDATELEDS`, return the new colors.
+    ///
+    /// For other reasons, returns `None` — the payload is a serialized
+    /// `ControllerData` fragment and needs full parsing.
+    pub fn signal_update_colors(&self) -> Option<Vec<Color>> {
+        let Self::SignalUpdate {
+            reason, payload, ..
+        } = self
+        else {
+            return None;
+        };
+        if *reason != signal_reason::UPDATELEDS {
+            return None;
+        }
+        let mut r = ByteReader::new(payload);
+        let count = r.read_u16().ok()? as usize;
+        let mut colors = Vec::with_capacity(count);
+        for _ in 0..count {
+            colors.push(r.read_u32_color().ok()?);
+        }
+        Some(colors)
+    }
+
+    /// If this is a `SignalUpdate` with reason != `UPDATELEDS`, parse the
+    /// payload as a full [`ControllerData`].
+    ///
+    /// Returns `None` if this is not a `SignalUpdate`, or if the payload is
+    /// color data (`UPDATELEDS` reason — use
+    /// [`signal_update_colors`](Self::signal_update_colors) for that).
+    ///
+    /// Per SDK doc, `UPDATELEDS` uses Color Description format; all other
+    /// reasons use Device Data format (bare `ControllerData`, without the
+    /// leading `data_size` field).
+    pub fn signal_update_data(&self) -> Option<Result<ControllerData, ProtocolError>> {
+        let Self::SignalUpdate {
+            reason, payload, ..
+        } = self
+        else {
+            return None;
+        };
+        if *reason == signal_reason::UPDATELEDS {
+            return None;
+        }
+        let mut r = ByteReader::new(payload);
+        Some(ControllerData::parse_body(&mut r))
+    }
+}
+
+/// Status code from an [`Event::Ack`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum AckStatus {
+    Ok,
+    ErrorGeneric,
+    ErrorUnsupported,
+    ErrorNotAllowed,
+    ErrorInvalidId,
+    ErrorInvalidData,
+    Unknown(u32),
+}
+
+impl AckStatus {
+    pub fn from_raw(v: u32) -> Self {
+        match v {
+            0 => Self::Ok,
+            1 => Self::ErrorGeneric,
+            2 => Self::ErrorUnsupported,
+            3 => Self::ErrorNotAllowed,
+            4 => Self::ErrorInvalidId,
+            5 => Self::ErrorInvalidData,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+/// Try to interpret a received packet as an [`Event`].
+///
+/// Returns `None` for packets that are *not* events — i.e. responses to
+/// requests we're still awaiting. The client's `request` method uses this
+/// classification to route each incoming packet correctly.
+pub(crate) fn parse_event(
+    packet_id: PacketId,
+    device_id: DeviceId,
+    payload: &[u8],
+) -> Option<Result<Event, ProtocolError>> {
+    match packet_id {
+        PacketId::SetServerName => Some(parse_server_name(payload)),
+        PacketId::SetServerFlags => Some(parse_server_flags(payload)),
+        PacketId::DeviceListUpdated => Some(Ok(Event::DeviceListUpdated)),
+        PacketId::SignalUpdate => Some(parse_signal_update(device_id, payload)),
+        PacketId::Ack => Some(parse_ack(device_id, payload)),
+        PacketId::DetectionStarted => Some(Ok(Event::DetectionStarted)),
+        PacketId::DetectionProgressChanged => Some(parse_detection_progress(payload)),
+        PacketId::DetectionComplete => Some(Ok(Event::DetectionComplete)),
+        PacketId::ActiveProfileChanged => {
+            Some(parse_null_terminated(payload).map(Event::ActiveProfileChanged))
+        }
+        PacketId::ProfileLoaded => Some(parse_null_terminated(payload).map(Event::ProfileLoaded)),
+        PacketId::ProfileAboutToLoad => Some(Ok(Event::ProfileAboutToLoad)),
+        PacketId::ProfileListUpdated => {
+            Some(parse_profile_list(payload).map(Event::ProfileListUpdated))
+        }
+        PacketId::LoggedEntry => Some(parse_logged_entry(payload)),
+        _ => None,
+    }
+}
+
+fn parse_server_name(payload: &[u8]) -> Result<Event, ProtocolError> {
+    // Null-terminated string, no length prefix.
+    let end = payload
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(payload.len());
+    let s = std::str::from_utf8(&payload[..end])?;
+    Ok(Event::ServerName(s.to_owned()))
+}
+
+fn parse_server_flags(payload: &[u8]) -> Result<Event, ProtocolError> {
+    let mut r = ByteReader::new(payload);
+    Ok(Event::ServerFlags(r.read_u32()?))
+}
+
+fn parse_signal_update(device_id: DeviceId, payload: &[u8]) -> Result<Event, ProtocolError> {
+    if payload.len() < 8 {
+        return Err(ProtocolError::UnexpectedEof {
+            needed: 8,
+            got: payload.len(),
+        });
+    }
+    let mut r = ByteReader::new(payload);
+    let _data_size = r.read_u32()?;
+    let reason = r.read_u32()?;
+    let data = payload[8..].to_vec();
+    Ok(Event::SignalUpdate {
+        device_id,
+        reason,
+        payload: data,
+    })
+}
+
+fn parse_ack(device_id: DeviceId, payload: &[u8]) -> Result<Event, ProtocolError> {
+    // Format: u32 acked_packet_id, u32 status
+    let mut r = ByteReader::new(payload);
+    let acked_packet_id = r.read_u32()?;
+    let status_raw = r.read_u32()?;
+    Ok(Event::Ack {
+        device_id,
+        acked_packet_id,
+        status: AckStatus::from_raw(status_raw),
+    })
+}
+
+fn parse_detection_progress(payload: &[u8]) -> Result<Event, ProtocolError> {
+    // Format: u32 data_size, u32 percent, u16 len, char[len] (null-terminated)
+    let mut r = ByteReader::new(payload);
+    let _data_size = r.read_u32()?;
+    let percent = r.read_u32()?;
+    let message = r.read_string()?;
+    Ok(Event::DetectionProgress { percent, message })
+}
+
+fn parse_logged_entry(payload: &[u8]) -> Result<Event, ProtocolError> {
+    let mut r = ByteReader::new(payload);
+    let _data_size = r.read_u32()?;
+    let log_level = r.read_u32()?;
+    let line = r.read_u32()?;
+    let timestamp = r.read_u32()?;
+    let filename = r.read_string()?;
+    let text = r.read_string()?;
+    Ok(Event::LoggedEntry {
+        log_level,
+        line,
+        timestamp,
+        filename,
+        text,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::ByteWriter;
+
+    #[test]
+    fn parse_ack_ok() {
+        let mut w = ByteWriter::new();
+        w.write_u32(1050);
+        w.write_u32(0);
+        let event = parse_event(PacketId::Ack, DeviceId(1), &w.into_bytes())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            event,
+            Event::Ack {
+                device_id: DeviceId(1),
+                acked_packet_id: 1050,
+                status: AckStatus::Ok,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_signal_update_with_colors() {
+        // UPDATELEDS signal: data_size, reason=0, u16 count, 2 colors
+        let mut w = ByteWriter::new();
+        w.write_u32(16); // data_size (4 + 4 + 2 + 8 = 18, but arbitrary here)
+        w.write_u32(0); // UPDATELEDS
+        w.write_u16(2);
+        w.write_colors(&[Color::new(255, 0, 0), Color::new(0, 255, 0)]);
+        let event = parse_event(PacketId::SignalUpdate, DeviceId(3), &w.into_bytes())
+            .unwrap()
+            .unwrap();
+        let colors = event.signal_update_colors().unwrap();
+        assert_eq!(colors, vec![Color::new(255, 0, 0), Color::new(0, 255, 0)]);
+    }
+
+    #[test]
+    fn parse_server_name_null_terminated() {
+        let payload = b"my-server\0";
+        let event = parse_event(PacketId::SetServerName, DeviceId(0), payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(event, Event::ServerName("my-server".into()));
+    }
+
+    #[test]
+    fn non_event_returns_none() {
+        assert!(parse_event(PacketId::RequestControllerCount, DeviceId(0), &[]).is_none());
+    }
+
+    #[test]
+    fn parse_signal_update_short_payload_fails() {
+        // Less than 8 bytes — should error, not silently produce empty event.
+        let err = parse_event(PacketId::SignalUpdate, DeviceId(1), &[0u8; 5])
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, ProtocolError::UnexpectedEof { .. }));
+    }
+
+    #[test]
+    fn parse_signal_update_mode_change_parses_as_data() {
+        // Build a full ControllerData, then wrap in SignalUpdate format:
+        // data_size(u32) + reason(u32 = UPDATEMODE) + device_data
+        use crate::protocol::packets::{
+            ColorMode, ControllerData, LedData, ModeData, ZoneData, ZoneType,
+        };
+        use crate::protocol::Color;
+
+        let data = ControllerData {
+            device_type: 5,
+            name: "Test".into(),
+            vendor: "V".into(),
+            description: "".into(),
+            version: "0".into(),
+            serial: "".into(),
+            location: "".into(),
+            active_mode: 1,
+            modes: vec![ModeData {
+                name: "Static".into(),
+                flags: 0,
+                speed_min: 0,
+                speed_max: 0,
+                brightness_min: 0,
+                brightness_max: 100,
+                colors_min: 1,
+                colors_max: 1,
+                speed: 0,
+                brightness: 100,
+                direction: 0,
+                color_mode: ColorMode::PerLed,
+                colors: vec![Color::new(255, 0, 0)],
+            }],
+            zones: vec![ZoneData {
+                name: "Z".into(),
+                zone_type: ZoneType::Linear,
+                leds_min: 1,
+                leds_max: 1,
+                leds_count: 1,
+                matrix: None,
+                segments: vec![],
+                flags: 0,
+                active_mode: -1,
+                modes: vec![],
+                display_name: "".into(),
+            }],
+            leds: vec![LedData { name: "L1".into() }],
+            colors: vec![Color::new(255, 0, 0)],
+            led_display_names: vec![],
+            flags: 0,
+            display_name: "".into(),
+            configuration: "".into(),
+        };
+
+        // Serialize body only (parse_body expects no data_size prefix)
+        let mut body_writer = ByteWriter::new();
+        // Use a trick: build via a temporary ControllerData::serialize and
+        // strip the first 4 bytes
+        let mut full_writer = ByteWriter::new();
+        data.serialize(&mut full_writer).unwrap();
+        let full_bytes = full_writer.into_bytes();
+        body_writer.write_bytes(&full_bytes[4..]); // skip data_size
+        let body_bytes = body_writer.into_bytes();
+
+        // Wrap in SignalUpdate format
+        let mut signal_writer = ByteWriter::new();
+        let data_size = (8 + body_bytes.len()) as u32;
+        signal_writer.write_u32(data_size);
+        signal_writer.write_u32(signal_reason::UPDATEMODE);
+        signal_writer.write_bytes(&body_bytes);
+
+        let event = parse_event(
+            PacketId::SignalUpdate,
+            DeviceId(42),
+            &signal_writer.into_bytes(),
+        )
+        .unwrap()
+        .unwrap();
+
+        let parsed = event.signal_update_data().unwrap().unwrap();
+        assert_eq!(parsed, data);
+    }
+
+    #[test]
+    fn signal_update_colors_returns_none_for_data_reason() {
+        // UPDATEMODE reason — signal_update_colors should return None
+        let mut w = ByteWriter::new();
+        w.write_u32(8);
+        w.write_u32(signal_reason::UPDATEMODE);
+        let event = parse_event(PacketId::SignalUpdate, DeviceId(1), &w.into_bytes())
+            .unwrap()
+            .unwrap();
+        assert!(event.signal_update_colors().is_none());
+    }
+}

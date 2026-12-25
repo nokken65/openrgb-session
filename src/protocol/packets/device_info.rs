@@ -1,0 +1,163 @@
+//! Device info query payloads (IDs 120-124).
+
+use crate::error::ProtocolError;
+use crate::protocol::ByteReader;
+
+/// I2C bus info. Format of each entry isn't documented — returns raw bytes
+/// after the count. `count` entries in the raw blob.
+pub fn parse_i2c_bus_info(payload: &[u8]) -> Result<(u16, Vec<u8>), ProtocolError> {
+    let mut r = ByteReader::new(payload);
+    let _data_size = r.read_u32()?;
+    let count = r.read_u16()?;
+    Ok((count, payload[6..].to_vec()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct HidDeviceInfo {
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub release_number: u16,
+    pub usage_page: u16,
+    pub usage: u16,
+    pub interface_number: i32,
+    pub serial_number: String,
+    pub manufacturer: String,
+    pub product: String,
+    pub path: String,
+}
+
+pub fn parse_hid_device_info(payload: &[u8]) -> Result<Vec<HidDeviceInfo>, ProtocolError> {
+    let mut r = ByteReader::new(payload);
+    let _data_size = r.read_u32()?;
+    let count = r.read_u16()? as usize;
+    let mut devices = Vec::with_capacity(count);
+    for _ in 0..count {
+        devices.push(HidDeviceInfo {
+            vendor_id: r.read_u16()?,
+            product_id: r.read_u16()?,
+            release_number: r.read_u16()?,
+            usage_page: r.read_u16()?,
+            usage: r.read_u16()?,
+            interface_number: r.read_i32()?,
+            serial_number: r.read_string()?,
+            manufacturer: r.read_string()?,
+            product: r.read_string()?,
+            path: r.read_string()?,
+        });
+    }
+    Ok(devices)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct UsbDeviceInfo {
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub serial_number: String,
+    pub manufacturer: String,
+    pub product: String,
+}
+
+pub fn parse_usb_device_info(payload: &[u8]) -> Result<Vec<UsbDeviceInfo>, ProtocolError> {
+    let mut r = ByteReader::new(payload);
+    let _data_size = r.read_u32()?;
+    let count = r.read_u16()? as usize;
+    let mut devices = Vec::with_capacity(count);
+    for _ in 0..count {
+        devices.push(UsbDeviceInfo {
+            vendor_id: r.read_u16()?,
+            product_id: r.read_u16()?,
+            serial_number: r.read_string()?,
+            manufacturer: r.read_string()?,
+            product: r.read_string()?,
+        });
+    }
+    Ok(devices)
+}
+
+pub fn parse_serial_ports(payload: &[u8]) -> Result<Vec<String>, ProtocolError> {
+    let mut r = ByteReader::new(payload);
+    let _data_size = r.read_u32()?;
+    let count = r.read_u16()? as usize;
+    let mut ports = Vec::with_capacity(count);
+    for _ in 0..count {
+        ports.push(r.read_string()?);
+    }
+    Ok(ports)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct UsbSerialPort {
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub port_path: String,
+    pub usb_path: String,
+}
+
+pub fn parse_usb_serial_ports(payload: &[u8]) -> Result<Vec<UsbSerialPort>, ProtocolError> {
+    let mut r = ByteReader::new(payload);
+    let _data_size = r.read_u32()?;
+    let count = r.read_u16()? as usize;
+    let mut ports = Vec::with_capacity(count);
+    for _ in 0..count {
+        ports.push(UsbSerialPort {
+            vendor_id: r.read_u16()?,
+            product_id: r.read_u16()?,
+            port_path: r.read_string()?,
+            usb_path: r.read_string()?,
+        });
+    }
+    Ok(ports)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::ByteWriter;
+
+    #[test]
+    fn hid_device_roundtrip() {
+        let mut w = ByteWriter::new();
+        w.write_u32(0); // data_size placeholder
+        w.write_u16(1);
+        w.write_u16(0x1234);
+        w.write_u16(0x5678);
+        w.write_u16(1);
+        w.write_u16(0xFF00);
+        w.write_u16(0x01);
+        w.write_i32(2);
+        w.write_string("SN").unwrap();
+        w.write_string("Mfg").unwrap();
+        w.write_string("Prod").unwrap();
+        w.write_string("/dev/hidraw0").unwrap();
+        let mut bytes = w.into_bytes();
+        let total = bytes.len() as u32;
+        bytes[0..4].copy_from_slice(&total.to_le_bytes());
+
+        let parsed = parse_hid_device_info(&bytes).unwrap();
+        assert_eq!(parsed.len(), 1);
+        let d = &parsed[0];
+        assert_eq!(d.vendor_id, 0x1234);
+        assert_eq!(d.product_id, 0x5678);
+        assert_eq!(d.interface_number, 2);
+        assert_eq!(d.serial_number, "SN");
+        assert_eq!(d.path, "/dev/hidraw0");
+    }
+
+    #[test]
+    fn serial_ports_roundtrip() {
+        let mut w = ByteWriter::new();
+        w.write_u32(0);
+        w.write_u16(2);
+        w.write_string("/dev/ttyS0").unwrap();
+        w.write_string("/dev/ttyUSB0").unwrap();
+        let mut bytes = w.into_bytes();
+        let total = bytes.len() as u32;
+        bytes[0..4].copy_from_slice(&total.to_le_bytes());
+
+        let parsed = parse_serial_ports(&bytes).unwrap();
+        assert_eq!(parsed, vec!["/dev/ttyS0", "/dev/ttyUSB0"]);
+    }
+}

@@ -1,0 +1,72 @@
+//! High-FPS rainbow effect using `Command` batches.
+//!
+//! All devices are painted every frame with a single TCP write via
+//! `Command::execute`. This is the pattern to use for smooth animations
+//! spanning multiple controllers.
+//!
+//! ```bash
+//! cargo run --example rainbow
+//! ```
+
+use std::env;
+use std::time::{Duration, Instant};
+
+use openrgb_rs_helper::{Color, Command, DeviceId, OpenRgbClient};
+
+const FPS: u64 = 60;
+
+#[tokio::main]
+async fn main() -> Result<(), openrgb_rs_helper::Error> {
+    let addr = env::args()
+        .nth(1)
+        .unwrap_or_else(|| "127.0.0.1:6742".to_string());
+
+    let mut client = OpenRgbClient::connect(&addr).await?;
+    client.sync_controllers().await?;
+
+    // Collect (id, led_count) pairs up front — cache is read-only during
+    // the loop.
+    let devices: Vec<(DeviceId, usize)> = client
+        .cached_all()
+        .map(|(id, data)| (id, data.leds.len()))
+        .collect();
+
+    if devices.is_empty() {
+        println!("No devices.");
+        return Ok(());
+    }
+
+    println!(
+        "Animating {} device(s) at {FPS} FPS. Ctrl+C to stop.",
+        devices.len()
+    );
+
+    let frame_time = Duration::from_millis(1000 / FPS);
+    let start = Instant::now();
+    let mut frame: u64 = 0;
+
+    loop {
+        let phase = Instant::now().duration_since(start).as_secs_f32() * 360.0;
+
+        let mut cmd = Command::new();
+        for &(id, led_count) in &devices {
+            // Per-LED hue offset for a rainbow sweep across the strip.
+            let colors: Vec<Color> = (0..led_count)
+                .map(|i| {
+                    let h = (phase + (i as f32 / led_count as f32) * 360.0) % 360.0;
+                    Color::from_hsv(h, 1.0, 1.0)
+                })
+                .collect();
+
+            cmd = cmd.set_leds(id, &colors);
+        }
+
+        client.execute(cmd).await?;
+        frame += 1;
+
+        if frame % FPS == 0 {
+            println!("frame {frame}");
+        }
+        tokio::time::sleep(frame_time).await;
+    }
+}

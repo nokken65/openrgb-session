@@ -1,0 +1,299 @@
+//! ```no_run
+//! # async fn example() -> Result<(), openrgb_rs_helper::Error> {
+//! use openrgb_rs_helper::{Color, Command, DeviceId, OpenRgbClient};
+//!
+//! let mut client = OpenRgbClient::connect("127.0.0.1:6742").await?;
+//! let ids = client.device_ids().to_vec();
+//! let colors = vec![Color::new(255, 0, 0); 10];
+//!
+//! client
+//!     .execute(
+//!         Command::new()
+//!             .set_custom_mode(ids[0])
+//!             .set_leds(ids[0], &colors)
+//!             .set_custom_mode(ids[1])
+//!             .set_leds(ids[1], &colors),
+//!     )
+//!     .await?;
+//! # Ok(())
+//! # }
+//! ``````
+
+use crate::protocol::{
+    packets::{UpdateSingleLed, UpdateZoneLeds},
+    ByteWriter, Color, DeviceId, Header, PacketId,
+};
+
+/// A batch of fire-and-forget commands for one or more devices.
+///
+/// Every op in the batch is serialized into the output buffer in order and
+/// sent without waiting for any reply. Do **not** put `request`-style
+/// operations here — for those, call [`AsyncOpenRgbClient::get_controller_data`]
+/// (or the sync equivalent) directly.
+///
+/// [`AsyncOpenRgbClient::get_controller_data`]: crate::AsyncOpenRgbClient::get_controller_data
+#[derive(Debug, Default)]
+pub struct Command {
+    ops: Vec<CommandOp>,
+}
+
+#[derive(Debug)]
+enum CommandOp {
+    CustomMode(DeviceId),
+    Leds {
+        device: DeviceId,
+        colors: Vec<Color>,
+    },
+    ZoneLeds {
+        device: DeviceId,
+        zone_idx: u32,
+        colors: Vec<Color>,
+    },
+    SingleLed {
+        device: DeviceId,
+        led_idx: u32,
+        color: Color,
+    },
+}
+
+impl Command {
+    /// Construct an empty command batch.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` if no operations have been added.
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    /// Number of operations in the batch.
+    pub fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    /// Append a `CustomMode` for `device`.
+    ///
+    /// Most controllers ignore `UpdateLeds` until they've been switched to
+    /// custom mode, so this is typically the first op for each device.
+    pub fn set_custom_mode(mut self, device: DeviceId) -> Self {
+        self.ops.push(CommandOp::CustomMode(device));
+        self
+    }
+
+    /// Append an `UpdateLeds` for `device` — replaces **all** LED colors.
+    ///
+    /// `colors` must have exactly as many entries as the controller has LEDs;
+    /// the server does not validate the count. If you call this twice for the
+    /// same device in one batch, **both packets are sent** — the second
+    /// overwrites the first on the server. Future optimizations may coalesce
+    /// duplicate writes, but for now the last value wins on the server while
+    /// all packets still traverse the wire.
+    pub fn set_leds(mut self, device: DeviceId, colors: &[Color]) -> Self {
+        self.ops.push(CommandOp::Leds {
+            device,
+            colors: colors.to_vec(),
+        });
+        self
+    }
+
+    /// Serialize the whole batch into `buf`.
+    ///
+    /// Cannot fail: all field writes go to a `Vec<u8>` with no length limits
+    /// that could be exceeded (color count is bounded by `colors.len()` which
+    /// is a `usize` — already fits the `u32` wire field for any realistic
+    /// controller).
+    pub(crate) fn write_into(&self, buf: &mut Vec<u8>) {
+        // Rough estimate: 12 bytes header per op + 4 bytes count + 4 bytes
+        // per color. Avoids repeated reallocs for typical batches.
+        let capacity_hint = self
+            .ops
+            .iter()
+            .map(|op| match op {
+                CommandOp::CustomMode(_) => 16,
+                CommandOp::Leds { colors, .. } => 16 + 6 + colors.len() * 4,
+                CommandOp::ZoneLeds { colors, .. } => 16 + 10 + colors.len() * 4,
+                CommandOp::SingleLed { .. } => 16 + 8,
+            })
+            .sum::<usize>();
+        buf.reserve(capacity_hint);
+
+        for op in &self.ops {
+            match op {
+                CommandOp::CustomMode(device) => {
+                    let header = Header::new(PacketId::SetCustomMode, *device, 0);
+                    buf.extend_from_slice(&header.serialize());
+                }
+                CommandOp::Leds { device, colors } => {
+                    let mut w = ByteWriter::new();
+                    crate::protocol::UpdateLeds::serialize_colors(colors, &mut w).unwrap();
+                    let payload = w.into_bytes();
+                    let header = Header::new(PacketId::UpdateLeds, *device, payload.len() as u32);
+                    buf.extend_from_slice(&header.serialize());
+                    buf.extend_from_slice(&payload);
+                }
+                CommandOp::ZoneLeds {
+                    device,
+                    zone_idx,
+                    colors,
+                } => {
+                    let mut w = ByteWriter::new();
+                    UpdateZoneLeds::serialize(*zone_idx, colors, &mut w).unwrap();
+                    let payload = w.into_bytes();
+                    let header =
+                        Header::new(PacketId::UpdateZoneLeds, *device, payload.len() as u32);
+                    buf.extend_from_slice(&header.serialize());
+                    buf.extend_from_slice(&payload);
+                }
+                CommandOp::SingleLed {
+                    device,
+                    led_idx,
+                    color,
+                } => {
+                    let mut w = ByteWriter::new();
+                    UpdateSingleLed::serialize(*led_idx, *color, &mut w);
+                    let payload = w.into_bytes();
+                    let header =
+                        Header::new(PacketId::UpdateSingleLed, *device, payload.len() as u32);
+                    buf.extend_from_slice(&header.serialize());
+                    buf.extend_from_slice(&payload);
+                }
+            }
+        }
+    }
+
+    /// Append an `UpdateZoneLeds` — updates only one zone.
+    pub fn set_zone_leds(mut self, device: DeviceId, zone_idx: u32, colors: &[Color]) -> Self {
+        self.ops.push(CommandOp::ZoneLeds {
+            device,
+            zone_idx,
+            colors: colors.to_vec(),
+        });
+        self
+    }
+
+    /// Append an `UpdateSingleLed` — updates one LED.
+    pub fn set_led(mut self, device: DeviceId, led_idx: u32, color: Color) -> Self {
+        self.ops.push(CommandOp::SingleLed {
+            device,
+            led_idx,
+            color,
+        });
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_command_produces_no_bytes() {
+        let mut buf = Vec::new();
+        Command::new().write_into(&mut buf);
+        assert!(buf.is_empty());
+        assert!(Command::new().is_empty());
+    }
+
+    #[test]
+    fn single_set_custom_mode() {
+        let mut buf = Vec::new();
+        Command::new()
+            .set_custom_mode(DeviceId(7))
+            .write_into(&mut buf);
+        assert_eq!(buf.len(), 16);
+
+        let h = Header::parse(&buf).unwrap();
+        assert_eq!(h.packet_id, PacketId::SetCustomMode);
+        assert_eq!(h.device_id, DeviceId(7));
+        assert_eq!(h.packet_size, 0);
+    }
+
+    #[test]
+    fn set_custom_mode_then_set_leds_concatenated() {
+        let colors = [Color::new(255, 0, 0), Color::new(0, 255, 0)];
+        let mut buf = Vec::new();
+        Command::new()
+            .set_custom_mode(DeviceId(1))
+            .set_leds(DeviceId(1), &colors)
+            .write_into(&mut buf);
+
+        // CustomMode: 16
+        // UpdateLeds:    16 (hdr) + 14 (payload: 4 + 2 + 8) = 30
+        // Total:         46
+        assert_eq!(buf.len(), 46);
+
+        let h1 = Header::parse(&buf[..16]).unwrap();
+        assert_eq!(h1.packet_id, PacketId::SetCustomMode);
+        assert_eq!(h1.device_id, DeviceId(1));
+        assert_eq!(h1.packet_size, 0);
+
+        let h2 = Header::parse(&buf[16..32]).unwrap();
+        assert_eq!(h2.packet_id, PacketId::UpdateLeds);
+        assert_eq!(h2.device_id, DeviceId(1));
+        assert_eq!(h2.packet_size, 14); // data_size(4) + count(2) + 2 colors(8)
+    }
+
+    #[test]
+    fn batch_for_multiple_devices() {
+        let colors = [Color::new(0, 0, 255)];
+        let mut buf = Vec::new();
+        Command::new()
+            .set_custom_mode(DeviceId(1))
+            .set_leds(DeviceId(1), &colors)
+            .set_custom_mode(DeviceId(2))
+            .set_leds(DeviceId(2), &colors)
+            .write_into(&mut buf);
+
+        // Per device: 16 (custom mode) + 16 (hdr) + 10 (payload: 4 + 2 + 4) = 42
+        // 2 devices = 84
+        assert_eq!(buf.len(), 84);
+    }
+
+    #[test]
+    fn len_and_is_empty_track_ops() {
+        let cmd = Command::new();
+        assert!(cmd.is_empty());
+        assert_eq!(cmd.len(), 0);
+
+        let cmd = cmd.set_custom_mode(DeviceId(1));
+        assert!(!cmd.is_empty());
+        assert_eq!(cmd.len(), 1);
+
+        let cmd = cmd.set_leds(DeviceId(1), &[]);
+        assert_eq!(cmd.len(), 2);
+    }
+
+    #[test]
+    fn single_set_zone_leds() {
+        let colors = [Color::new(255, 0, 0)];
+        let mut buf = Vec::new();
+        Command::new()
+            .set_zone_leds(DeviceId(1), 2, &colors)
+            .write_into(&mut buf);
+
+        // hdr(16) + data_size(4) + zone_idx(4) + count(2) + 1*4 = 30
+        assert_eq!(buf.len(), 30);
+
+        let h = Header::parse(&buf[..16]).unwrap();
+        assert_eq!(h.packet_id, PacketId::UpdateZoneLeds);
+        assert_eq!(h.device_id, DeviceId(1));
+        assert_eq!(h.packet_size, 14); // 4+4+2+4
+    }
+
+    #[test]
+    fn single_set_led() {
+        let mut buf = Vec::new();
+        Command::new()
+            .set_led(DeviceId(1), 7, Color::new(255, 0, 0))
+            .write_into(&mut buf);
+
+        // hdr(16) + led_idx(4) + color(4) = 24
+        assert_eq!(buf.len(), 24);
+
+        let h = Header::parse(&buf[..16]).unwrap();
+        assert_eq!(h.packet_id, PacketId::UpdateSingleLed);
+        assert_eq!(h.device_id, DeviceId(1));
+        assert_eq!(h.packet_size, 8);
+    }
+}

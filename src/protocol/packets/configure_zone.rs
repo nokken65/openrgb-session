@@ -1,0 +1,150 @@
+//! Zone configuration payloads: ResizeZone, ClearSegments, AddSegment,
+//! ConfigureZone.
+//!
+//! Wire formats per SDK docs:
+//!
+//! - `ResizeZone`     — `i32 zone_idx`, `i32 new_size`.
+//! - `ClearSegments`  — `i32 zone_idx`.
+//! - `AddSegment`     — `u32 data_size`, `u32 zone_idx`, `Segment Data`.
+//! - `ConfigureZone`  — `u32 data_size`, `u32 zone_idx`, `Zone Data`.
+
+use crate::error::ProtocolError;
+use crate::protocol::packets::{ZoneData, ZoneSegment};
+use crate::protocol::ByteWriter;
+
+/// Payload of `NET_PACKET_ID_RGBCONTROLLER_RESIZEZONE` (1000).
+///
+/// No `data_size` field — payload is exactly 8 bytes.
+pub fn serialize_resize_zone(zone_idx: u32, new_size: u32, w: &mut ByteWriter) {
+    w.write_i32(zone_idx as i32);
+    w.write_i32(new_size as i32);
+}
+
+/// Payload of `NET_PACKET_ID_RGBCONTROLLER_CLEARSEGMENTS` (1001).
+///
+/// No `data_size` field — payload is exactly 4 bytes.
+pub fn serialize_clear_segments(zone_idx: u32, w: &mut ByteWriter) {
+    w.write_i32(zone_idx as i32);
+}
+
+/// Payload of `NET_PACKET_ID_RGBCONTROLLER_ADDSEGMENT` (1002).
+pub fn serialize_add_segment(
+    zone_idx: u32,
+    segment: &ZoneSegment,
+    w: &mut ByteWriter,
+) -> Result<(), ProtocolError> {
+    let mut seg_w = ByteWriter::new();
+    segment.serialize(&mut seg_w)?;
+    let seg_bytes = seg_w.into_bytes();
+
+    let data_size = 4 + 4 + seg_bytes.len() as u32;
+    w.write_u32(data_size);
+    w.write_u32(zone_idx);
+    w.write_bytes(&seg_bytes);
+    Ok(())
+}
+
+/// Payload of `NET_PACKET_ID_RGBCONTROLLER_CONFIGUREZONE` (1003).
+///
+/// The `zone`'s `flags` field controls which properties are updated on the
+/// server — set `MANUALLY_CONFIGURED_*` flags to mark the properties you
+/// want to change.
+pub fn serialize_configure_zone(
+    zone_idx: u32,
+    zone: &ZoneData,
+    w: &mut ByteWriter,
+) -> Result<(), ProtocolError> {
+    let mut zone_w = ByteWriter::new();
+    zone.serialize(&mut zone_w)?;
+    let zone_bytes = zone_w.into_bytes();
+
+    let data_size = 4 + 4 + zone_bytes.len() as u32;
+    w.write_u32(data_size);
+    w.write_u32(zone_idx);
+    w.write_bytes(&zone_bytes);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::packets::{MatrixMap, ZoneType};
+    use crate::protocol::ByteReader;
+
+    #[test]
+    fn resize_zone_layout() {
+        let mut w = ByteWriter::new();
+        serialize_resize_zone(2, 30, &mut w);
+        let bytes = w.into_bytes();
+        assert_eq!(bytes.len(), 8);
+        assert_eq!(i32::from_le_bytes(bytes[0..4].try_into().unwrap()), 2);
+        assert_eq!(i32::from_le_bytes(bytes[4..8].try_into().unwrap()), 30);
+    }
+
+    #[test]
+    fn clear_segments_layout() {
+        let mut w = ByteWriter::new();
+        serialize_clear_segments(5, &mut w);
+        let bytes = w.into_bytes();
+        assert_eq!(bytes.len(), 4);
+        assert_eq!(i32::from_le_bytes(bytes[0..4].try_into().unwrap()), 5);
+    }
+
+    #[test]
+    fn add_segment_layout() {
+        let seg = ZoneSegment {
+            name: "Top".into(),
+            segment_type: 1,
+            start_idx: 0,
+            leds_count: 3,
+            matrix: None,
+            flags: 0,
+        };
+        let mut w = ByteWriter::new();
+        serialize_add_segment(2, &seg, &mut w).unwrap();
+        let bytes = w.into_bytes();
+
+        let data_size = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        assert_eq!(data_size, bytes.len());
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 2);
+
+        // Roundtrip the segment part
+        let mut r = ByteReader::new(&bytes[8..]);
+        let parsed = ZoneSegment::parse(&mut r).unwrap();
+        assert!(r.is_empty());
+        assert_eq!(parsed, seg);
+    }
+
+    #[test]
+    fn configure_zone_layout() {
+        let zone = ZoneData {
+            name: "Zone".into(),
+            zone_type: ZoneType::Linear,
+            leds_min: 1,
+            leds_max: 60,
+            leds_count: 30,
+            matrix: Some(MatrixMap {
+                height: 2,
+                width: 15,
+                positions: (0..30).collect(),
+            }),
+            segments: vec![],
+            flags: 0,
+            active_mode: -1,
+            modes: vec![],
+            display_name: "".into(),
+        };
+        let mut w = ByteWriter::new();
+        serialize_configure_zone(1, &zone, &mut w).unwrap();
+        let bytes = w.into_bytes();
+
+        let data_size = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        assert_eq!(data_size, bytes.len());
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 1);
+
+        let mut r = ByteReader::new(&bytes[8..]);
+        let parsed = ZoneData::parse(&mut r).unwrap();
+        assert!(r.is_empty());
+        assert_eq!(parsed, zone);
+    }
+}
