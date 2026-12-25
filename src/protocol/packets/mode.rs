@@ -106,8 +106,58 @@ impl ModeData {
         })
     }
 
+    /// Check that the mutable `speed`/`brightness` fields stay inside the
+    /// mode's advertised ranges.
+    ///
+    /// `ModeData`'s fields are public, so callers can put `speed` outside
+    /// `speed_min..=speed_max` (or `brightness` outside
+    /// `brightness_min..=brightness_max`) — the server would receive
+    /// nonsense. This is called by [`serialize`] so every send path is
+    /// covered; call it directly if you want to validate before sending.
+    ///
+    /// Returns `Ok(())` when all values are within their ranges.
+    pub fn validate_ranges(&self) -> Result<(), ProtocolError> {
+        if !(self.speed_min..=self.speed_max).contains(&self.speed) {
+            return Err(ProtocolError::OutOfRange {
+                field: "speed",
+                value: self.speed,
+                min: self.speed_min,
+                max: self.speed_max,
+            });
+        }
+        if !(self.brightness_min..=self.brightness_max).contains(&self.brightness) {
+            return Err(ProtocolError::OutOfRange {
+                field: "brightness",
+                value: self.brightness,
+                min: self.brightness_min,
+                max: self.brightness_max,
+            });
+        }
+        if self.speed_min > self.speed_max {
+            return Err(ProtocolError::OutOfRange {
+                field: "speed range",
+                value: self.speed_min,
+                min: 0,
+                max: self.speed_max,
+            });
+        }
+        if self.brightness_min > self.brightness_max {
+            return Err(ProtocolError::OutOfRange {
+                field: "brightness range",
+                value: self.brightness_min,
+                min: 0,
+                max: self.brightness_max,
+            });
+        }
+        Ok(())
+    }
+
     /// Serialize into a writer, matching the wire field order.
+    ///
+    /// Validates [`speed`/`brightness` ranges](Self::validate_ranges)
+    /// first, so out-of-range values never reach the server.
     pub fn serialize(&self, w: &mut ByteWriter) -> Result<(), ProtocolError> {
+        self.validate_ranges()?;
         w.write_string(&self.name)?;
         w.write_u32(self.flags);
         w.write_u32(self.speed_min);

@@ -146,6 +146,22 @@ pub enum ProtocolError {
     #[cfg(feature = "serde")]
     #[error("settings JSON for '{0}' is invalid: {1}")]
     InvalidJson(String, String),
+
+    /// A field value falls outside its advertised range.
+    ///
+    /// Guards `ModeData.speed`/`brightness` (and similar) against public
+    /// mutable fields being set outside `min..=max` before sending.
+    #[error("{field} value {value} is out of range {min}..={max}")]
+    OutOfRange {
+        /// Field name (e.g. `"speed"`).
+        field: &'static str,
+        /// The offending value.
+        value: u32,
+        /// Lowest accepted value.
+        min: u32,
+        /// Highest accepted value.
+        max: u32,
+    },
 }
 
 /// Errors for client-side operations that never reach the server.
