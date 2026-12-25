@@ -70,6 +70,25 @@ impl Command {
         Self::default()
     }
 
+    /// Remove all operations, keeping the underlying allocation.
+    ///
+    /// Lets a `Command` be reused across frames in a high-FPS loop
+    /// without re-allocating the ops vector every frame:
+    ///
+    /// ```
+    /// # use openrgb_rs_helper::{Command, DeviceId, Color};
+    /// let mut cmd = Command::new();
+    /// loop {
+    ///     cmd.clear();
+    ///     cmd.push_custom_mode(DeviceId(1));
+    ///     cmd.push_leds(DeviceId(1), &[Color::BLACK]);
+    ///     // ... client.execute(cmd) — not run in this doc example
+    /// }
+    /// ```
+    pub fn clear(&mut self) {
+        self.ops.clear();
+    }
+
     /// Returns `true` if no operations have been added.
     pub fn is_empty(&self) -> bool {
         self.ops.is_empty()
@@ -194,6 +213,44 @@ impl Command {
             color,
         });
         self
+    }
+
+    // ── Push-style variants for reusable batches ─────────────────────────
+    //
+    // The consuming builder methods above (`set_custom_mode`, `set_leds`,
+    // …) suit one-shot chains. In a high-FPS loop, keep a single
+    // `Command` alive and reuse it via [`clear`](Self::clear) plus these
+    // `&mut self` methods — no re-allocation of the ops vector per frame.
+
+    /// Push a `CustomMode` op (see [`set_custom_mode`](Self::set_custom_mode)).
+    pub fn push_custom_mode(&mut self, device: DeviceId) {
+        self.ops.push(CommandOp::CustomMode(device));
+    }
+
+    /// Push an `UpdateLeds` op (see [`set_leds`](Self::set_leds)).
+    pub fn push_leds(&mut self, device: DeviceId, colors: &[Color]) {
+        self.ops.push(CommandOp::Leds {
+            device,
+            colors: colors.to_vec(),
+        });
+    }
+
+    /// Push an `UpdateZoneLeds` op (see [`set_zone_leds`](Self::set_zone_leds)).
+    pub fn push_zone_leds(&mut self, device: DeviceId, zone_idx: i32, colors: &[Color]) {
+        self.ops.push(CommandOp::ZoneLeds {
+            device,
+            zone_idx,
+            colors: colors.to_vec(),
+        });
+    }
+
+    /// Push an `UpdateSingleLed` op (see [`set_led`](Self::set_led)).
+    pub fn push_led(&mut self, device: DeviceId, led_idx: u32, color: Color) {
+        self.ops.push(CommandOp::SingleLed {
+            device,
+            led_idx,
+            color,
+        });
     }
 }
 

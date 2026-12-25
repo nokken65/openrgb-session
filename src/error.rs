@@ -31,6 +31,10 @@ pub enum Error {
     /// wait for the read timeout.
     #[error("server rejected the request: {0:?}")]
     ServerRejected(AckStatus),
+
+    /// Client-side condition detected before any packet was sent.
+    #[error(transparent)]
+    Client(#[from] ClientError),
 }
 
 /// Errors that occur while parsing or serializing wire-level messages.
@@ -134,4 +138,17 @@ pub enum ProtocolError {
     /// would travel the wire as `-1`.
     #[error("{field} value {value} is out of range for a signed 32-bit wire field (max {})", i32::MAX)]
     NegativeValue { field: &'static str, value: i64 },
+}
+
+/// Errors for client-side operations that never reach the server.
+#[derive(Debug, Error)]
+pub enum ClientError {
+    /// The operation requires local client status, which this client
+    /// does not have.
+    ///
+    /// Raised client-side before sending, so the caller doesn't pay a
+    /// round-trip for a guaranteed [`AckStatus::ErrorNotAllowed`](crate::events::AckStatus::ErrorNotAllowed)
+    /// from the server.
+    #[error("operation requires local client status (server did not grant {LOCAL_CLIENT})", LOCAL_CLIENT = crate::consts::server_flag::LOCAL_CLIENT)]
+    NotLocalClient,
 }

@@ -97,27 +97,21 @@ impl Client {
 
     /// Find a controller whose name contains the given substring
     /// (case-insensitive).
+    ///
+    /// Matching is allocation-free: both sides are compared byte-wise
+    /// with ASCII case folding, so no lowercased `String` is built per
+    /// device per search.
     pub async fn find_by_name_contains(
         &mut self,
         substring: &str,
     ) -> Result<Option<DeviceId>, Error> {
-        let lower = substring.to_ascii_lowercase();
-        if let Some(id) = self
-            .cache
-            .iter()
-            .find(|(_, d)| d.name.to_ascii_lowercase().contains(&lower))
-            .map(|(id, _)| *id)
-        {
+        if let Some(id) = self.search_cache_by_name_contains(substring) {
             return Ok(Some(id));
         }
         if self.cache.len() < self.device_ids.len() {
             self.sync_controllers().await?;
         }
-        Ok(self
-            .cache
-            .iter()
-            .find(|(_, d)| d.name.to_ascii_lowercase().contains(&lower))
-            .map(|(id, _)| *id))
+        Ok(self.search_cache_by_name_contains(substring))
     }
 
     /// Find a controller by exact serial number.
@@ -164,6 +158,15 @@ impl Client {
         self.cache
             .iter()
             .find(|(_, d)| d.name.eq_ignore_ascii_case(name))
+            .map(|(id, _)| *id)
+    }
+
+    /// Case-insensitive substring search over cached controller names,
+    /// without allocating a lowercased copy of either string.
+    fn search_cache_by_name_contains(&self, substring: &str) -> Option<DeviceId> {
+        self.cache
+            .iter()
+            .find(|(_, d)| ascii_contains_ignore_case(&d.name, substring))
             .map(|(id, _)| *id)
     }
 
@@ -266,5 +269,45 @@ impl Client {
     pub async fn rescan_devices(&mut self) -> Result<(), Error> {
         let header = Header::new(PacketId::RequestRescanDevices, DeviceId(0), 0);
         self.stream.send(&header, &[]).await
+    }
+}
+
+/// Case-insensitive ASCII substring check, without allocating.
+///
+/// Non-ASCII bytes never match ASCII case-folded needles, so they simply
+/// fail to match — same result as `to_ascii_lowercase().contains()`,
+/// minus the `String` allocation per candidate.
+fn ascii_contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    let hay = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > hay.len() {
+        return false;
+    }
+    'outer: for i in 0..=(hay.len() - needle.len()) {
+        for (h, n) in hay[i..][..needle.len()].iter().zip(needle) {
+            if !h.eq_ignore_ascii_case(n) {
+                continue 'outer;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ascii_contains_ignore_case;
+
+    #[test]
+    fn substring_case_insensitive() {
+        assert!(ascii_contains_ignore_case("MSI Mystic Light", "mystic"));
+        assert!(ascii_contains_ignore_case("MSI Mystic Light", "MSI"));
+        assert!(ascii_contains_ignore_case("MSI Mystic Light", "LIGHT"));
+        assert!(!ascii_contains_ignore_case("MSI Mystic Light", "razer"));
+        assert!(ascii_contains_ignore_case("anything", ""));
+        assert!(!ascii_contains_ignore_case("ab", "abc"));
     }
 }
