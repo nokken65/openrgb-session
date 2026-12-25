@@ -118,11 +118,11 @@ impl ProtocolStream {
         let mut off = [0usize, 0usize];
         loop {
             let written = {
-                let mut buffers = [
+                let buffers = [
                     IoSlice::new(&header_bytes[off[0]..]),
                     IoSlice::new(&payload[off[1]..]),
                 ];
-                self.stream.write_vectored(&mut buffers).await?
+                self.stream.write_vectored(&buffers).await?
             };
             if written == 0 {
                 return Err(Error::Io(io::Error::new(

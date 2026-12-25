@@ -140,18 +140,33 @@ impl Color {
         format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
     }
 
-    /// Parse `#RRGGBB` or `RRGGBB` (case-insensitive).
+    /// Parse `#RRGGBB` / `RRGGBB` or the short `#RGB` / `RGB` form
+    /// (case-insensitive).
     ///
-    /// Returns `None` if the input isn't 6 hex digits.
+    /// Short form expands each nibble to a pair (`#F0A` → `#FF00AA`),
+    /// matching the CSS spec.
+    ///
+    /// Returns `None` if the input isn't 3 or 6 hex digits.
     pub fn from_hex(hex: &str) -> Option<Self> {
         let h = hex.trim_start_matches('#');
-        if h.len() != 6 || !h.is_ascii() {
+        if !h.is_ascii() {
             return None;
         }
-        let r = u8::from_str_radix(&h[0..2], 16).ok()?;
-        let g = u8::from_str_radix(&h[2..4], 16).ok()?;
-        let b = u8::from_str_radix(&h[4..6], 16).ok()?;
-        Some(Color::new(r, g, b))
+        match h.len() {
+            6 => {
+                let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+                Some(Color::new(r, g, b))
+            }
+            3 => {
+                let nib = |i: usize| -> Option<u8> {
+                    u8::from_str_radix(&h[i..i + 1], 16).ok().map(|v| v * 17)
+                };
+                Some(Color::new(nib(0)?, nib(1)?, nib(2)?))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -261,7 +276,18 @@ mod tests {
         assert_eq!(c.to_hex(), "#ABCDEF");
         assert_eq!(Color::from_hex("#ABCDEF"), Some(c));
         assert_eq!(Color::from_hex("abcdef"), Some(c)); // lowercase, no #
-        assert_eq!(Color::from_hex("#abc"), None); // too short
         assert_eq!(Color::from_hex("zzzzzz"), None); // not hex
+        assert_eq!(Color::from_hex("#zzz"), None); // short, not hex
+        assert_eq!(Color::from_hex("#ab"), None); // neither 3 nor 6
+        assert_eq!(Color::from_hex("#abcde"), None); // 5 digits
+    }
+
+    #[test]
+    fn hex_short_form() {
+        // #RGB expands each nibble to a pair (CSS convention).
+        assert_eq!(Color::from_hex("#F0A"), Some(Color::new(0xFF, 0x00, 0xAA)));
+        assert_eq!(Color::from_hex("f0a"), Some(Color::new(0xFF, 0x00, 0xAA)));
+        assert_eq!(Color::from_hex("#fff"), Some(Color::WHITE));
+        assert_eq!(Color::from_hex("#000"), Some(Color::BLACK));
     }
 }
