@@ -9,9 +9,11 @@
 //!
 //! Address defaults to `127.0.0.1:6742`; override with `OPENRGB_ADDR`.
 //!
-//! Tests are serialized via a global async mutex because they share the
-//! same controllers — set_leds in one test would otherwise race with
-//! another. Most tests save/restore controller state.
+//! Tests that mutate controller state are serialized via a global async
+//! mutex because they share the same controllers — set_leds in one test
+//! would otherwise race with another. Most mutating tests save/restore
+//! controller state. Read-only tests open their own connections and run
+//! in parallel; the OpenRGB server tolerates multiple clients.
 
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -71,7 +73,7 @@ async fn restore(client: &mut Client, id: DeviceId, data: &ControllerData) {
 #[tokio::test]
 #[ignore = "requires live OpenRGB server"]
 async fn live_connect_and_device_ids_unique() {
-    let _g = live_lock().lock().await;
+    // Read-only: no lock needed.
     let client = connect().await;
 
     let ids = client.device_ids();
@@ -88,7 +90,7 @@ async fn live_connect_and_device_ids_unique() {
 #[tokio::test]
 #[ignore = "requires live OpenRGB server"]
 async fn live_server_flags_and_local_status() {
-    let _g = live_lock().lock().await;
+    // Read-only: no lock needed.
     let client = connect().await;
 
     let flags = client.server_flags();
@@ -106,7 +108,7 @@ async fn live_server_flags_and_local_status() {
 #[tokio::test]
 #[ignore = "requires live OpenRGB server"]
 async fn live_sync_controllers_and_find() {
-    let _g = live_lock().lock().await;
+    // Read-only: no lock needed.
     let mut client = connect().await;
     let devices = synced_devices(&mut client).await;
 
@@ -369,7 +371,7 @@ async fn live_log_manager_roundtrip() {
 #[tokio::test]
 #[ignore = "requires live OpenRGB server"]
 async fn live_plugin_list() {
-    let _g = live_lock().lock().await;
+    // Read-only: no lock needed.
     let mut client = connect().await;
 
     if client.server_flags() & server_flag::SUPPORTS_PLUGINMANAGER == 0 {
@@ -390,7 +392,7 @@ async fn live_plugin_list() {
 #[tokio::test]
 #[ignore = "requires live OpenRGB server"]
 async fn live_device_info_queries() {
-    let _g = live_lock().lock().await;
+    // Read-only: no lock needed.
     let mut client = connect().await;
 
     if client.server_flags() & server_flag::SUPPORTS_DEVICE_INFO == 0 {
