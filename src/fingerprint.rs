@@ -52,12 +52,28 @@ impl std::fmt::Display for DeviceFingerprint {
 }
 
 impl ControllerData {
+    /// Fingerprint scheme version.
+    ///
+    /// Bumped whenever the composition below changes so that fingerprints
+    /// persisted by an older version of this crate can be detected as
+    /// stale (e.g. stored in a config file or database). All current
+    /// fingerprints are prefixed `v<VERSION>:`.
+    ///
+    /// Changing this value invalidates every previously computed
+    /// [`DeviceFingerprint`] — `resync_devices` will then report all
+    /// devices as added + removed rather than matching them.
+    pub const FINGERPRINT_VERSION: u32 = 1;
+
     /// A stable key for this controller across rescans.
     ///
-    /// Format:
+    /// Format (all prefixed with `v<Self::FINGERPRINT_VERSION>:`):
     /// 1. `serial:<serial>` — if `serial` is non-empty (after trim).
     /// 2. `loc:<name>|<vendor>|<location>` — if `location` is non-empty.
     /// 3. `type:<name>|<vendor>|<device_type>` — last resort.
+    ///
+    /// The version prefix makes it possible to tell fingerprints of
+    /// different scheme generations apart; see
+    /// [`FINGERPRINT_VERSION`](Self::FINGERPRINT_VERSION).
     ///
     /// # Caveats
     ///
@@ -71,16 +87,17 @@ impl ControllerData {
     ///   `location`, hence its fingerprint. Devices with `serial` are
     ///   immune.
     pub fn fingerprint(&self) -> DeviceFingerprint {
+        let v = Self::FINGERPRINT_VERSION;
         let serial = self.serial.trim();
         if !serial.is_empty() {
-            return DeviceFingerprint(format!("serial:{serial}"));
+            return DeviceFingerprint(format!("v{v}:serial:{serial}"));
         }
         let location = self.location.trim();
         if !location.is_empty() {
-            return DeviceFingerprint(format!("loc:{}|{}|{}", self.name, self.vendor, location));
+            return DeviceFingerprint(format!("v{v}:loc:{}|{}|{}", self.name, self.vendor, location));
         }
         DeviceFingerprint(format!(
-            "type:{}|{}|{}",
+            "v{v}:type:{}|{}|{}",
             self.name, self.vendor, self.device_type
         ))
     }
@@ -149,7 +166,10 @@ mod tests {
         d.serial = "ABC123".into();
         d.location = "I2C: bus 0".into();
         d.name = "Board".into();
-        assert_eq!(d.fingerprint().as_str(), "serial:ABC123");
+        assert_eq!(
+            d.fingerprint().as_str(),
+            "v1:serial:ABC123"
+        );
     }
 
     #[test]
@@ -158,7 +178,10 @@ mod tests {
         d.location = "I2C: bus 0".into();
         d.name = "Board".into();
         d.vendor = "Acme".into();
-        assert_eq!(d.fingerprint().as_str(), "loc:Board|Acme|I2C: bus 0");
+        assert_eq!(
+            d.fingerprint().as_str(),
+            "v1:loc:Board|Acme|I2C: bus 0"
+        );
     }
 
     #[test]
@@ -167,7 +190,7 @@ mod tests {
         d.name = "Unknown".into();
         d.vendor = "V".into();
         d.device_type = 5;
-        assert_eq!(d.fingerprint().as_str(), "type:Unknown|V|5");
+        assert_eq!(d.fingerprint().as_str(), "v1:type:Unknown|V|5");
     }
 
     #[test]
@@ -177,7 +200,7 @@ mod tests {
         d.location = "L".into();
         d.name = "N".into();
         d.vendor = "V".into();
-        assert!(d.fingerprint().as_str().starts_with("loc:"));
+        assert!(d.fingerprint().as_str().starts_with("v1:loc:"));
     }
 
     #[test]
@@ -188,7 +211,7 @@ mod tests {
         d.name = "N".into();
         d.vendor = "V".into();
         d.device_type = 2;
-        assert!(d.fingerprint().as_str().starts_with("type:"));
+        assert!(d.fingerprint().as_str().starts_with("v1:type:"));
     }
 
     #[test]

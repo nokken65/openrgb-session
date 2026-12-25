@@ -393,7 +393,7 @@ impl ControllerData {
     /// - `device_type = 5` (Keyboard)
     /// - `vendor = "Mock"`, `description = "Mock Controller"`, `version = "1.0"`
     /// - `serial` and `location` empty → fingerprint falls back to
-    ///   `type:<name>|Mock|5`
+    ///   `v1:type:<name>|Mock|5`
     /// - one `Static` mode (per-LED, brightness 100/0..100)
     /// - one linear zone (if `led_count > 0`) with `led_count` LEDs
     /// - `colors` initialized to black
@@ -453,7 +453,7 @@ impl ControllerData {
     }
 
     /// Like [`mock_simple`](Self::mock_simple) but with a serial set
-    /// (fingerprint becomes `serial:<serial>`).
+    /// (fingerprint becomes `v1:serial:<serial>`).
     pub fn mock_with_serial(name: &str, led_count: usize, serial: &str) -> Self {
         let mut data = Self::mock_simple(name, led_count);
         data.serial = serial.to_string();
@@ -592,7 +592,7 @@ mod tests {
         assert_eq!(changes.removed.len(), 0);
         assert_eq!(changes.id_changed.len(), 1);
         let (fp, old_id, new_id) = &changes.id_changed[0];
-        assert_eq!(fp.as_str(), "serial:SN-1");
+        assert_eq!(fp.as_str(), "v1:serial:SN-1");
         assert_eq!(*old_id, DeviceId(1));
         assert_eq!(*new_id, DeviceId(42));
 
