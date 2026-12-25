@@ -19,7 +19,7 @@ Async Rust client for the [OpenRGB SDK](https://openrgb.org/), **protocol v6 onl
 
 - **OpenRGB >= 1.1** (protocol v6). Older servers are rejected at connect
   with `ProtocolError::UnsupportedProtocolVersion`.
-- **Rust >= 1.75**.
+- **Rust >= 1.81** (pinned by `thiserror` 2).
 
 ## Quick start
 
@@ -180,13 +180,11 @@ cargo test --test live -- --ignored --nocapture   # requires live OpenRGB server
 - **Property-based tests** (`tests/proptest_roundtrip.rs`) cover
   `ControllerData`, `ModeData`, `ZoneData`, and color conversions with
   arbitrary generated inputs.
-- **Live tests** (`tests/live.rs`, `#[ignore]`) cover 14 scenarios against
+- **Live tests** (`tests/live.rs`, `#[ignore]`) cover 15 scenarios against
   a real OpenRGB 1.1 server: connect, capabilities, search, LED updates,
   mode roundtrip, profile save/download/delete, log level, device info
   queries, reconnect, rescan + fingerprint stability.
 
 ## License
 
-Licensed under either of
-
-- Apache License, Version 2.0 (LICENSE-APACHE)
+Licensed under the Apache License, Version 2.0 — see [LICENSE](LICENSE).

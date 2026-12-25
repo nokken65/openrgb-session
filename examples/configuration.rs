@@ -96,7 +96,9 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
                 );
                 client.resize_zone(*id, zidx, new_size).await?;
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                client.resize_zone(*id, zidx, zone.leds_count as i32).await?;
+                client
+                    .resize_zone(*id, zidx, zone.leds_count as i32)
+                    .await?;
                 println!("    resized back to {}", zone.leds_count);
             } else {
                 println!("    zone not resizable (or already at min) — skip resize");

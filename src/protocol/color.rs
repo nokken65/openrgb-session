@@ -173,7 +173,12 @@ impl Color {
     ///
     /// Returns `None` if the input isn't 3 or 6 hex digits.
     pub fn from_hex(hex: &str) -> Option<Self> {
-        let h = hex.trim_start_matches('#');
+        // Strip exactly one optional leading '#'. `trim_start_matches`
+        // would also eat "##FF0000", which must be rejected.
+        let h = match hex.strip_prefix('#') {
+            Some(rest) => rest,
+            None => hex,
+        };
         if !h.is_ascii() {
             return None;
         }
@@ -305,6 +310,7 @@ mod tests {
         assert_eq!(Color::from_hex("#zzz"), None); // short, not hex
         assert_eq!(Color::from_hex("#ab"), None); // neither 3 nor 6
         assert_eq!(Color::from_hex("#abcde"), None); // 5 digits
+        assert_eq!(Color::from_hex("##FF0000"), None); // only one # allowed
     }
 
     #[test]

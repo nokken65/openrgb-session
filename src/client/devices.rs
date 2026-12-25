@@ -181,7 +181,10 @@ impl Client {
     /// # let _ = (keyboards, gpus);
     /// # Ok(()) }
     /// ```
-    pub async fn find_by_type(&mut self, device_type: impl Into<i32>) -> Result<Vec<DeviceId>, Error> {
+    pub async fn find_by_type(
+        &mut self,
+        device_type: impl Into<i32>,
+    ) -> Result<Vec<DeviceId>, Error> {
         let device_type = device_type.into();
         if self.cache.len() < self.device_ids.len() {
             self.sync_controllers().await?;
@@ -249,18 +252,15 @@ impl Client {
     pub async fn resync_devices(&mut self) -> Result<DeviceChanges, Error> {
         // Snapshot before — reuse the maintained index when it covers the
         // whole cache, otherwise recompute from the cache directly.
-        let before: HashMap<DeviceFingerprint, DeviceId> = if self
-            .fingerprint_index
-            .len()
-            .eq(&self.cache.len())
-        {
-            self.fingerprint_index.clone()
-        } else {
-            self.cache
-                .iter()
-                .map(|(id, data)| (data.fingerprint(), *id))
-                .collect()
-        };
+        let before: HashMap<DeviceFingerprint, DeviceId> =
+            if self.fingerprint_index.len().eq(&self.cache.len()) {
+                self.fingerprint_index.clone()
+            } else {
+                self.cache
+                    .iter()
+                    .map(|(id, data)| (data.fingerprint(), *id))
+                    .collect()
+            };
 
         // Fetch fresh list.
         let list_payload = self
@@ -306,7 +306,10 @@ impl Client {
                 None => changes.added.push(fp.clone()),
             }
         }
-        let mut removed: Vec<_> = before.keys().filter(|fp| !after.contains_key(*fp)).collect();
+        let mut removed: Vec<_> = before
+            .keys()
+            .filter(|fp| !after.contains_key(*fp))
+            .collect();
         removed.sort();
         for fp in removed {
             changes.removed.push(fp.clone());

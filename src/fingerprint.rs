@@ -1,7 +1,7 @@
 //! Stable device fingerprints that survive rescan / hotplug.
 //!
 //! `DeviceId` in protocol v6 is a unique 32-bit handle, but OpenRGB
-//! reassigns IDs on `RescanDevices` — the "IDs stay the same" promise.
+//! reassigns IDs on `RescanDevices` — the "IDs stay the same" promise
 //! from the SDK doc only holds for hotplug *without* rescan. To key a
 //! device across rescans (e.g., in a bridge's state map, in a GUI's
 //! layout, in user config), use [`ControllerData::fingerprint`].
@@ -103,7 +103,10 @@ impl ControllerData {
         }
         let location = self.location.trim();
         if !location.is_empty() {
-            return DeviceFingerprint(format!("v{v}:loc:{}|{}|{}", self.name, self.vendor, location));
+            return DeviceFingerprint(format!(
+                "v{v}:loc:{}|{}|{}",
+                self.name, self.vendor, location
+            ));
         }
         DeviceFingerprint(format!(
             "v{v}:type:{}|{}|{}",
@@ -175,10 +178,7 @@ mod tests {
         d.serial = "ABC123".into();
         d.location = "I2C: bus 0".into();
         d.name = "Board".into();
-        assert_eq!(
-            d.fingerprint().as_str(),
-            "v1:serial:ABC123"
-        );
+        assert_eq!(d.fingerprint().as_str(), "v1:serial:ABC123");
     }
 
     #[test]
@@ -187,10 +187,7 @@ mod tests {
         d.location = "I2C: bus 0".into();
         d.name = "Board".into();
         d.vendor = "Acme".into();
-        assert_eq!(
-            d.fingerprint().as_str(),
-            "v1:loc:Board|Acme|I2C: bus 0"
-        );
+        assert_eq!(d.fingerprint().as_str(), "v1:loc:Board|Acme|I2C: bus 0");
     }
 
     #[test]

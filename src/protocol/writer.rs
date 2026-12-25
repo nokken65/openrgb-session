@@ -79,6 +79,7 @@ impl ByteWriter {
         let total = len + 1; // include null terminator
         let total_u16 = u16::try_from(total).map_err(|_| ProtocolError::StringTooLong {
             len,
+            prefix: 16,
             max: u16::MAX as u32,
         })?;
         self.write_u16(total_u16);
@@ -139,8 +140,11 @@ impl ByteWriter {
     pub fn write_string_u32(&mut self, s: &str) -> Result<(), ProtocolError> {
         let len = s.len();
         let total = len + 1;
-        let total_u32 = u32::try_from(total)
-            .map_err(|_| ProtocolError::StringTooLong { len, max: u32::MAX })?;
+        let total_u32 = u32::try_from(total).map_err(|_| ProtocolError::StringTooLong {
+            len,
+            prefix: 32,
+            max: u32::MAX,
+        })?;
         self.write_u32(total_u32);
         self.buf.extend_from_slice(s.as_bytes());
         self.buf.push(0);

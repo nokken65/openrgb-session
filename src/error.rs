@@ -69,11 +69,17 @@ pub enum ProtocolError {
     #[error("invalid boolean value {0}, expected 0 or 1")]
     InvalidBool(u8),
 
-    /// String is too long for its length prefix (`max` is the prefix limit).
-    #[error("string too long: {len} bytes (limit {max})")]
+    /// String is too long for its length prefix.
+    ///
+    /// `prefix` names the wire field that couldn't hold the length
+    /// (`"u16"` or `"u32"`), so the message is accurate for both string
+    /// flavors.
+    #[error("string too long: {len} bytes (u{prefix} length prefix limit {max})")]
     StringTooLong {
         /// Actual string length in bytes.
         len: usize,
+        /// Width of the length prefix on the wire (`16` or `32`).
+        prefix: u8,
         /// Maximum allowed by the length prefix.
         max: u32,
     },
@@ -181,7 +187,10 @@ pub enum ProtocolError {
     ///
     /// Guards against silent wraparound: e.g. `u32::MAX` cast to `i32`
     /// would travel the wire as `-1`.
-    #[error("{field} value {value} is out of range for a signed 32-bit wire field (max {})", i32::MAX)]
+    #[error(
+        "{field} value {value} is out of range for a signed 32-bit wire field (max {})",
+        i32::MAX
+    )]
     NegativeValue {
         /// Name of the field that couldn't be represented.
         field: &'static str,

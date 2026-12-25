@@ -171,7 +171,11 @@ async fn fingerprint_index_supports_lookup() {
             let mut w = ByteWriter::new();
             data.serialize(&mut w).unwrap();
             let payload = w.into_bytes();
-            let resp = Header::new(PacketId::RequestControllerData, h.device_id, payload.len() as u32);
+            let resp = Header::new(
+                PacketId::RequestControllerData,
+                h.device_id,
+                payload.len() as u32,
+            );
             sock.write_all(&resp.serialize()).await.unwrap();
             sock.write_all(&payload).await.unwrap();
         }

@@ -7,13 +7,13 @@ pub mod packets;
 pub mod reader;
 pub mod writer;
 
+pub use color::Color;
 pub use header::{Header, HEADER_SIZE, MAX_PACKET_SIZE};
 pub use packet_id::PacketId;
 pub use packets::{
     ColorMode, ControllerData, ControllerList, LedData, MatrixMap, ModeData, SaveMode, UpdateLeds,
     UpdateMode, UpdateSingleLed, UpdateZoneLeds, UpdateZoneMode, ZoneData, ZoneSegment, ZoneType,
 };
-pub use color::Color;
 pub use reader::ByteReader;
 pub use writer::ByteWriter;
 

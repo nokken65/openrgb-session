@@ -30,7 +30,11 @@ impl Client {
         w.write_u32(packet_type);
         w.write_bytes(data);
         let payload = w.into_bytes();
-        self.request(PacketId::PluginSpecific, DeviceId(plugin_index.raw()), &payload)
-            .await
+        self.request(
+            PacketId::PluginSpecific,
+            DeviceId(plugin_index.raw()),
+            &payload,
+        )
+        .await
     }
 }

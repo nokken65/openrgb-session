@@ -63,8 +63,6 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use tokio::net::ToSocketAddrs;
-
 use crate::consts::{client_flag, server_flag};
 use crate::error::{Error, ProtocolError};
 use crate::events::Event;
@@ -99,14 +97,19 @@ pub use stream::ProtocolStream;
 #[derive(Debug)]
 pub struct Client {
     conn: Connection,
-    addr: SocketAddr,
+    /// Address as originally passed to `connect` / `connect_with_name`,
+    /// resolved once at connect time. Reconnect re-resolves this string
+    /// on every call, so a hostname whose DNS record changed since the
+    /// first connection is picked up; `peer` records the socket we
+    /// actually landed on.
+    addr: String,
+    peer: SocketAddr,
     client_name: String,
     device_ids: Vec<DeviceId>,
     cache: HashMap<DeviceId, ControllerData>,
     fingerprint_index: HashMap<DeviceFingerprint, DeviceId>,
     server_flags: u32,
 }
-
 
 /// The OpenRGB protocol version this crate speaks (v6).
 ///
@@ -117,8 +120,12 @@ pub const PROTOCOL_VERSION: u32 = 6;
 
 impl Client {
     /// Connect with the default client name (`"openrgb-v6"`).
-    pub async fn connect(addr: impl ToSocketAddrs) -> Result<Self, Error> {
-        Self::connect_with_name(addr, "openrgb-v6").await
+    ///
+    /// The address is stored as a string for [`reconnect`](Self::reconnect),
+    /// which re-resolves it on every call (DNS may have changed since the
+    /// first connection).
+    pub async fn connect(addr: impl ToString) -> Result<Self, Error> {
+        Self::connect_with_name(addr.to_string(), "openrgb-v6").await
     }
 
     /// Connect and register a client name (shown in the OpenRGB UI).
@@ -127,9 +134,17 @@ impl Client {
     /// `RequestControllerCount`. Fails with
     /// [`ProtocolError::UnsupportedProtocolVersion`] if the server does
     /// not support v6+.
-    pub async fn connect_with_name(addr: impl ToSocketAddrs, name: &str) -> Result<Self, Error> {
+    pub async fn connect_with_name(addr: impl ToString, name: &str) -> Result<Self, Error> {
+        Self::connect_with_addr(&addr.to_string(), name).await
+    }
+
+    /// Connect to a specific address string, registering `name`.
+    ///
+    /// The address is kept verbatim for [`reconnect`](Self::reconnect),
+    /// which re-resolves it on every call.
+    async fn connect_with_addr(addr: &str, name: &str) -> Result<Self, Error> {
         let stream = ProtocolStream::connect(addr).await?;
-        let addr = stream.peer_addr()?;
+        let peer = stream.peer_addr()?;
 
         let mut conn = Connection::spawn(stream);
 
@@ -150,7 +165,8 @@ impl Client {
 
         let mut client = Self {
             conn,
-            addr,
+            addr: addr.to_string(),
+            peer,
             client_name: name.to_string(),
             device_ids: Vec::new(),
             cache: HashMap::new(),
@@ -206,13 +222,19 @@ impl Client {
     /// **Cache is cleared** — `cached_*` calls return `None` until you
     /// call `get_controller_data` / `sync_controllers` again.
     ///
+    /// The address is re-resolved on every call (a hostname may have
+    /// moved since the first connection).
+    ///
     /// Useful after a `ConnectionReset` / timeout. Fire-and-forget writes
     /// (`set_leds`, etc.) between failure and reconnect are lost.
     pub async fn reconnect(&mut self) -> Result<(), Error> {
         // Tear down the old reader task and socket first.
         self.conn.shutdown().await;
 
-        let stream = ProtocolStream::connect(self.addr).await?;
+        // Re-resolve the stored address: DNS may have changed since the
+        // first connection.
+        let stream = ProtocolStream::connect(self.addr.as_str()).await?;
+        self.peer = stream.peer_addr()?;
         let mut conn = Connection::spawn(stream);
 
         let server_version = negotiate_protocol(&mut conn).await?;

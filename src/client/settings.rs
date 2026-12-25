@@ -106,7 +106,10 @@ impl Client {
     ) -> Result<T, Error> {
         let json = self.get_settings(key).await?;
         serde_json::from_str(&json).map_err(|e| {
-            Error::Protocol(crate::error::ProtocolError::InvalidJson(key.to_string(), e.to_string()))
+            Error::Protocol(crate::error::ProtocolError::InvalidJson(
+                key.to_string(),
+                e.to_string(),
+            ))
         })
     }
 }

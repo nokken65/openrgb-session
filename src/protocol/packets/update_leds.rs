@@ -51,7 +51,11 @@ impl UpdateLeds {
     /// color vector — used by `set_all_leds` in hot loops.
     ///
     /// Same wire format and validation as [`serialize_colors`](Self::serialize_colors).
-    pub fn serialize_repeated(color: Color, count: usize, w: &mut ByteWriter) -> Result<(), ProtocolError> {
+    pub fn serialize_repeated(
+        color: Color,
+        count: usize,
+        w: &mut ByteWriter,
+    ) -> Result<(), ProtocolError> {
         u16::try_from(count).map_err(|_| ProtocolError::TooManyItems {
             count,
             max: u16::MAX as u32,

@@ -28,6 +28,7 @@ pub fn serialize_configure_device(
     let name_len = name.len() + 1; // include null terminator
     let name_len_u16 = u16::try_from(name_len).map_err(|_| ProtocolError::StringTooLong {
         len: name.len(),
+        prefix: 16,
         max: u16::MAX as u32,
     })?;
     let data_size = 4 + 4 + 2 + name_len;
@@ -57,6 +58,7 @@ pub fn serialize_device_specific_zone_configuration(
     let size = json.len() + 1; // include null terminator
     let size_u32 = u32::try_from(size).map_err(|_| ProtocolError::StringTooLong {
         len: json.len(),
+        prefix: 32,
         max: u32::MAX,
     })?;
     w.write_i32(zone_idx);

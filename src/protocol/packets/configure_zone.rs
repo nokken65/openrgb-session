@@ -130,11 +130,17 @@ mod tests {
         let mut w = ByteWriter::new();
         assert!(matches!(
             serialize_resize_zone(2, -1, &mut w),
-            Err(ProtocolError::NegativeValue { field: "new_size", .. })
+            Err(ProtocolError::NegativeValue {
+                field: "new_size",
+                ..
+            })
         ));
         assert!(matches!(
             serialize_resize_zone(-1, 30, &mut w),
-            Err(ProtocolError::NegativeValue { field: "zone_idx", .. })
+            Err(ProtocolError::NegativeValue {
+                field: "zone_idx",
+                ..
+            })
         ));
     }
 

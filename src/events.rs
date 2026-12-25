@@ -263,10 +263,9 @@ impl Event {
         if *reason == signal_reason::UPDATELEDS {
             let mut r = ByteReader::new(payload);
             let Ok(count) = r.read_u16() else {
-                return Some(SignalUpdatePayload::ParseErr(ProtocolError::UnexpectedEof {
-                    needed: 2,
-                    got: 0,
-                }));
+                return Some(SignalUpdatePayload::ParseErr(
+                    ProtocolError::UnexpectedEof { needed: 2, got: 0 },
+                ));
             };
             let count = count as usize;
             let mut colors = Vec::with_capacity(count);

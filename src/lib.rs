@@ -15,7 +15,6 @@
 // No `unsafe` anywhere in this crate — enforce it so a future dependency
 // bump or refactor can't silently introduce it (free trust signal).
 #![forbid(unsafe_code)]
-
 #![warn(missing_docs)]
 
 pub mod client;
