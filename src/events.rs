@@ -34,16 +34,27 @@ use crate::ControllerData;
 
 /// Reason codes for [`Event::SignalUpdate`], per RGBController API doc.
 pub mod signal_reason {
+    /// LED colors changed (`0`) — payload is Color Description data.
     pub const UPDATELEDS: u32 = 0;
+    /// Active mode changed (`1`) — payload is Device Data.
     pub const UPDATEMODE: u32 = 1;
+    /// Mode was saved (`2`) — payload is Device Data.
     pub const SAVEMODE: u32 = 2;
+    /// Zone was configured (`3`) — payload is Device Data.
     pub const CONFIGUREZONE: u32 = 3;
+    /// Segments were cleared (`4`) — payload is Device Data.
     pub const CLEARSEGMENTS: u32 = 4;
+    /// Segment was added (`5`) — payload is Device Data.
     pub const ADDSEGMENT: u32 = 5;
+    /// Device was hidden (`6`) — payload is Device Data.
     pub const HIDDEN: u32 = 6;
+    /// Device was unhidden (`7`) — payload is Device Data.
     pub const UNHIDDEN: u32 = 7;
+    /// Device-specific configuration changed (`8`) — payload is Device Data.
     pub const SETDEVICESPECIFICCONFIGURATION: u32 = 8;
+    /// Device-specific zone configuration changed (`9`) — payload is Device Data.
     pub const SETDEVICESPECIFICZONECONFIGURATION: u32 = 9;
+    /// Whole device was configured (`10`) — payload is Device Data.
     pub const CONFIGUREDEVICE: u32 = 10;
 
     /// Human-readable name of a signal update reason code.
@@ -91,8 +102,11 @@ pub enum Event {
     /// depends on `reason` — see [`signal_reason`]. Use
     /// [`signal_update_colors`](Self::signal_update_colors) as a shortcut for `UPDATELEDS`.
     SignalUpdate {
+        /// Controller whose state changed.
         device_id: DeviceId,
+        /// Reason code — see [`signal_reason`].
         reason: u32,
+        /// Raw payload bytes; format depends on `reason`.
         payload: Vec<u8>,
     },
 
@@ -103,8 +117,11 @@ pub enum Event {
     /// `PacketId::UpdateLeds.as_raw()` or use
     /// [`PacketId::from_raw`](crate::PacketId::from_raw).
     Ack {
+        /// Device the acked packet was addressed to.
         device_id: DeviceId,
+        /// Raw packet ID of the acked packet.
         acked_packet_id: u32,
+        /// Ack outcome.
         status: AckStatus,
     },
 
@@ -112,7 +129,12 @@ pub enum Event {
     DetectionStarted,
 
     /// Detection progress update.
-    DetectionProgress { percent: u32, message: String },
+    DetectionProgress {
+        /// Detection progress in percent (0–100).
+        percent: u32,
+        /// Human-readable status message.
+        message: String,
+    },
 
     /// Detection finished.
     DetectionComplete,
@@ -133,10 +155,15 @@ pub enum Event {
 
     /// A log entry from the server (LogManager).
     LoggedEntry {
+        /// Log severity level.
         log_level: u32,
+        /// Line number in the log buffer.
         line: u32,
+        /// UNIX timestamp of the entry.
         timestamp: u32,
+        /// Source filename.
         filename: String,
+        /// Log message text.
         text: String,
     },
 }
@@ -250,6 +277,7 @@ impl Event {
 /// Replaces the awkward `Option<Result<ControllerData, ProtocolError>>`
 /// double-wrap of [`Event::signal_update_data`] with one obvious enum.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum SignalUpdatePayload {
     /// `UPDATELEDS` reason: the new LED colors.
     Colors(Vec<Color>),
@@ -265,12 +293,19 @@ pub enum SignalUpdatePayload {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum AckStatus {
+    /// Packet accepted and applied (`0`).
     Ok,
+    /// Generic failure (`1`).
     ErrorGeneric,
+    /// Packet not supported (`2`).
     ErrorUnsupported,
+    /// Not allowed (e.g. remote client trying a local-only action) (`3`).
     ErrorNotAllowed,
+    /// Invalid device ID (`4`).
     ErrorInvalidId,
+    /// Invalid packet data (`5`).
     ErrorInvalidData,
+    /// A status code outside the documented 0–5 range, kept verbatim.
     Unknown(u32),
 }
 

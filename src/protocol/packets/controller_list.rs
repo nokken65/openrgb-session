@@ -11,6 +11,7 @@ use crate::protocol::{ByteReader, ByteWriter, DeviceId};
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ControllerList {
+    /// IDs of all controllers the server currently exposes.
     pub device_ids: Vec<DeviceId>,
 }
 

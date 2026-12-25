@@ -53,18 +53,31 @@ impl ColorMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ModeData {
+    /// Human-readable mode name (e.g. `"Static"`).
     pub name: String,
+    /// Capability bitfield — see [`mode_flag`](crate::consts::mode_flag).
     pub flags: u32,
+    /// Minimum speed the mode accepts.
     pub speed_min: u32,
+    /// Maximum speed the mode accepts.
     pub speed_max: u32,
+    /// Minimum brightness the mode accepts.
     pub brightness_min: u32,
+    /// Maximum brightness the mode accepts.
     pub brightness_max: u32,
+    /// Minimum number of colors the mode accepts.
     pub colors_min: u32,
+    /// Maximum number of colors the mode accepts.
     pub colors_max: u32,
+    /// Current speed value; meaningful when `HAS_SPEED` is set.
     pub speed: u32,
+    /// Current brightness value; meaningful when `HAS_BRIGHTNESS` is set.
     pub brightness: u32,
+    /// Current direction value.
     pub direction: u32,
+    /// How the mode consumes colors.
     pub color_mode: ColorMode,
+    /// Mode-specific colors; meaningful when `HAS_MODE_SPECIFIC_COLORS` is set.
     pub colors: Vec<Color>,
 }
 

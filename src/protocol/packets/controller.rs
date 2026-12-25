@@ -15,21 +15,37 @@ use super::zone::ZoneData;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ControllerData {
+    /// Raw device type value — see [`device_type`](crate::consts::device_type).
     pub device_type: i32,
+    /// Human-readable device name.
     pub name: String,
+    /// Vendor name.
     pub vendor: String,
+    /// Device description.
     pub description: String,
+    /// Firmware / hardware version string.
     pub version: String,
+    /// Device serial number (may be empty).
     pub serial: String,
+    /// Physical location (e.g. motherboard sensor location).
     pub location: String,
+    /// Index of the active mode, or `-1` for custom mode.
     pub active_mode: i32,
+    /// Modes the device supports.
     pub modes: Vec<ModeData>,
+    /// LED zones on the device.
     pub zones: Vec<ZoneData>,
+    /// Individual LED descriptors.
     pub leds: Vec<LedData>,
+    /// Current color of every LED, in LED order.
     pub colors: Vec<Color>,
+    /// Per-LED display names (may be empty).
     pub led_display_names: Vec<String>,
+    /// Controller flags — see [`controller_flag`](crate::consts::controller_flag).
     pub flags: u32,
+    /// Device display name (SDK-defined, may be empty).
     pub display_name: String,
+    /// Device-specific configuration blob (format is plugin-defined).
     pub configuration: String,
 }
 
@@ -118,6 +134,7 @@ impl ControllerData {
         })
     }
 
+    /// Serialize the full `RequestControllerData` payload (prepends `data_size`).
     pub fn serialize(&self, w: &mut ByteWriter) -> Result<(), ProtocolError> {
         // Build device_data separately so we can prepend its size.
         let mut dw = ByteWriter::new();

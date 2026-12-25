@@ -11,6 +11,7 @@ use crate::protocol::{ByteWriter, Color};
 ///   `[r, g, b, 0] * num_colors`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateLeds {
+    /// New colors for every LED, in LED order.
     pub colors: Vec<Color>,
 }
 

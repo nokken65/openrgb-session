@@ -16,15 +16,25 @@ pub fn parse_i2c_bus_info(payload: &[u8]) -> Result<(u16, Vec<u8>), ProtocolErro
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct HidDeviceInfo {
+    /// USB vendor ID.
     pub vendor_id: u16,
+    /// USB product ID.
     pub product_id: u16,
+    /// HID release number.
     pub release_number: u16,
+    /// HID usage page.
     pub usage_page: u16,
+    /// HID usage within the usage page.
     pub usage: u16,
+    /// HID interface number.
     pub interface_number: i32,
+    /// Device serial number.
     pub serial_number: String,
+    /// Manufacturer name.
     pub manufacturer: String,
+    /// Product name.
     pub product: String,
+    /// System device path.
     pub path: String,
 }
 
@@ -55,10 +65,15 @@ pub fn parse_hid_device_info(payload: &[u8]) -> Result<Vec<HidDeviceInfo>, Proto
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct UsbDeviceInfo {
+    /// USB vendor ID.
     pub vendor_id: u16,
+    /// USB product ID.
     pub product_id: u16,
+    /// Device serial number.
     pub serial_number: String,
+    /// Manufacturer name.
     pub manufacturer: String,
+    /// Product name.
     pub product: String,
 }
 
@@ -96,9 +111,13 @@ pub fn parse_serial_ports(payload: &[u8]) -> Result<Vec<String>, ProtocolError> 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct UsbSerialPort {
+    /// USB vendor ID.
     pub vendor_id: u16,
+    /// USB product ID.
     pub product_id: u16,
+    /// Serial port device path (e.g. `/dev/ttyUSB0`).
     pub port_path: String,
+    /// Underlying USB device path.
     pub usb_path: String,
 }
 

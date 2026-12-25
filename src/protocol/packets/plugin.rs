@@ -7,11 +7,15 @@ use crate::protocol::ByteReader;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PluginInfo {
+    /// Plugin name.
     pub name: String,
+    /// Plugin description.
     pub description: String,
+    /// Plugin version string.
     pub version: String,
     /// Plugin index — use as `DeviceId(plugin_index)` in `PluginSpecific`.
     pub index: u32,
+    /// SDK protocol version the plugin was built against.
     pub protocol_version: u32,
 }
 

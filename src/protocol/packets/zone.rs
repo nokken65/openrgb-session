@@ -13,13 +13,21 @@ use super::mode::ModeData;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum ZoneType {
+    /// Single-color zone (`0`).
     Single,
+    /// Linear LED strip (`1`).
     Linear,
+    /// 2D matrix (`2`).
     Matrix,
+    /// Linear zone with wrap-around (`3`).
     LinearLoop,
+    /// Matrix with X wrap-around (`4`).
     MatrixLoopX,
+    /// Matrix with Y wrap-around (`5`).
     MatrixLoopY,
+    /// Zone split into named segments (`6`).
     Segmented,
+    /// A zone type outside the documented 0–6 range, kept verbatim.
     Other(i32),
 }
 
@@ -57,8 +65,11 @@ impl ZoneType {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MatrixMap {
+    /// Matrix height in LEDs.
     pub height: u32,
+    /// Matrix width in LEDs.
     pub width: u32,
+    /// LED indices, row-major; must contain exactly `height * width` entries.
     pub positions: Vec<u32>,
 }
 
@@ -143,11 +154,17 @@ impl MatrixMap {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ZoneSegment {
+    /// Human-readable segment name.
     pub name: String,
+    /// Raw segment type value (SDK-defined, plugin-specific).
     pub segment_type: i32,
+    /// Index of the first LED in the zone.
     pub start_idx: u32,
+    /// Number of LEDs in this segment.
     pub leds_count: u32,
+    /// Optional 2D layout for matrix-like segments.
     pub matrix: Option<MatrixMap>,
+    /// Segment flags — see [`segment_flag`](crate::consts::segment_flag).
     pub flags: u32,
 }
 
@@ -198,16 +215,27 @@ impl ZoneSegment {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ZoneData {
+    /// Human-readable zone name.
     pub name: String,
+    /// Physical layout of the zone.
     pub zone_type: ZoneType,
+    /// Minimum LED count the zone can have.
     pub leds_min: u32,
+    /// Maximum LED count the zone can have.
     pub leds_max: u32,
+    /// Current LED count in the zone.
     pub leds_count: u32,
+    /// 2D layout, present for matrix-like zones.
     pub matrix: Option<MatrixMap>,
+    /// Named segments inside the zone.
     pub segments: Vec<ZoneSegment>,
+    /// Zone flags — see [`zone_flag`](crate::consts::zone_flag).
     pub flags: u32,
+    /// Index of the zone's active mode, or `-1` for custom mode.
     pub active_mode: i32,
+    /// Modes available for this zone.
     pub modes: Vec<ModeData>,
+    /// LED display name(s), null-terminated on the wire.
     pub display_name: String,
 }
 

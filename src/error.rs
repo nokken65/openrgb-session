@@ -42,14 +42,24 @@ pub enum Error {
 pub enum ProtocolError {
     /// Buffer ended before we could read the requested number of bytes.
     #[error("unexpected end of buffer: needed {needed} bytes, got {got}")]
-    UnexpectedEof { needed: usize, got: usize },
+    UnexpectedEof {
+        /// Number of bytes the reader still needed.
+        needed: usize,
+        /// Number of bytes actually available.
+        got: usize,
+    },
 
     /// Claimed packet size exceeds our safety limit.
     ///
     /// Protects against malicious or corrupt headers causing `vec![0; huge]`
     /// OOM allocations.
     #[error("packet too large: {size} bytes (max {max})")]
-    PacketTooLarge { size: u32, max: u32 },
+    PacketTooLarge {
+        /// Size claimed by the packet header.
+        size: u32,
+        /// Safety limit that was exceeded.
+        max: u32,
+    },
 
     /// String payload was not valid UTF-8.
     #[error("invalid UTF-8 in string")]
@@ -61,11 +71,19 @@ pub enum ProtocolError {
 
     /// String is too long for its length prefix (`max` is the prefix limit).
     #[error("string too long: {len} bytes (limit {max})")]
-    StringTooLong { len: usize, max: u32 },
+    StringTooLong {
+        /// Actual string length in bytes.
+        len: usize,
+        /// Maximum allowed by the length prefix.
+        max: u32,
+    },
 
     /// Header magic was not `b"ORGB"`.
     #[error("invalid header magic: {got:?}, expected b\"ORGB\"")]
-    InvalidMagic { got: [u8; 4] },
+    InvalidMagic {
+        /// The four bytes found where `b"ORGB"` was expected.
+        got: [u8; 4],
+    },
 
     /// Server does not support protocol v6.
     #[error("server protocol version {0} is not supported (need 6+)")]
@@ -73,7 +91,12 @@ pub enum ProtocolError {
 
     /// `data_size` field does not match actual payload size.
     #[error("data_size mismatch: declared {declared}, but {actual} bytes follow the field")]
-    DataSizeMismatch { declared: u32, actual: u32 },
+    DataSizeMismatch {
+        /// Size declared by the payload's leading field.
+        declared: u32,
+        /// Size actually observed.
+        actual: u32,
+    },
 
     /// `data_size` is smaller than the size field itself.
     #[error("invalid data_size: {0} (must be >= 4)")]
@@ -81,18 +104,31 @@ pub enum ProtocolError {
 
     /// Server replied with a packet ID we weren't expecting for this request.
     #[error("unexpected packet id: expected {expected:#x}, got {got:#x}")]
-    UnexpectedPacketId { expected: u32, got: u32 },
+    UnexpectedPacketId {
+        /// Packet ID we asked for.
+        expected: u32,
+        /// Packet ID the server replied with.
+        got: u32,
+    },
 
     /// Received a packet while waiting for an event, but it wasn't an event.
     #[error("received packet id {got} while waiting for an event")]
-    NotAnEvent { got: u32 },
+    NotAnEvent {
+        /// Raw packet ID of the packet that wasn't an event.
+        got: u32,
+    },
 
     /// More items than the wire format's counter field can represent.
     ///
     /// Guards against silent truncation: a `u16` counter wrapping to a
     /// small value would produce a corrupt packet with a lying `data_size`.
     #[error("too many items: {count} (wire counter max is {max})")]
-    TooManyItems { count: usize, max: u32 },
+    TooManyItems {
+        /// Number of items to serialize.
+        count: usize,
+        /// Maximum the wire counter field can represent.
+        max: u32,
+    },
 
     /// Matrix map `len` field is malformed.
     ///
@@ -105,9 +141,13 @@ pub enum ProtocolError {
     /// Matrix map dimensions don't match the number of positions.
     #[error("matrix map size mismatch: {height}x{width} expects {expected} entries, got {actual}")]
     MatrixMapSizeMismatch {
+        /// Matrix map height.
         height: u32,
+        /// Matrix map width.
         width: u32,
+        /// Expected `height * width` entry count.
         expected: usize,
+        /// Actual entry count found.
         actual: usize,
     },
 
@@ -117,7 +157,12 @@ pub enum ProtocolError {
 
     /// A zone index is out of range for the controller.
     #[error("zone index {idx} out of range (controller has {count} zones)")]
-    ZoneIndexOutOfRange { idx: usize, count: usize },
+    ZoneIndexOutOfRange {
+        /// Requested zone index.
+        idx: usize,
+        /// Number of zones the controller actually has.
+        count: usize,
+    },
 
     /// Controller data is not in the client's cache.
     ///
@@ -137,7 +182,12 @@ pub enum ProtocolError {
     /// Guards against silent wraparound: e.g. `u32::MAX` cast to `i32`
     /// would travel the wire as `-1`.
     #[error("{field} value {value} is out of range for a signed 32-bit wire field (max {})", i32::MAX)]
-    NegativeValue { field: &'static str, value: i64 },
+    NegativeValue {
+        /// Name of the field that couldn't be represented.
+        field: &'static str,
+        /// The offending value.
+        value: i64,
+    },
 
     /// Server-provided JSON did not deserialize into the requested type.
     ///

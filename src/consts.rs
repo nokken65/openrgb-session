@@ -12,27 +12,49 @@
 /// `find_by_type(999)` compile. These raw constants stay for wire-level
 /// comparisons and backwards compatibility.
 pub mod device_type {
+    /// Motherboard (`0`).
     pub const MOTHERBOARD: i32 = 0;
+    /// DRAM (`1`).
     pub const DRAM: i32 = 1;
+    /// GPU (`2`).
     pub const GPU: i32 = 2;
+    /// Cooler / AIO (`3`).
     pub const COOLER: i32 = 3;
+    /// LED strip (`4`).
     pub const LED_STRIP: i32 = 4;
+    /// Keyboard (`5`).
     pub const KEYBOARD: i32 = 5;
+    /// Mouse (`6`).
     pub const MOUSE: i32 = 6;
+    /// Mousemat (`7`).
     pub const MOUSEMAT: i32 = 7;
+    /// Headset (`8`).
     pub const HEADSET: i32 = 8;
+    /// Headset stand (`9`).
     pub const HEADSET_STAND: i32 = 9;
+    /// Gamepad (`10`).
     pub const GAMEPAD: i32 = 10;
+    /// Light (`11`).
     pub const LIGHT: i32 = 11;
+    /// Speaker (`12`).
     pub const SPEAKER: i32 = 12;
+    /// Virtual device (`13`).
     pub const VIRTUAL: i32 = 13;
+    /// Storage (`14`).
     pub const STORAGE: i32 = 14;
+    /// Case (`15`).
     pub const CASE: i32 = 15;
+    /// Microphone (`16`).
     pub const MICROPHONE: i32 = 16;
+    /// Accessory (`17`).
     pub const ACCESSORY: i32 = 17;
+    /// Keypad (`18`).
     pub const KEYPAD: i32 = 18;
+    /// Laptop (`19`).
     pub const LAPTOP: i32 = 19;
+    /// Monitor (`20`).
     pub const MONITOR: i32 = 20;
+    /// Unknown (`21`).
     pub const UNKNOWN: i32 = 21;
 }
 
@@ -203,75 +225,125 @@ impl From<DeviceType> for i32 {
 
 /// Mode capability flags (bitfield in `ModeData.flags`).
 pub mod mode_flag {
+    /// Mode supports a speed value (`speed` field is meaningful).
     pub const HAS_SPEED: u32 = 1 << 0;
+    /// Mode supports left/right direction.
     pub const HAS_DIRECTION_LR: u32 = 1 << 1;
+    /// Mode supports up/down direction.
     pub const HAS_DIRECTION_UD: u32 = 1 << 2;
+    /// Mode supports horizontal/vertical direction.
     pub const HAS_DIRECTION_HV: u32 = 1 << 3;
+    /// Mode supports a brightness value (`brightness` field is meaningful).
     pub const HAS_BRIGHTNESS: u32 = 1 << 4;
+    /// Mode uses per-LED colors.
     pub const HAS_PER_LED_COLORS: u32 = 1 << 5;
+    /// Mode has its own color list (mode-specific colors).
     pub const HAS_MODE_SPECIFIC_COLORS: u32 = 1 << 6;
+    /// Mode supports a random color.
     pub const HAS_RANDOM_COLOR: u32 = 1 << 7;
+    /// Mode changes can be persisted with `SaveMode`.
     pub const CAN_SAVE: u32 = 1 << 8;
+    /// Mode saves automatically; `SaveMode` is not needed.
     pub const AUTO_SAVES: u32 = 1 << 9;
+    /// Mode must be configured for the entire device, not per-zone.
     pub const REQUIRES_ENTIRE_DEVICE: u32 = 1 << 10;
 }
 
 /// Controller flags (bitfield in `ControllerData.flags`).
 pub mod controller_flag {
+    /// Device is on the local machine.
     pub const LOCAL: u32 = 1 << 0;
+    /// Device is on a remote OpenRGB instance.
     pub const REMOTE: u32 = 1 << 1;
+    /// Device is virtual (no real hardware).
     pub const VIRTUAL: u32 = 1 << 2;
+    /// Device is hidden from detection.
     pub const HIDDEN: u32 = 1 << 3;
+    /// Reset device state before each update.
     pub const RESET_BEFORE_UPDATE: u32 = 1 << 8;
+    /// Device name can be changed by the user.
     pub const MANUALLY_CONFIGURABLE_NAME: u32 = 1 << 16;
+    /// Device-specific configuration is user-configurable.
     pub const MANUALLY_CONFIGURABLE_DEVICE_SPECIFIC: u32 = 1 << 17;
+    /// Device name was manually configured.
     pub const MANUALLY_CONFIGURED_NAME: u32 = 1 << 24;
+    /// Device-specific configuration was manually configured.
     pub const MANUALLY_CONFIGURED_DEVICE_SPECIFIC: u32 = 1 << 25;
 }
 
 /// Zone flags (bitfield in `ZoneData.flags`).
 pub mod zone_flag {
+    /// Zone size effects only can be manually configured.
     pub const MANUALLY_CONFIGURABLE_SIZE_EFFECTS_ONLY: u32 = 1 << 0;
+    /// Zone size can be changed by the user (`ResizeZone`).
     pub const MANUALLY_CONFIGURABLE_SIZE: u32 = 1 << 1;
+    /// Zone name can be changed by the user.
     pub const MANUALLY_CONFIGURABLE_NAME: u32 = 1 << 2;
+    /// Zone type can be changed by the user.
     pub const MANUALLY_CONFIGURABLE_TYPE: u32 = 1 << 3;
+    /// Zone matrix map can be changed by the user.
     pub const MANUALLY_CONFIGURABLE_MATRIX_MAP: u32 = 1 << 4;
+    /// Zone segments can be changed by the user.
     pub const MANUALLY_CONFIGURABLE_SEGMENTS: u32 = 1 << 5;
+    /// Device-specific zone configuration is user-configurable.
     pub const MANUALLY_CONFIGURABLE_DEVICE_SPECIFIC: u32 = 1 << 6;
+    /// Zone size was manually configured.
     pub const MANUALLY_CONFIGURED_SIZE: u32 = 1 << 12;
+    /// Zone name was manually configured.
     pub const MANUALLY_CONFIGURED_NAME: u32 = 1 << 13;
+    /// Zone type was manually configured.
     pub const MANUALLY_CONFIGURED_TYPE: u32 = 1 << 14;
+    /// Zone matrix map was manually configured.
     pub const MANUALLY_CONFIGURED_MATRIX_MAP: u32 = 1 << 15;
+    /// Zone segments were manually configured.
     pub const MANUALLY_CONFIGURED_SEGMENTS: u32 = 1 << 16;
+    /// Device-specific zone configuration was manually configured.
     pub const MANUALLY_CONFIGURED_DEVICE_SPECIFIC: u32 = 1 << 17;
+    /// Zone geometry may change dynamically.
     pub const GEOMETRY_MAY_CHANGE: u32 = 1 << 24;
 }
 
 /// Segment flags (bitfield in `ZoneSegment.flags`).
 pub mod segment_flag {
+    /// Segment starts a new group.
     pub const GROUP_START: u32 = 1 << 0;
+    /// Segment belongs to a group.
     pub const GROUP_MEMBER: u32 = 1 << 1;
 }
 
 /// Client flags (bitfield in `SetClientFlags` packet, ID 52).
 pub mod client_flag {
+    /// Client speaks the RGBController API.
     pub const SUPPORTS_RGBCONTROLLER: u32 = 1 << 0;
+    /// Client speaks the LogManager API.
     pub const SUPPORTS_LOGMANAGER: u32 = 1 << 1;
+    /// Client speaks the ProfileManager API.
     pub const SUPPORTS_PROFILEMANAGER: u32 = 1 << 2;
+    /// Client speaks the PluginManager API.
     pub const SUPPORTS_PLUGINMANAGER: u32 = 1 << 3;
+    /// Client speaks the SettingsManager API.
     pub const SUPPORTS_SETTINGSMANAGER: u32 = 1 << 4;
+    /// Ask the server to treat this client as local.
     pub const REQUEST_LOCAL_CLIENT: u32 = 1 << 16;
 }
 
 /// Server flags (bitfield in `SetServerFlags` packet, ID 53).
 pub mod server_flag {
+    /// Server speaks the RGBController API.
     pub const SUPPORTS_RGBCONTROLLER: u32 = 1 << 0;
+    /// Server speaks the LogManager API.
     pub const SUPPORTS_LOGMANAGER: u32 = 1 << 1;
+    /// Server speaks the ProfileManager API.
     pub const SUPPORTS_PROFILEMANAGER: u32 = 1 << 2;
+    /// Server speaks the PluginManager API.
     pub const SUPPORTS_PLUGINMANAGER: u32 = 1 << 3;
+    /// Server speaks the SettingsManager API.
     pub const SUPPORTS_SETTINGSMANAGER: u32 = 1 << 4;
+    /// Server can run device detection.
     pub const SUPPORTS_DETECTION: u32 = 1 << 5;
+    /// Server supports device-info queries (I2C/HID/USB/serial).
     pub const SUPPORTS_DEVICE_INFO: u32 = 1 << 6;
+    /// This client is treated as a local client.
     pub const LOCAL_CLIENT: u32 = 1 << 16;
 }
 

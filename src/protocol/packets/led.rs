@@ -9,6 +9,7 @@ use crate::protocol::{ByteReader, ByteWriter};
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LedData {
+    /// Human-readable LED name (e.g. `"Logo"`, `"Key W"`).
     pub name: String,
 }
 

@@ -16,11 +16,7 @@
 // bump or refactor can't silently introduce it (free trust signal).
 #![forbid(unsafe_code)]
 
-// NOTE (review item #44): `#![warn(missing_docs)]` is intentionally not
-// enabled yet. The crate documents its modules and functions thoroughly,
-// but ~280 public struct fields / enum variants are still undocumented,
-// so the lint would emit a wall of warnings (and fail a `clippy -D
-// warnings` CI gate). Document those fields first, then flip this on.
+#![warn(missing_docs)]
 
 pub mod client;
 pub mod error;

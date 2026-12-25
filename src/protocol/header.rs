@@ -27,8 +27,11 @@ pub const MAX_PACKET_SIZE: u32 = 4 * 1024 * 1024;
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
+    /// Payload length in bytes, excluding the 16-byte header.
     pub packet_size: u32,
+    /// Target device; `0` for connection-wide packets.
     pub device_id: DeviceId,
+    /// Packet type.
     pub packet_id: PacketId,
 }
 

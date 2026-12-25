@@ -15,68 +15,126 @@ pub enum PacketId {
     /// stays in sync; callers simply skip such packets.
     Unknown(u32),
 
+    /// List controller IDs (wire id 0).
     RequestControllerCount,
+    /// Full data for one controller (wire id 1).
     RequestControllerData,
+    /// Acknowledgement of a fire-and-forget packet (wire id 10).
     Ack,
+    /// Query protocol version (wire id 40).
     RequestProtocolVersion,
+    /// Announce client name (wire id 50).
     SetClientName,
+    /// Announce server name (wire id 51).
     SetServerName,
+    /// Send client flags (wire id 52).
     SetClientFlags,
+    /// Server flags response (wire id 53).
     SetServerFlags,
 
+    /// Controller list changed (wire id 100).
     DeviceListUpdated,
+    /// Device detection started (wire id 101).
     DetectionStarted,
+    /// Detection progress update (wire id 102).
     DetectionProgressChanged,
+    /// Detection finished (wire id 103).
     DetectionComplete,
+    /// I2C bus enumeration (wire id 120).
     GetI2cBusInfo,
+    /// HID device enumeration (wire id 121).
     GetHidDeviceInfo,
+    /// USB device enumeration (wire id 122).
     GetUsbDeviceInfo,
+    /// Serial port enumeration (wire id 123).
     GetSerialPorts,
+    /// USB serial adapter enumeration (wire id 124).
     GetUsbSerialPorts,
+    /// Trigger a rescan (wire id 140).
     RequestRescanDevices,
 
+    /// List saved profiles (wire id 150).
     RequestProfileList,
+    /// Save current lighting as a profile (wire id 151).
     RequestSaveProfile,
+    /// Load a profile (wire id 152).
     RequestLoadProfile,
+    /// Delete a profile (wire id 153).
     RequestDeleteProfile,
+    /// Upload profile JSON directly (wire id 154).
     UploadProfile,
+    /// Download a profile as JSON (wire id 155).
     DownloadProfile,
+    /// Query the active profile (wire id 156).
     GetActiveProfile,
+    /// Active profile changed (wire id 157).
     ActiveProfileChanged,
+    /// Profile was loaded (wire id 158).
     ProfileLoaded,
+    /// Profile is about to be loaded (wire id 159).
     ProfileAboutToLoad,
+    /// Profile list changed (wire id 160).
     ProfileListUpdated,
+    /// Clear the active profile (wire id 161).
     ClearActiveProfile,
 
+    /// List loaded plugins (wire id 200).
     GetPluginList,
+    /// Plugin-specific packet (wire id 201).
     PluginSpecific,
+    /// Read a settings key (wire id 250).
     GetSettings,
+    /// Read settings schema for a key (wire id 251).
     GetSettingsSchema,
+    /// Modify settings (wire id 252).
     ModifySettings,
+    /// Replace settings (wire id 253).
     SetSettings,
+    /// Persist settings to disk (wire id 254).
     SaveSettings,
+    /// Clear the server log buffer (wire id 300).
     ClearLogBuffer,
+    /// Read the server log buffer (wire id 301).
     GetLogBuffer,
+    /// Query log level (wire id 302).
     GetLogLevel,
+    /// Set log level (wire id 303).
     SetLogLevel,
+    /// A log entry was emitted (wire id 304).
     LoggedEntry,
 
     // LED / mode control
+    /// Resize a zone (wire id 1000).
     ResizeZone,
+    /// Remove all segments from a zone (wire id 1001).
     ClearSegments,
+    /// Add a segment to a zone (wire id 1002).
     AddSegment,
+    /// Configure a zone (wire id 1003).
     ConfigureZone,
+    /// Configure a whole device (wire id 1004).
     ConfigureDevice,
+    /// Hide or show a device (wire id 1005).
     SetHidden,
+    /// Replace all LED colors of a device (wire id 1050).
     UpdateLeds,
+    /// Replace LED colors of a zone (wire id 1051).
     UpdateZoneLeds,
+    /// Set a single LED color (wire id 1052).
     UpdateSingleLed,
+    /// Switch a device to its custom (user) mode (wire id 1100).
     SetCustomMode,
+    /// Update the current mode of a device (wire id 1101).
     UpdateMode,
+    /// Persist the current mode (wire id 1102).
     SaveMode,
+    /// Update the current mode of a zone (wire id 1103).
     UpdateZoneMode,
+    /// Device-specific configuration payload (wire id 1130).
     SetDeviceSpecificConfiguration,
+    /// Zone-specific configuration payload (wire id 1131).
     SetDeviceSpecificZoneConfiguration,
+    /// Signal state changed on a device (wire id 1150).
     SignalUpdate,
 }
 
