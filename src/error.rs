@@ -138,6 +138,14 @@ pub enum ProtocolError {
     /// would travel the wire as `-1`.
     #[error("{field} value {value} is out of range for a signed 32-bit wire field (max {})", i32::MAX)]
     NegativeValue { field: &'static str, value: i64 },
+
+    /// Server-provided JSON did not deserialize into the requested type.
+    ///
+    /// Produced by [`get_settings_typed`](crate::Client::get_settings_typed)
+    /// when the payload for `key` doesn't match the caller's `T`.
+    #[cfg(feature = "serde")]
+    #[error("settings JSON for '{0}' is invalid: {1}")]
+    InvalidJson(String, String),
 }
 
 /// Errors for client-side operations that never reach the server.

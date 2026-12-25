@@ -85,4 +85,28 @@ impl Client {
         let header = Header::new(PacketId::SaveSettings, DeviceId(0), 0);
         self.stream.send(&header, &[]).await
     }
+
+    /// Read a settings value and deserialize it into `T`.
+    ///
+    /// Convenience wrapper over [`get_settings`](Self::get_settings):
+    /// fetches the JSON string for `key` and parses it with serde, so
+    /// callers don't hand-roll JSON parsing.
+    ///
+    /// Requires the `serde` feature (which pulls in `serde_json`).
+    ///
+    /// # Errors
+    ///
+    /// - [`ClientError::NotLocalClient`] — n/a here; server errors
+    ///   propagate from [`get_settings`](Self::get_settings).
+    /// - `serde_json::Error` if the server's JSON doesn't match `T`.
+    #[cfg(feature = "serde")]
+    pub async fn get_settings_typed<T: serde::de::DeserializeOwned>(
+        &mut self,
+        key: &str,
+    ) -> Result<T, Error> {
+        let json = self.get_settings(key).await?;
+        serde_json::from_str(&json).map_err(|e| {
+            Error::Protocol(crate::error::ProtocolError::InvalidJson(key.to_string(), e.to_string()))
+        })
+    }
 }
