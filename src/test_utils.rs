@@ -273,24 +273,47 @@ async fn handle_connection(
     let (mut read, write) = stream.into_split();
     *current_write.lock().await = Some(write);
 
-    while let Ok((header, payload)) = read_packet(&mut read).await {
-        state
-            .inner
-            .lock()
-            .await
-            .received
-            .push((header.packet_id, header.device_id));
+    loop {
+        match read_packet(&mut read).await {
+            Ok((header, payload)) => {
+                state
+                    .inner
+                    .lock()
+                    .await
+                    .received
+                    .push((header.packet_id, header.device_id));
 
-        if let Some((resp_id, resp_dev, resp_payload)) =
-            handle_packet(&state, &header, &payload).await
-        {
-            let mut w = current_write.lock().await;
-            let Some(w) = w.as_mut() else { break };
-            let h = Header::new(resp_id, resp_dev, resp_payload.len() as u32);
-            if w.write_all(&h.serialize()).await.is_err() {
+                if let Some((resp_id, resp_dev, resp_payload)) =
+                    handle_packet(&state, &header, &payload).await
+                {
+                    let mut w = current_write.lock().await;
+                    let Some(w) = w.as_mut() else { break };
+                    let h = Header::new(resp_id, resp_dev, resp_payload.len() as u32);
+                    if w.write_all(&h.serialize()).await.is_err() {
+                        log::debug!("MockServer: client write failed, closing connection");
+                        break;
+                    }
+                    if !resp_payload.is_empty() && w.write_all(&resp_payload).await.is_err() {
+                        log::debug!("MockServer: client write failed, closing connection");
+                        break;
+                    }
+                }
+            }
+            Err(Error::Io(e)) => {
+                // EOF / connection reset is normal when a test ends; anything
+                // else (bad magic, oversized packet) is worth surfacing.
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                ) {
+                    log::warn!("MockServer: connection error: {e}");
+                }
                 break;
             }
-            if !resp_payload.is_empty() && w.write_all(&resp_payload).await.is_err() {
+            Err(other) => {
+                log::warn!("MockServer: protocol error reading packet: {other}");
                 break;
             }
         }
