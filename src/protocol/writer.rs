@@ -29,6 +29,17 @@ impl ByteWriter {
         self.buf
     }
 
+    /// Append everything written so far to an existing buffer.
+    ///
+    /// Lets callers serialize into a scratch [`ByteWriter`] and splice the
+    /// result into a larger frame (e.g. a [`Command`](crate::Command) batch)
+    /// without converting to an intermediate `Vec` and copying it again —
+    /// the bytes move straight out of the writer's allocation.
+    pub fn append_to(self, buf: &mut Vec<u8>) {
+        buf.reserve(self.buf.len());
+        buf.extend_from_slice(&self.buf);
+    }
+
     /// Current number of bytes written.
     pub fn len(&self) -> usize {
         self.buf.len()

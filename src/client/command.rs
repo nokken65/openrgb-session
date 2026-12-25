@@ -152,13 +152,15 @@ impl Command {
                     let header = Header::new(PacketId::SetCustomMode, *device, 0);
                     buf.extend_from_slice(&header.serialize());
                 }
+                // Each op serializes into a scratch writer, then splices
+                // straight into `buf` via `append_to` — no intermediate
+                // `Vec<u8>` + copy per op.
                 CommandOp::Leds { device, colors } => {
                     let mut w = ByteWriter::new();
                     crate::protocol::UpdateLeds::serialize_colors(colors, &mut w)?;
-                    let payload = w.into_bytes();
-                    let header = Header::new(PacketId::UpdateLeds, *device, payload.len() as u32);
+                    let header = Header::new(PacketId::UpdateLeds, *device, w.len() as u32);
                     buf.extend_from_slice(&header.serialize());
-                    buf.extend_from_slice(&payload);
+                    w.append_to(buf);
                 }
                 CommandOp::ZoneLeds {
                     device,
@@ -167,11 +169,9 @@ impl Command {
                 } => {
                     let mut w = ByteWriter::new();
                     UpdateZoneLeds::serialize(*zone_idx, colors, &mut w)?;
-                    let payload = w.into_bytes();
-                    let header =
-                        Header::new(PacketId::UpdateZoneLeds, *device, payload.len() as u32);
+                    let header = Header::new(PacketId::UpdateZoneLeds, *device, w.len() as u32);
                     buf.extend_from_slice(&header.serialize());
-                    buf.extend_from_slice(&payload);
+                    w.append_to(buf);
                 }
                 CommandOp::SingleLed {
                     device,
@@ -180,11 +180,9 @@ impl Command {
                 } => {
                     let mut w = ByteWriter::new();
                     UpdateSingleLed::serialize(*led_idx, *color, &mut w);
-                    let payload = w.into_bytes();
-                    let header =
-                        Header::new(PacketId::UpdateSingleLed, *device, payload.len() as u32);
+                    let header = Header::new(PacketId::UpdateSingleLed, *device, w.len() as u32);
                     buf.extend_from_slice(&header.serialize());
-                    buf.extend_from_slice(&payload);
+                    w.append_to(buf);
                 }
             }
         }

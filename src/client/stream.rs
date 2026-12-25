@@ -14,6 +14,8 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use std::io::IoSlice;
+
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, ToSocketAddrs};
 
@@ -84,8 +86,10 @@ impl ProtocolStream {
     ///
     /// The header's `packet_size` is rebuilt from `payload.len()` so a
     /// stale size field can never desync the stream. Header and payload
-    /// go out in a single concatenated `write_all` (one syscall with
-    /// `TCP_NODELAY`) instead of two.
+    /// go out as an `IoSlice` pair via `write_all_vectored` — a single
+    /// write from the caller's perspective, with **no intermediate
+    /// concatenation buffer** (matters for large `UpdateLeds` payloads:
+    /// ~2 KB per frame at 500 LEDs).
     pub async fn send(&mut self, header: &Header, payload: &[u8]) -> Result<(), Error> {
         let packet_size = u32::try_from(payload.len()).map_err(|_| {
             Error::Protocol(ProtocolError::PacketTooLarge {
@@ -104,18 +108,47 @@ impl ProtocolStream {
 
         let mut header = *header;
         header.packet_size = packet_size;
-        // Concatenate header + payload and write once. `write_all` on a
-        // small buffer with a free socket send buffer (and `TCP_NODELAY`)
-        // is a single syscall. Tokio's `AsyncWriteExt` has no
-        // `write_all_vectored`, and a bare `write_vectored` could stop
-        // part-way with no way to resume, so we concatenate instead —
-        // explicitly allowed by the design review ("vectored write or
-        // concatenation").
-        let mut frame = Vec::with_capacity(HEADER_SIZE + payload.len());
-        frame.extend_from_slice(&header.serialize());
-        frame.extend_from_slice(payload);
-        self.stream.write_all(&frame).await?;
-        Ok(())
+        // Vectored write: header + payload leave without copying either
+        // into a scratch buffer (matters for large UpdateLeds payloads).
+        // `write_vectored` may stop part-way, so track per-slice offsets
+        // and resume from there — a partial write can never desync the
+        // stream.
+        let header_bytes = header.serialize();
+        let total = [header_bytes.len(), payload.len()];
+        let mut off = [0usize, 0usize];
+        loop {
+            let written = {
+                let mut buffers = [
+                    IoSlice::new(&header_bytes[off[0]..]),
+                    IoSlice::new(&payload[off[1]..]),
+                ];
+                self.stream.write_vectored(&mut buffers).await?
+            };
+            if written == 0 {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "write zeroed while sending packet",
+                )));
+            }
+            // Advance the offsets past what was written.
+            let mut consumed = written;
+            for i in 0..2 {
+                if consumed == 0 {
+                    break;
+                }
+                let remaining_in_slice = total[i] - off[i];
+                if remaining_in_slice <= consumed {
+                    consumed -= remaining_in_slice;
+                    off[i] = total[i];
+                } else {
+                    off[i] += consumed;
+                    consumed = 0;
+                }
+            }
+            if off[0] >= total[0] && off[1] >= total[1] {
+                return Ok(());
+            }
+        }
     }
 
     /// Read one full packet from the server.
