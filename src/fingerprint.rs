@@ -32,7 +32,7 @@ use crate::protocol::{ControllerData, DeviceId};
 /// A stable key for a physical device that survives rescan and hotplug.
 /// Built by [`ControllerData::fingerprint`]. Not meant to be parsed —
 /// compare for equality or use as a map key.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
 pub struct DeviceFingerprint(String);

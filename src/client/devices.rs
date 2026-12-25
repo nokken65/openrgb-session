@@ -46,7 +46,7 @@ impl Client {
     /// Fetch the full descriptor for one controller and cache it.
     pub async fn get_controller_data(&mut self, id: DeviceId) -> Result<ControllerData, Error> {
         let mut w = ByteWriter::new();
-        w.write_u32(6); // highest protocol version we support
+        w.write_u32(super::PROTOCOL_VERSION);
         let payload = w.into_bytes();
         let resp = self
             .request(PacketId::RequestControllerData, id, &payload)
@@ -240,7 +240,7 @@ impl Client {
             HashMap::with_capacity(list.device_ids.len());
         for &id in &list.device_ids {
             let mut w = ByteWriter::new();
-            w.write_u32(6);
+            w.write_u32(super::PROTOCOL_VERSION);
             let payload = w.into_bytes();
             let resp = self
                 .request(PacketId::RequestControllerData, id, &payload)
@@ -262,17 +262,22 @@ impl Client {
             .collect();
 
         let mut changes = DeviceChanges::default();
-        for (fp, new_id) in &after {
+        // Iterate in sorted fingerprint order so the diff is deterministic
+        // (HashMap iteration order would make logs and tests flaky).
+        let mut fps: Vec<_> = after.keys().collect();
+        fps.sort();
+        for fp in fps {
+            let new_id = after[fp];
             match before.get(fp) {
-                Some(old_id) if old_id == new_id => changes.unchanged.push(fp.clone()),
-                Some(old_id) => changes.id_changed.push((fp.clone(), *old_id, *new_id)),
+                Some(old_id) if *old_id == new_id => changes.unchanged.push(fp.clone()),
+                Some(old_id) => changes.id_changed.push((fp.clone(), *old_id, new_id)),
                 None => changes.added.push(fp.clone()),
             }
         }
-        for fp in before.keys() {
-            if !after.contains_key(fp) {
-                changes.removed.push(fp.clone());
-            }
+        let mut removed: Vec<_> = before.keys().filter(|fp| !after.contains_key(*fp)).collect();
+        removed.sort();
+        for fp in removed {
+            changes.removed.push(fp.clone());
         }
         Ok(changes)
     }

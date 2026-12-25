@@ -166,6 +166,21 @@ pub enum Event {
         /// Log message text.
         text: String,
     },
+
+    /// A response packet that matched no in-flight request and isn't an
+    /// event — typically a late reply to a request that already timed out.
+    ///
+    /// Surfaced instead of failing the request/event loop with
+    /// `NotAnEvent`, so one stray packet can't kill a long-running
+    /// consumer. Inspect `packet_id`/`payload` if you care to correlate it.
+    UnknownResponse {
+        /// Device the packet was addressed to.
+        device_id: DeviceId,
+        /// Raw packet ID (see [`PacketId::from_raw`](crate::PacketId::from_raw)).
+        packet_id: u32,
+        /// Raw payload bytes.
+        payload: Vec<u8>,
+    },
 }
 
 impl Event {

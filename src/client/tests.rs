@@ -6,6 +6,7 @@ use tokio::net::TcpListener;
 
 use crate::client::command::Command;
 use crate::error::{Error, ProtocolError};
+use crate::events::Event;
 use crate::protocol::packets::{
     ColorMode, ControllerData, ControllerList, LedData, ModeData, ZoneData, ZoneType,
 };
@@ -457,14 +458,29 @@ async fn request_rejects_response_for_other_device() {
         sock.read_exact(&mut vbuf).await.unwrap();
 
         // Malicious/buggy server: responds with the right packet ID but
-        // addressed to another device. The client must NOT accept it.
-        let data = mock_controller(99);
+        // addressed to another device. The client must NOT accept it as
+        // our data — it buffers the stray packet and keeps waiting, so
+        // the test sends the real response afterwards.
+        let stray = mock_controller(99);
+        let mut w = ByteWriter::new();
+        stray.serialize(&mut w).unwrap();
+        let stray_payload = w.into_bytes();
+        let resp = Header::new(
+            PacketId::RequestControllerData,
+            DeviceId(99),
+            stray_payload.len() as u32,
+        );
+        sock.write_all(&resp.serialize()).await.unwrap();
+        sock.write_all(&stray_payload).await.unwrap();
+
+        // The correct response for device 7.
+        let data = mock_controller(7);
         let mut w = ByteWriter::new();
         data.serialize(&mut w).unwrap();
         let payload = w.into_bytes();
         let resp = Header::new(
             PacketId::RequestControllerData,
-            DeviceId(99),
+            DeviceId(7),
             payload.len() as u32,
         );
         sock.write_all(&resp.serialize()).await.unwrap();
@@ -472,16 +488,16 @@ async fn request_rejects_response_for_other_device() {
     });
 
     let mut client = Client::connect(addr).await.unwrap();
-    let err = client.get_controller_data(DeviceId(7)).await.unwrap_err();
-    // The wrong-device response must not be returned as our data.
+    // The wrong-device response is skipped (buffered as UnknownResponse),
+    // not returned as our data.
+    let data = client.get_controller_data(DeviceId(7)).await.unwrap();
+    assert_eq!(data.name, mock_controller(7).name);
+    // The stray packet surfaced as an opaque event instead of an error.
+    let ev = client.next_event().await.unwrap();
     assert!(
-        matches!(
-            err,
-            Error::Protocol(ProtocolError::UnexpectedPacketId { .. })
-        ),
-        "got {err:?}"
+        matches!(ev, Event::UnknownResponse { device_id, .. } if device_id == DeviceId(99)),
+        "got {ev:?}"
     );
-    assert!(client.cached(DeviceId(7)).is_none());
     let _ = server.await;
 }
 

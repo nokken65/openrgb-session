@@ -66,7 +66,7 @@ use tokio::net::ToSocketAddrs;
 
 use crate::consts::{client_flag, server_flag};
 use crate::error::{Error, ProtocolError};
-use crate::events::{parse_event, Event};
+use crate::events::{parse_event, AckStatus, Event};
 use crate::protocol::packets::ControllerData;
 use crate::protocol::{ByteReader, ByteWriter, DeviceId, Header, PacketId};
 
@@ -113,6 +113,13 @@ pub struct Client {
 /// [`Client::dropped_events`].
 const EVENT_BUFFER_MAX: usize = 1024;
 
+/// The OpenRGB protocol version this crate speaks (v6).
+///
+/// Sent in `RequestProtocolVersion`; connections to servers reporting a
+/// lower version are rejected with
+/// [`ProtocolError::UnsupportedProtocolVersion`](crate::ProtocolError::UnsupportedProtocolVersion).
+pub const PROTOCOL_VERSION: u32 = 6;
+
 impl Client {
     /// Connect with the default client name (`"openrgb-v6"`).
     pub async fn connect(addr: impl ToSocketAddrs) -> Result<Self, Error> {
@@ -129,8 +136,8 @@ impl Client {
         let mut stream = ProtocolStream::connect(addr).await?;
         let addr = stream.peer_addr()?;
 
-        let server_version = negotiate_protocol(&mut stream).await?;
-        if server_version < 6 {
+        let (server_version, mut early_events) = negotiate_protocol(&mut stream).await?;
+        if server_version < PROTOCOL_VERSION {
             return Err(Error::Protocol(ProtocolError::UnsupportedProtocolVersion(
                 server_version,
             )));
@@ -152,6 +159,8 @@ impl Client {
             cache: HashMap::new(),
             server_flags: 0,
         };
+        // Packets seen during negotiation are kept, not dropped.
+        client.event_buffer.extend(early_events.drain(..));
         client.send_client_flags().await?;
         client.refresh_device_ids().await?;
         Ok(client)
@@ -185,26 +194,19 @@ impl Client {
         }
         let (resp_header, resp_payload) = self.stream.read().await?;
 
-        // Auto-ACK for ProfileAboutToLoad — sent before buffering the event.
-        if resp_header.packet_id == PacketId::ProfileAboutToLoad {
-            // ACK payload: u32 acked_packet_id + u32 status_code
-            let mut w = ByteWriter::new();
-            w.write_u32(PacketId::ProfileAboutToLoad.as_raw()); // = 159
-            w.write_u32(0); // NET_PACKET_STATUS_OK
-            let payload = w.into_bytes();
-            let header = Header::new(PacketId::Ack, DeviceId(0), payload.len() as u32);
-            // Send errors are ignored here — if the ACK is lost, the server
-            // handles the timeout itself.
-            let _ = self.stream.send(&header, &payload).await;
+        self.auto_ack(&resp_header).await;
+        match parse_event(resp_header.packet_id, resp_header.device_id, &resp_payload) {
+            Some(result) => result.map_err(Error::Protocol),
+            // A response packet with no in-flight request — e.g. a late
+            // reply to a timed-out request. Buffer it as an opaque event
+            // rather than erroring, so a stray packet can't kill an event
+            // loop.
+            None => Ok(Event::UnknownResponse {
+                device_id: resp_header.device_id,
+                packet_id: resp_header.packet_id.as_raw(),
+                payload: resp_payload,
+            }),
         }
-        if let Some(result) =
-            parse_event(resp_header.packet_id, resp_header.device_id, &resp_payload)
-        {
-            return result.map_err(Error::Protocol);
-        }
-        Err(Error::Protocol(ProtocolError::NotAnEvent {
-            got: resp_header.packet_id.as_raw(),
-        }))
     }
 
     /// Wait for the next event, or return `Ok(None)` after `timeout`.
@@ -228,26 +230,39 @@ impl Client {
 
         match result {
             Ok((resp_header, resp_payload)) => {
-                if resp_header.packet_id == PacketId::ProfileAboutToLoad {
-                    let mut w = ByteWriter::new();
-                    w.write_u32(PacketId::ProfileAboutToLoad.as_raw());
-                    w.write_u32(0);
-                    let payload = w.into_bytes();
-                    let header = Header::new(PacketId::Ack, DeviceId(0), payload.len() as u32);
-                    let _ = self.stream.send(&header, &payload).await;
+                self.auto_ack(&resp_header).await;
+                match parse_event(resp_header.packet_id, resp_header.device_id, &resp_payload) {
+                    Some(r) => Ok(Some(r?)),
+                    None => Ok(Some(Event::UnknownResponse {
+                        device_id: resp_header.device_id,
+                        packet_id: resp_header.packet_id.as_raw(),
+                        payload: resp_payload,
+                    })),
                 }
-                if let Some(result) =
-                    parse_event(resp_header.packet_id, resp_header.device_id, &resp_payload)
-                {
-                    return Ok(Some(result?));
-                }
-                Err(Error::Protocol(ProtocolError::NotAnEvent {
-                    got: resp_header.packet_id.as_raw(),
-                }))
             }
             Err(Error::Timeout(_)) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// Auto-ACK a `ProfileAboutToLoad` packet if that's what we just read.
+    ///
+    /// The server blocks waiting for this ACK before loading the profile;
+    /// without it, every code path that reads a packet (request, event
+    /// polling, handshake) must remember to send one. Centralized here so
+    /// the rule lives in exactly one place. Send errors are ignored — if
+    /// the ACK is lost, the server handles the timeout itself.
+    async fn auto_ack(&mut self, header: &Header) {
+        if header.packet_id != PacketId::ProfileAboutToLoad {
+            return;
+        }
+        // ACK payload: u32 acked_packet_id + u32 status_code
+        let mut w = ByteWriter::new();
+        w.write_u32(PacketId::ProfileAboutToLoad.as_raw()); // = 159
+        w.write_u32(0); // NET_PACKET_STATUS_OK
+        let payload = w.into_bytes();
+        let ack_header = Header::new(PacketId::Ack, DeviceId(0), payload.len() as u32);
+        let _ = self.stream.send(&ack_header, &payload).await;
     }
 
     fn buffer_event(&mut self, event: Event) {
@@ -291,8 +306,8 @@ impl Client {
 
         let mut stream = ProtocolStream::connect(self.addr).await?;
 
-        let server_version = negotiate_protocol(&mut stream).await?;
-        if server_version < 6 {
+        let (server_version, early_events) = negotiate_protocol(&mut stream).await?;
+        if server_version < PROTOCOL_VERSION {
             return Err(Error::Protocol(ProtocolError::UnsupportedProtocolVersion(
                 server_version,
             )));
@@ -307,6 +322,8 @@ impl Client {
         self.stream = stream;
         self.cache.clear();
         self.event_buffer.clear();
+        // Packets seen during re-negotiation are kept, not dropped.
+        self.event_buffer.extend(early_events);
         self.server_flags = 0;
         self.send_client_flags().await?;
         self.refresh_device_ids().await?;
@@ -342,25 +359,40 @@ impl Client {
                 return Ok(resp_payload);
             }
 
-            // Auto-ACK for ProfileAboutToLoad — sent before buffering the event.
-            if resp_header.packet_id == PacketId::ProfileAboutToLoad {
-                let mut w = ByteWriter::new();
-                w.write_u32(PacketId::ProfileAboutToLoad.as_raw());
-                w.write_u32(0);
-                let payload = w.into_bytes();
-                let header = Header::new(PacketId::Ack, DeviceId(0), payload.len() as u32);
-                let _ = self.stream.send(&header, &payload).await;
+            self.auto_ack(&resp_header).await;
+
+            // An error Ack for *our* request means the server rejected it —
+            // surface immediately instead of waiting for the read timeout.
+            // Wire format: u32 acked_packet_id + u32 status.
+            if resp_header.packet_id == PacketId::Ack && resp_payload.len() >= 8 {
+                let acked = u32::from_le_bytes(resp_payload[0..4].try_into().unwrap());
+                let status = u32::from_le_bytes(resp_payload[4..8].try_into().unwrap());
+                if acked == packet_id.as_raw() && resp_header.device_id == device_id {
+                    let status = AckStatus::from_raw(status);
+                    if status != AckStatus::Ok {
+                        return Err(Error::ServerRejected(status));
+                    }
+                    // An OK ack for our packet: treat the request as done
+                    // with an empty payload.
+                    return Ok(Vec::new());
+                }
             }
+
             if let Some(result) =
                 parse_event(resp_header.packet_id, resp_header.device_id, &resp_payload)
             {
                 self.buffer_event(result?);
                 continue;
             }
-            return Err(Error::Protocol(ProtocolError::UnexpectedPacketId {
-                expected: packet_id.as_raw(),
-                got: resp_header.packet_id.as_raw(),
-            }));
+            // A response packet with no matching in-flight request and not
+            // an event (e.g. a late reply from a previous timed-out
+            // request): buffer it opaquely and keep waiting instead of
+            // failing the whole request.
+            self.buffer_event(Event::UnknownResponse {
+                device_id: resp_header.device_id,
+                packet_id: resp_header.packet_id.as_raw(),
+                payload: resp_payload,
+            });
         }
     }
 
@@ -406,12 +438,18 @@ impl Client {
     }
 }
 
-/// Send `RequestProtocolVersion(6)` and parse the server's reply.
+/// Send `RequestProtocolVersion(PROTOCOL_VERSION)` and parse the server's
+/// reply.
 ///
-/// Assumes the stream is fresh (no packets in flight).
-async fn negotiate_protocol(stream: &mut ProtocolStream) -> Result<u32, Error> {
+/// Assumes the stream is fresh (no packets in flight). Any unsolicited
+/// packets seen during negotiation are auto-ACKed when required and
+/// returned to the caller so they aren't silently dropped — the caller
+/// merges them into the event buffer once the `Client` exists.
+async fn negotiate_protocol(
+    stream: &mut ProtocolStream,
+) -> Result<(u32, Vec<Event>), Error> {
     let mut w = ByteWriter::new();
-    w.write_u32(6);
+    w.write_u32(PROTOCOL_VERSION);
     let payload = w.into_bytes();
     let header = Header::new(
         PacketId::RequestProtocolVersion,
@@ -420,6 +458,7 @@ async fn negotiate_protocol(stream: &mut ProtocolStream) -> Result<u32, Error> {
     );
     stream.send(&header, &payload).await?;
 
+    let mut early_events = Vec::new();
     loop {
         let (resp_header, resp_payload) = stream.read().await?;
         if resp_header.packet_id == PacketId::RequestProtocolVersion {
@@ -430,15 +469,29 @@ async fn negotiate_protocol(stream: &mut ProtocolStream) -> Result<u32, Error> {
                 }));
             }
             let mut r = ByteReader::new(&resp_payload);
-            return Ok(r.read_u32()?);
+            return Ok((r.read_u32()?, early_events));
         }
-        // Unsolicited packets during negotiation — ignore.
-        if parse_event(resp_header.packet_id, resp_header.device_id, &resp_payload).is_some() {
+        // Auto-ACK ProfileAboutToLoad even mid-handshake — the server
+        // blocks on it.
+        if resp_header.packet_id == PacketId::ProfileAboutToLoad {
+            let mut w = ByteWriter::new();
+            w.write_u32(PacketId::ProfileAboutToLoad.as_raw());
+            w.write_u32(0);
+            let payload = w.into_bytes();
+            let ack_header = Header::new(PacketId::Ack, DeviceId(0), payload.len() as u32);
+            let _ = stream.send(&ack_header, &payload).await;
+        }
+        // Keep unsolicited packets instead of dropping them.
+        if let Some(result) =
+            parse_event(resp_header.packet_id, resp_header.device_id, &resp_payload)
+        {
+            early_events.push(result?);
             continue;
         }
-        return Err(Error::Protocol(ProtocolError::UnexpectedPacketId {
-            expected: PacketId::RequestProtocolVersion.as_raw(),
-            got: resp_header.packet_id.as_raw(),
-        }));
+        early_events.push(Event::UnknownResponse {
+            device_id: resp_header.device_id,
+            packet_id: resp_header.packet_id.as_raw(),
+            payload: resp_payload,
+        });
     }
 }
