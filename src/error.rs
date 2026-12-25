@@ -38,7 +38,7 @@ pub enum Error {
 }
 
 /// Errors that occur while parsing or serializing wire-level messages.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum ProtocolError {
     /// Buffer ended before we could read the requested number of bytes.
     #[error("unexpected end of buffer: needed {needed} bytes, got {got}")]

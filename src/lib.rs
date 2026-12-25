@@ -34,7 +34,7 @@ pub mod fingerprint;
 
 pub use client::{Client, Command, ProtocolStream};
 pub use error::{ClientError, Error, ProtocolError};
-pub use events::{signal_reason, AckStatus, Event};
+pub use events::{signal_reason, AckStatus, Event, SignalUpdatePayload};
 pub use fingerprint::{DeviceChanges, DeviceFingerprint};
 pub use protocol::{
     Color, ColorMode, ControllerData, ControllerList, DeviceId, Header, LedData, MatrixMap,

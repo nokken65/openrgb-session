@@ -175,6 +175,9 @@ impl Event {
     /// Per SDK doc, `UPDATELEDS` uses Color Description format; all other
     /// reasons use Device Data format (bare `ControllerData`, without the
     /// leading `data_size` field).
+    ///
+    /// Prefer [`signal_update_payload`](Self::signal_update_payload) unless
+    /// you specifically need the legacy `Option<Result<..>>` shape.
     pub fn signal_update_data(&self) -> Option<Result<ControllerData, ProtocolError>> {
         let Self::SignalUpdate {
             reason, payload, ..
@@ -188,6 +191,72 @@ impl Event {
         let mut r = ByteReader::new(payload);
         Some(ControllerData::parse_body(&mut r))
     }
+
+    /// Interpret a `SignalUpdate` payload in one flat enum — no nested
+    /// `Option<Result<..>>`.
+    ///
+    /// Returns `None` only when `self` is not a `SignalUpdate`; a
+    /// malformed payload surfaces as [`SignalUpdatePayload::ParseErr`].
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use openrgb_rs_helper::{Event, SignalUpdatePayload};
+    /// # fn handle(event: Event) {
+    /// match event.signal_update_payload() {
+    ///     Some(SignalUpdatePayload::Colors(colors)) => { /* new LED colors */ }
+    ///     Some(SignalUpdatePayload::Data(data)) => { /* new controller state */ }
+    ///     Some(SignalUpdatePayload::ParseErr(err)) => eprintln!("bad payload: {err}"),
+    ///     None => {} // not a SignalUpdate
+    /// }
+    /// # }
+    /// ```
+    pub fn signal_update_payload(&self) -> Option<SignalUpdatePayload> {
+        let Self::SignalUpdate {
+            reason, payload, ..
+        } = self
+        else {
+            return None;
+        };
+        if *reason == signal_reason::UPDATELEDS {
+            let mut r = ByteReader::new(payload);
+            let Ok(count) = r.read_u16() else {
+                return Some(SignalUpdatePayload::ParseErr(ProtocolError::UnexpectedEof {
+                    needed: 2,
+                    got: 0,
+                }));
+            };
+            let count = count as usize;
+            let mut colors = Vec::with_capacity(count);
+            for _ in 0..count {
+                match r.read_u32_color() {
+                    Ok(c) => colors.push(c),
+                    Err(e) => return Some(SignalUpdatePayload::ParseErr(e)),
+                }
+            }
+            Some(SignalUpdatePayload::Colors(colors))
+        } else {
+            let mut r = ByteReader::new(payload);
+            match ControllerData::parse_body(&mut r) {
+                Ok(data) => Some(SignalUpdatePayload::Data(data)),
+                Err(e) => Some(SignalUpdatePayload::ParseErr(e)),
+            }
+        }
+    }
+}
+
+/// Flat result of [`Event::signal_update_payload`].
+///
+/// Replaces the awkward `Option<Result<ControllerData, ProtocolError>>`
+/// double-wrap of [`Event::signal_update_data`] with one obvious enum.
+#[derive(Debug, Clone)]
+pub enum SignalUpdatePayload {
+    /// `UPDATELEDS` reason: the new LED colors.
+    Colors(Vec<Color>),
+    /// Any other reason: the full updated controller descriptor.
+    Data(ControllerData),
+    /// The payload could not be parsed.
+    ParseErr(ProtocolError),
 }
 
 /// Status code from an [`Event::Ack`].
@@ -477,5 +546,41 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(event.signal_update_colors().is_none());
+    }
+
+    #[test]
+    fn signal_update_payload_flat_enum() {
+        // UPDATELEDS reason → Colors variant.
+        let mut w = ByteWriter::new();
+        w.write_u32(8 + 2 + 4);
+        w.write_u32(signal_reason::UPDATELEDS);
+        w.write_u16(1);
+        w.write_u32_color(Color::new(1, 2, 3));
+        let event = parse_event(PacketId::SignalUpdate, DeviceId(1), &w.into_bytes())
+            .unwrap()
+            .unwrap();
+        match event.signal_update_payload().unwrap() {
+            SignalUpdatePayload::Colors(colors) => {
+                assert_eq!(colors, vec![Color::new(1, 2, 3)]);
+            }
+            other => panic!("expected Colors, got {other:?}"),
+        }
+
+        // Truncated color payload → ParseErr variant, not a panic/None.
+        let mut w = ByteWriter::new();
+        w.write_u32(8 + 2 + 4);
+        w.write_u32(signal_reason::UPDATELEDS);
+        w.write_u16(2); // claims 2 colors, provides 0
+        let event = parse_event(PacketId::SignalUpdate, DeviceId(1), &w.into_bytes())
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            event.signal_update_payload().unwrap(),
+            SignalUpdatePayload::ParseErr(_)
+        ));
+
+        // Non-event → None.
+        let event = Event::DeviceListUpdated;
+        assert!(event.signal_update_payload().is_none());
     }
 }
