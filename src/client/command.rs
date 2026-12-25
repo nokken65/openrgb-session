@@ -78,7 +78,7 @@ impl Command {
     /// ```
     /// # use openrgb_rs_helper::{Command, DeviceId, Color};
     /// let mut cmd = Command::new();
-    /// loop {
+    /// for _frame in 0..3 {
     ///     cmd.clear();
     ///     cmd.push_custom_mode(DeviceId(1));
     ///     cmd.push_leds(DeviceId(1), &[Color::BLACK]);
