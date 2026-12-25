@@ -415,6 +415,57 @@ async fn resize_zone_sends_packet() {
     server.await.unwrap();
 }
 
+/// A response whose packet ID matches but whose device ID does not must
+/// never be returned as the payload for our request.
+#[tokio::test]
+async fn request_rejects_response_for_other_device() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(7)]).await;
+
+        let mut buf = [0u8; 16];
+
+        // RequestControllerData(7)
+        sock.read_exact(&mut buf).await.unwrap();
+        let h = Header::parse(&buf).unwrap();
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        assert_eq!(h.device_id, DeviceId(7));
+        let mut vbuf = [0u8; 4];
+        sock.read_exact(&mut vbuf).await.unwrap();
+
+        // Malicious/buggy server: responds with the right packet ID but
+        // addressed to another device. The client must NOT accept it.
+        let data = mock_controller(99);
+        let mut w = ByteWriter::new();
+        data.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        let resp = Header::new(
+            PacketId::RequestControllerData,
+            DeviceId(99),
+            payload.len() as u32,
+        );
+        sock.write_all(&resp.serialize()).await.unwrap();
+        sock.write_all(&payload).await.unwrap();
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    let err = client.get_controller_data(DeviceId(7)).await.unwrap_err();
+    // The wrong-device response must not be returned as our data.
+    assert!(
+        matches!(
+            err,
+            Error::Protocol(ProtocolError::UnexpectedPacketId { .. })
+        ),
+        "got {err:?}"
+    );
+    assert!(client.cached(DeviceId(7)).is_none());
+    let _ = server.await;
+}
+
 #[tokio::test]
 async fn resize_zone_rejects_zone_without_flag() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

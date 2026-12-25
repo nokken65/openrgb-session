@@ -127,4 +127,11 @@ pub enum ProtocolError {
     /// Negative zone index where the wire format carries an unsigned one.
     #[error("invalid zone index {0}: must be >= 0 for this packet")]
     InvalidZoneIndex(i32),
+
+    /// Value is too large for a signed wire field.
+    ///
+    /// Guards against silent wraparound: e.g. `u32::MAX` cast to `i32`
+    /// would travel the wire as `-1`.
+    #[error("{field} value {value} is out of range for a signed 32-bit wire field (max {})", i32::MAX)]
+    NegativeValue { field: &'static str, value: i64 },
 }

@@ -12,7 +12,7 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, ToSocketAddrs};
@@ -20,9 +20,11 @@ use tokio::net::{TcpStream, ToSocketAddrs};
 use crate::error::{Error, ProtocolError};
 use crate::protocol::{Header, HEADER_SIZE, MAX_PACKET_SIZE};
 
-/// Default read timeout per socket read attempt.
+/// Default timeout for reading one complete packet.
 ///
-/// If a packet doesn't arrive within this window, [`read`](ProtocolStream::read)
+/// The deadline covers the **whole packet**, not an individual socket
+/// read: a peer that dribbles one byte at a time within this window
+/// still trips the timeout. On expiry [`read`](ProtocolStream::read)
 /// surfaces an [`Error::Timeout`] instead of hanging forever. Partially
 /// received packets stay buffered, so a timeout never corrupts framing.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -128,8 +130,12 @@ impl ProtocolStream {
         self.read_with_timeout(timeout).await
     }
 
-    /// Read one full packet, bounding each socket read attempt by `timeout`
+    /// Read one full packet, bounding the **whole read** by `timeout`
     /// for **this call only**.
+    ///
+    /// The deadline is computed once, up front, and every socket read
+    /// attempt gets only the remaining budget — a peer dribbling data
+    /// one byte at a time cannot keep the read alive indefinitely.
     ///
     /// Unlike [`set_timeout`](Self::set_timeout) + [`read`](Self::read),
     /// this never mutates the stream's default timeout — so a cancelled or
@@ -139,6 +145,8 @@ impl ProtocolStream {
         &mut self,
         timeout: Duration,
     ) -> Result<(Header, Vec<u8>), Error> {
+        // One deadline for the whole packet — not per-read.
+        let deadline = Instant::now() + timeout;
         loop {
             // Fast path: a full packet may already be buffered.
             if self.buf.len() >= HEADER_SIZE {
@@ -150,9 +158,16 @@ impl ProtocolStream {
                 }
             }
 
+            // Deadline may already be spent (e.g. earlier reads consumed
+            // the budget without completing the packet).
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::Timeout(timeout));
+            }
+
             // Pull more bytes. `read_buf` appends to `self.buf`, so
             // partial progress survives cancellation and timeouts.
-            let n = tokio::time::timeout(timeout, self.stream.read_buf(&mut self.buf))
+            let n = tokio::time::timeout(remaining, self.stream.read_buf(&mut self.buf))
                 .await
                 .map_err(|_| Error::Timeout(timeout))?
                 .map_err(Error::Io)?;
@@ -316,6 +331,45 @@ mod tests {
         assert_eq!(header.packet_id, PacketId::DetectionComplete);
         assert_eq!(payload, b"!");
         server.await.unwrap();
+    }
+
+    /// The timeout bounds the *whole packet*, not each individual socket
+    /// read: a peer that dribbles data within the window must still trip
+    /// the timeout instead of keeping the read alive forever.
+    #[tokio::test]
+    async fn dribbling_peer_times_out() {
+        let (listener, mut client) = pair().await;
+        let timeout = Duration::from_millis(300);
+        client.set_timeout(timeout);
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let payload = b"dribble".to_vec();
+            let header = Header::new(PacketId::Ack, DeviceId(1), payload.len() as u32);
+            let mut frame = header.serialize().to_vec();
+            frame.extend_from_slice(&payload);
+
+            // Send one byte every 100 ms — each read succeeds, so a
+            // per-read timer would never fire. Total: ~1.6 s > 300 ms.
+            for byte in &frame {
+                sock.write_all(std::slice::from_ref(byte)).await.unwrap();
+                sock.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+
+        let start = std::time::Instant::now();
+        let err = client.read().await.unwrap_err();
+        assert!(matches!(err, Error::Timeout(_)), "got {err:?}");
+
+        // The whole read must finish near the timeout, not after every byte.
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "read took {:?}, expected a timeout around {timeout:?}",
+            start.elapsed()
+        );
+
+        let _ = server.await;
     }
 
     #[tokio::test]

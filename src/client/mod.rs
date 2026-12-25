@@ -82,6 +82,16 @@ pub use stream::ProtocolStream;
 /// Server-initiated packets (`DeviceListUpdated`, `SignalUpdate`, `Ack`, …)
 /// are buffered internally; drain them with [`poll_events`](Self::poll_events)
 /// or wait with [`next_event`](Self::next_event).
+///
+/// # Sharing across tasks
+///
+/// The obvious way to share a client is `Arc<Mutex<Client>>`. Note that
+/// even the "read-only" accessors (`cached`, `device_ids`, `server_flags`)
+/// take `&self` but still require the mutex, because every socket
+/// interaction mutates the stream's internal buffer — so in practice any
+/// use of the client, reads included, needs the lock. The client is not
+/// designed to be split into a reader/writer pair; treat it as single-owner
+/// and serialize access behind one mutex.
 #[derive(Debug)]
 pub struct Client {
     stream: ProtocolStream,
@@ -89,9 +99,19 @@ pub struct Client {
     client_name: String,
     device_ids: Vec<DeviceId>,
     event_buffer: VecDeque<Event>,
+    /// Total events dropped by [`buffer_event`](Self::buffer_event) after
+    /// the ring buffer filled up. Exposed via
+    /// [`dropped_events`](Self::dropped_events).
+    dropped_events: u64,
     cache: HashMap<DeviceId, ControllerData>,
     server_flags: u32,
 }
+
+/// Ring-buffer capacity for unsolicited events.
+///
+/// When full, the oldest event is dropped and counted in
+/// [`Client::dropped_events`].
+const EVENT_BUFFER_MAX: usize = 1024;
 
 impl Client {
     /// Connect with the default client name (`"openrgb-v6"`).
@@ -128,6 +148,7 @@ impl Client {
             client_name: name.to_string(),
             device_ids: Vec::new(),
             event_buffer: VecDeque::new(),
+            dropped_events: 0,
             cache: HashMap::new(),
             server_flags: 0,
         };
@@ -230,11 +251,28 @@ impl Client {
     }
 
     fn buffer_event(&mut self, event: Event) {
-        const MAX: usize = 1024;
-        if self.event_buffer.len() >= MAX {
+        if self.event_buffer.len() >= EVENT_BUFFER_MAX {
             self.event_buffer.pop_front();
+            self.dropped_events += 1;
+            log::warn!(
+                "event buffer full ({} events), dropping oldest; {} events dropped so far — \
+                 drain with poll_events/next_event",
+                EVENT_BUFFER_MAX,
+                self.dropped_events
+            );
         }
         self.event_buffer.push_back(event);
+    }
+
+    /// Total events dropped because the internal event ring buffer filled
+    /// up (see [`poll_events`](Self::poll_events) /
+    /// [`next_event`](Self::next_event)).
+    ///
+    /// A long-running bridge should watch this: a nonzero value means
+    /// events were lost and the device/profile state may have drifted
+    /// out of sync with the server.
+    pub fn dropped_events(&self) -> u64 {
+        self.dropped_events
     }
 
     // ── Reconnect ───────────────────────────────────────────────────────
@@ -279,6 +317,10 @@ impl Client {
 
     /// Send a request and wait for the matching response.
     ///
+    /// A response matches when **both** the packet ID and the device ID
+    /// equal those of the request — a same-ID packet addressed to another
+    /// device can never be mistaken for our response.
+    ///
     /// Unsolicited packets that arrive while we wait are parsed and
     /// buffered via [`buffer_event`](Self::buffer_event).
     async fn request(
@@ -293,8 +335,10 @@ impl Client {
         loop {
             let (resp_header, resp_payload) = self.stream.read().await?;
 
-            // Matching packet ID means this is our response — return it.
-            if resp_header.packet_id == packet_id {
+            // Both the packet ID and the device ID must match — matching
+            // on the packet ID alone could accept a same-ID packet that
+            // the server sent for another device.
+            if resp_header.packet_id == packet_id && resp_header.device_id == device_id {
                 return Ok(resp_payload);
             }
 

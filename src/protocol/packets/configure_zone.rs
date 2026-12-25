@@ -15,9 +15,34 @@ use crate::protocol::ByteWriter;
 /// Payload of `NET_PACKET_ID_RGBCONTROLLER_RESIZEZONE` (1000).
 ///
 /// No `data_size` field — payload is exactly 8 bytes.
-pub fn serialize_resize_zone(zone_idx: u32, new_size: u32, w: &mut ByteWriter) {
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::NegativeValue`] if either index would wrap
+/// negative through the wire's `i32` fields (i.e. values above
+/// [`i32::MAX as u32`]).
+pub fn serialize_resize_zone(
+    zone_idx: u32,
+    new_size: u32,
+    w: &mut ByteWriter,
+) -> Result<(), ProtocolError> {
+    // The wire carries signed i32s; a u32 above i32::MAX would silently
+    // wrap to a negative number. Reject it instead.
+    if zone_idx > i32::MAX as u32 {
+        return Err(ProtocolError::NegativeValue {
+            field: "zone_idx",
+            value: zone_idx as i64,
+        });
+    }
+    if new_size > i32::MAX as u32 {
+        return Err(ProtocolError::NegativeValue {
+            field: "new_size",
+            value: new_size as i64,
+        });
+    }
     w.write_i32(zone_idx as i32);
     w.write_i32(new_size as i32);
+    Ok(())
 }
 
 /// Payload of `NET_PACKET_ID_RGBCONTROLLER_CLEARSEGMENTS` (1001).
@@ -74,11 +99,26 @@ mod tests {
     #[test]
     fn resize_zone_layout() {
         let mut w = ByteWriter::new();
-        serialize_resize_zone(2, 30, &mut w);
+        serialize_resize_zone(2, 30, &mut w).unwrap();
         let bytes = w.into_bytes();
         assert_eq!(bytes.len(), 8);
         assert_eq!(i32::from_le_bytes(bytes[0..4].try_into().unwrap()), 2);
         assert_eq!(i32::from_le_bytes(bytes[4..8].try_into().unwrap()), 30);
+    }
+
+    /// Values above i32::MAX must be rejected instead of silently wrapping
+    /// negative on the wire.
+    #[test]
+    fn resize_zone_rejects_overflow() {
+        let mut w = ByteWriter::new();
+        assert!(matches!(
+            serialize_resize_zone(2, u32::MAX, &mut w),
+            Err(ProtocolError::NegativeValue { field: "new_size", .. })
+        ));
+        assert!(matches!(
+            serialize_resize_zone(u32::MAX, 30, &mut w),
+            Err(ProtocolError::NegativeValue { field: "zone_idx", .. })
+        ));
     }
 
     #[test]

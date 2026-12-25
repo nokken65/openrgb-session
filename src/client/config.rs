@@ -153,6 +153,12 @@ impl Client {
     /// Requires `zone_flag::MANUALLY_CONFIGURABLE_SIZE` (or
     /// `MANUALLY_CONFIGURABLE_SIZE_EFFECTS_ONLY`) on the zone. The controller
     /// is fetched into cache on demand if not present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::NegativeValue`] if `zone_idx` or `new_size`
+    /// exceeds [`i32::MAX`] — the wire format carries signed 32-bit ints,
+    /// so larger values would silently wrap to negatives.
     pub async fn resize_zone(
         &mut self,
         id: DeviceId,
@@ -172,7 +178,7 @@ impl Client {
         }
 
         let mut w = ByteWriter::new();
-        configure_zone::serialize_resize_zone(zone_idx, new_size, &mut w);
+        configure_zone::serialize_resize_zone(zone_idx, new_size, &mut w)?;
         let payload = w.into_bytes();
         let header = Header::new(PacketId::ResizeZone, id, payload.len() as u32);
         self.stream.send(&header, &payload).await?;

@@ -2,7 +2,8 @@
 name = "openrgb-rs-helper"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
+# thiserror 2 requires Rust 1.81+, so the MSRV is pinned to that.
+rust-version = "1.81"
 description = "Async Rust client for the OpenRGB SDK, protocol v6 only"
 license = "Apache-2.0"
 repository = "https://github.com/nokken65/openrgb-rs-helper"
