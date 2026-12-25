@@ -62,8 +62,10 @@ impl ProtocolStream {
         let stream = tokio::time::timeout(DEFAULT_CONNECT_TIMEOUT, TcpStream::connect(addr))
             .await
             .map_err(|_| Error::Timeout(DEFAULT_CONNECT_TIMEOUT))??;
-        stream.set_nodelay(true)?;
+        // Enable keepalive first, then NODELAY — keepalive does a round trip
+        // through std::net which could reset other socket options.
         let stream = enable_keepalive(stream)?;
+        stream.set_nodelay(true)?;
         Ok(Self {
             stream,
             buf: Vec::new(),
