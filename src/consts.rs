@@ -7,7 +7,7 @@
 
 /// RGBController `type` field values (device types).
 ///
-/// Prefer the typed [`DeviceType`](crate::DeviceType) enum for new code —
+/// Prefer the typed [`DeviceType`] enum for new code —
 /// it rejects out-of-range values at construction instead of letting
 /// `find_by_type(999)` compile. These raw constants stay for wire-level
 /// comparisons and backwards compatibility.

@@ -215,8 +215,8 @@ impl ProtocolStream {
     /// Any bytes already buffered in this stream are lost — call this
     /// only on a freshly connected stream, or after draining with
     /// [`read`](Self::read). Used by
-    /// [`Connection`](super::connection::Connection) to hand the read
-    /// half to a background reader task.
+    /// the internal `Connection` to hand the read half to a background
+    /// reader task.
     pub fn into_split(self) -> (OwnedReadHalf, OwnedWriteHalf) {
         self.stream.into_split()
     }

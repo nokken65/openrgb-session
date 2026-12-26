@@ -67,7 +67,7 @@ impl Client {
     /// Sequence:
     ///
     /// 1. Sends the load request.
-    /// 2. Waits (up to [`PROFILE_LOAD_TIMEOUT`]) for the server's
+    /// 2. Waits (up to a short internal timeout) for the server's
     ///    `ProfileLoaded` or `ActiveProfileChanged` confirmation —
     ///    syncing before that lands races the profile application and
     ///    captures pre-profile state. Events consumed while waiting are
@@ -95,7 +95,7 @@ impl Client {
         Ok(())
     }
 
-    /// [`load_profile_and_refresh`] followed by switching every controller
+    /// [`Self::load_profile_and_refresh`] followed by switching every controller
     /// to custom mode — for callers that write LEDs directly afterwards.
     ///
     /// Note this kicks every device out of the profile's own modes; only

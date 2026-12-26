@@ -27,7 +27,7 @@ impl Client {
     ///
     /// `zone_idx` is signed for consistency with the other zone-addressed
     /// methods; a negative index is rejected with
-    /// [`ProtocolError::InvalidZoneIndex`](crate::error::ProtocolError::InvalidZoneIndex)
+    /// [`ProtocolError::InvalidZoneIndex`]
     /// (the wire field is unsigned).
     pub async fn set_zone_leds(
         &mut self,

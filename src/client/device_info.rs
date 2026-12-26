@@ -26,8 +26,8 @@ impl Client {
     ///
     /// Returns the raw blob following the wire `count` field. The format
     /// of each entry is undocumented in the SDK, so only the raw bytes
-    /// are exposed — the count itself is available via
-    /// [`I2cBusInfo::count`].
+    /// are exposed — the entry count itself is available via the
+    /// `count` field of the returned [`I2cBusInfo`](Self::i2c_bus_info).
     pub async fn i2c_bus_info(&mut self) -> Result<I2cBusInfo, Error> {
         let payload = self
             .request(PacketId::GetI2cBusInfo, DeviceId(0), &[])

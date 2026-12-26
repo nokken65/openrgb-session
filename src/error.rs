@@ -254,7 +254,7 @@ pub enum ClientError {
     /// does not have.
     ///
     /// Raised client-side before sending, so the caller doesn't pay a
-    /// round-trip for a guaranteed [`AckStatus::ErrorNotAllowed`](crate::events::AckStatus::ErrorNotAllowed)
+    /// round-trip for a guaranteed [`AckStatus::ErrorNotAllowed`]
     /// from the server.
     #[error("operation requires local client status (server did not grant {LOCAL_CLIENT})", LOCAL_CLIENT = crate::consts::server_flag::LOCAL_CLIENT)]
     NotLocalClient,

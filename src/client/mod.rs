@@ -164,7 +164,7 @@ pub struct Client {
 ///
 /// Sent in `RequestProtocolVersion`; connections to servers reporting a
 /// lower version are rejected with
-/// [`ProtocolError::UnsupportedProtocolVersion`](crate::ProtocolError::UnsupportedProtocolVersion).
+/// [`ProtocolError::UnsupportedProtocolVersion`].
 pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Total budget (seconds) for the `SetClientFlags` → `SetServerFlags`
@@ -242,7 +242,7 @@ impl Client {
 
     /// Set the per-request deadline (default: 5s).
     ///
-    /// Applies to all subsequent [`request`](Connection::request) calls and
+    /// Applies to all subsequent internal request calls and
     /// write operations (send/write_raw). Useful for WAN servers or slow
     /// plugins where the default is too tight.
     pub fn set_request_timeout(&mut self, timeout: Duration) {
@@ -380,7 +380,7 @@ impl Client {
     /// peer still sends — the deterministic counterpart to `Drop` (which
     /// can only abort the reader and close the socket *eventually*).
     /// After this, the client is unusable: [`next_event`](Self::next_event)
-    /// and [`request`](Self::request) fail with
+    /// and pending requests fail with
     /// [`Error::Io`] (`NotConnected`).
     ///
     /// Takes `self` by value so a closed client can't be used by accident;

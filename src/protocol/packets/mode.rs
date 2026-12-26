@@ -149,7 +149,7 @@ impl ModeData {
     /// `ModeData`'s fields are public, so callers can put `speed` outside
     /// `speed_min..=speed_max` (or `brightness` outside
     /// `brightness_min..=brightness_max`) — the server would receive
-    /// nonsense. This is called by [`serialize`] so every send path is
+    /// nonsense. This is called by [`Self::serialize`] so every send path is
     /// covered; call it directly if you want to validate before sending.
     ///
     /// Returns `Ok(())` when all values are within their ranges.

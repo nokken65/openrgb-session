@@ -13,7 +13,7 @@ pub struct PluginInfo {
     pub description: String,
     /// Plugin version string.
     pub version: String,
-    /// Plugin index — pass to [`Client::plugin_specific`].
+    /// Plugin index — pass to `Client::plugin_specific`.
     pub index: PluginIndex,
     /// SDK protocol version the plugin was built against.
     pub protocol_version: u32,

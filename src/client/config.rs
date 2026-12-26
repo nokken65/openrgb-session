@@ -20,7 +20,7 @@ impl Client {
     /// [`UNHIDDEN`](crate::signal_reason::UNHIDDEN)) that event-polling
     /// applies to the cache automatically. If the server instead rejects
     /// the packet, the `Ack` handler drops the optimistic cache entry —
-    /// see the "Controller-data caching" section of the [`Client`](super::Client)
+    /// see the "Controller-data caching" section of the [`Client`]
     /// module docs.
     pub async fn set_hidden(&mut self, id: DeviceId, hidden: bool) -> Result<(), Error> {
         // Auto-fetch like the other config methods so the optimistic cache
