@@ -319,6 +319,7 @@ impl Connection {
             Arc::clone(&write),
             Arc::clone(&table),
             reader_queue,
+            timeout,
         ));
 
         Self {
@@ -343,6 +344,13 @@ impl Connection {
 
     /// Send one full packet (header + payload), mirroring
     /// [`ProtocolStream::send`](super::stream::ProtocolStream::send).
+    ///
+    /// # Deadlines
+    /// This operation is bounded by `self.timeout` (default 5s): if the TCP
+    /// buffer is full (server not reading), the write stalls until the
+    /// deadline, then returns [`Error::Timeout`]. The connection is **not**
+    /// poisoned — partial writes are possible, so the caller must treat any
+    /// error here as fatal and reconnect.
     pub async fn send(&self, header: &Header, payload: &[u8]) -> Result<(), Error> {
         let packet_size = u32::try_from(payload.len()).map_err(|_| {
             Error::Protocol(ProtocolError::PacketTooLarge {
@@ -362,20 +370,31 @@ impl Connection {
         let mut header = *header;
         header.packet_size = packet_size;
         let mut w = self.write.lock().await;
-        write_packet_vectored(&mut *w, &header, payload).await
+        tokio::time::timeout(
+            self.timeout,
+            write_packet_vectored(&mut *w, &header, payload),
+        )
+        .await
+        .map_err(|_| Error::Timeout(self.timeout))?
     }
 
     /// Write raw bytes to the socket (one `write_all` for the whole slice).
     ///
     /// Used by the `Command` batch API to send multiple concatenated
     /// packets in a single TCP write.
+    ///
+    /// # Deadlines
+    /// Bounded by `self.timeout`; on expiry returns [`Error::Timeout`] and
+    /// leaves the connection in a *partially-written* state — treat as fatal.
     pub async fn write_raw(&self, bytes: &[u8]) -> Result<(), Error> {
         if bytes.is_empty() {
             return Ok(());
         }
         let mut w = self.write.lock().await;
-        w.write_all(bytes).await?;
-        Ok(())
+        tokio::time::timeout(self.timeout, w.write_all(bytes))
+            .await
+            .map_err(|_| Error::Timeout(self.timeout))?
+            .map_err(Into::into)
     }
 
     /// Wait for the next event with a per-call deadline.
@@ -565,6 +584,7 @@ async fn reader_loop(
     write: Arc<Mutex<OwnedWriteHalf>>,
     table: Table,
     queue: Arc<EventQueue>,
+    timeout: Duration,
 ) {
     // Two buffers: `accum` collects partial reads and hands a whole frame
     // to `frame` via `split_off` (no per-frame copy of the read buffer);
@@ -584,7 +604,7 @@ async fn reader_loop(
         };
         let payload = frame[HEADER_SIZE..].to_vec();
 
-        if !dispatch(header, payload, &table, &write, &queue).await {
+        if !dispatch(header, payload, &table, &write, &queue, timeout).await {
             break; // Event queue closed — owner is gone.
         }
     }
@@ -648,6 +668,7 @@ async fn dispatch(
     table: &Table,
     write: &Arc<Mutex<OwnedWriteHalf>>,
     queue: &Arc<EventQueue>,
+    timeout: Duration,
 ) -> bool {
     let key = (header.packet_id, header.device_id);
 
@@ -746,6 +767,8 @@ async fn dispatch(
     // 3. ProfileAboutToLoad — the server blocks until we ACK it. Do it
     //    here so a slow consumer never stalls the server. Echo the
     //    original packet's device ID (safer than hardcoding 0).
+    //    M-5: bounded by self.timeout; on expiry log and continue (the
+    //    reader's next read will surface the broken connection).
     if header.packet_id == PacketId::ProfileAboutToLoad {
         let mut w = ByteWriter::new();
         w.write_u32(PacketId::ProfileAboutToLoad.as_raw());
@@ -753,9 +776,16 @@ async fn dispatch(
         let ack_payload = w.into_bytes();
         let ack_header = Header::new(PacketId::Ack, header.device_id, ack_payload.len() as u32);
         let mut guard = write.lock().await;
-        // Write errors are ignored — the next socket read surfaces the
-        // broken connection to the owner.
-        let _ = write_packet_vectored(&mut *guard, &ack_header, &ack_payload).await;
+        match tokio::time::timeout(
+            timeout,
+            write_packet_vectored(&mut *guard, &ack_header, &ack_payload),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => log::debug!("auto-ack write failed: {e}"),
+            Err(_) => log::warn!("auto-ack write timed out ({}s)", timeout.as_secs()),
+        }
     }
 
     // 4. Otherwise: a known event, or an opaque stray response.
