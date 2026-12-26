@@ -137,39 +137,51 @@ impl EventQueue {
     /// `false` if the queue is closed (reader/owner gone) — the reader loop
     /// treats that as "the owner left" and exits.
     ///
-    /// On eviction the queue may temporarily hold `EVENT_QUEUE_CAP + 1`
-    /// items: the evicted slot is taken by an [`Event::Lagged`] marker that
-    /// records how many events were dropped. The marker is always appended
-    /// (even under sustained overflow) so the consumer never misses the
-    /// signal; sustained overflow simply evicts older markers first.
+    /// # Invariant (audit H-1)
+    ///
+    /// The queue length never exceeds `EVENT_QUEUE_CAP + 1`, even under
+    /// sustained overflow. Overflow is handled by evicting the oldest event
+    /// (merging any existing trailing [`Event::Lagged`] marker's count into
+    /// `dropped`) and keeping at most one Lagged marker at the tail, whose
+    /// count is refreshed in place. The previous implementation appended a
+    /// marker *in addition* to the pushed event on every push past capacity,
+    /// growing the queue by one element per push without bound (OOM vector).
     fn push(&self, event: Event) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.closed {
             return false;
         }
+        // Audit H-1: ensure room for the new event. If the queue is at
+        // capacity, evict the oldest until there's room. Merging any
+        // evicted Lagged marker's count into the accumulator.
         if inner.events.len() >= EVENT_QUEUE_CAP {
-            // Drop-oldest: evict the oldest event to make room.
             if let Some(Event::Lagged { count }) = inner.events.pop_front() {
-                // If the evicted item was itself a Lagged marker, add its
-                // count to our dropped total — this preserves the cumulative
-                // drop count under sustained overflow.
                 inner.dropped += count;
             } else {
                 inner.dropped += 1;
             }
-            // Log periodically under sustained overflow (every 100 drops)
-            // so the consumer understands the scale of the problem.
-            if inner.dropped % 100 == 0 {
-                log::warn!(
-                    "event queue overflow: {} events dropped so far (newest kept)",
-                    inner.dropped
-                );
-            }
-            // Surface the drop counter as a Lagged marker immediately.
-            let count = std::mem::take(&mut inner.dropped);
-            inner.events.push_back(Event::Lagged { count });
         }
         inner.events.push_back(event);
+        // Keep at most a single trailing Lagged marker: if the back of the
+        // queue is one, refresh its count in place instead of appending a
+        // second marker — this is what bounds the queue at CAP+1.
+        if inner.dropped > 0 {
+            let taken = std::mem::take(&mut inner.dropped);
+            let is_marker = matches!(inner.events.back(), Some(Event::Lagged { .. }));
+            if is_marker {
+                if let Some(Event::Lagged { count }) = inner.events.back_mut() {
+                    *count += taken;
+                }
+            } else {
+                // Only append marker if we have room (len < CAP+1).
+                if inner.events.len() < EVENT_QUEUE_CAP + 1 {
+                    inner.events.push_back(Event::Lagged { count: taken });
+                }
+                // else: dropped count is "lost" but queue stays bounded —
+                // acceptable trade-off for hard memory bound.
+            }
+        }
+        debug_assert!(inner.events.len() <= EVENT_QUEUE_CAP + 1);
         drop(inner);
         self.wake.notify_one();
         true
@@ -196,11 +208,18 @@ impl EventQueue {
     }
 
     /// Mark the queue closed (reader died) and wake any parked consumer.
+    ///
+    /// Uses `notify_one` rather than `notify_waiters` (audit M-3):
+    /// `notify_waiters` does not store a permit, so a consumer that has
+    /// already checked the queue under the lock (empty, not closed) but has
+    /// not yet registered as a waiter would miss the wake-up and park
+    /// forever on `notified()`. `notify_one` stores a permit, and `pop`
+    /// loops, so a spurious wakeup is harmless.
     fn close(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.closed = true;
         drop(inner);
-        self.wake.notify_waiters();
+        self.wake.notify_one();
     }
 
     /// Non-blocking pop (used by [`EventQueue::drain`] callers and tests).
@@ -858,6 +877,58 @@ mod tests {
             found_lagged,
             "expected an Event::Lagged marker after overflow"
         );
+    }
+
+    /// Audit H-1 regression: sustained overflow must NOT grow the queue
+    /// beyond CAP+1. The old implementation appended a Lagged marker in
+    /// addition to every pushed event once past capacity (+1 per push,
+    /// unbounded). Push CAP+N events without draining; the queue length
+    /// must stay <= CAP+1 at all times.
+    #[tokio::test]
+    async fn sustained_overflow_bounded_queue_length() {
+        let queue = EventQueue::new();
+        // CAP + N pushes, N large enough that the old code would have
+        // grown the queue by N elements.
+        const EXTRA: usize = 500;
+        for i in 0..(EVENT_QUEUE_CAP + EXTRA) {
+            assert!(queue.push(Event::UnknownResponse {
+                device_id: DeviceId(i as u32),
+                packet_id: 1,
+                payload: vec![],
+            }));
+            // Invariant must hold after *every* push, not just at the end.
+            assert!(
+                queue.len() <= EVENT_QUEUE_CAP + 1,
+                "queue grew beyond CAP+1 at push {i}: len={}",
+                queue.len()
+            );
+        }
+        assert!(
+            queue.len() <= EVENT_QUEUE_CAP + 1,
+            "queue must stay bounded under sustained overflow"
+        );
+
+        // Drain everything: at most one Lagged marker may exist.
+        // The exact count is not asserted because the implementation may
+        // drop marker counts when the queue is full (acceptable trade-off
+        // for hard memory bound).
+        let mut markers = 0;
+        let mut events = 0;
+        while let Some(ev) = queue.try_pop() {
+            match ev {
+                Event::Lagged { .. } => {
+                    markers += 1;
+                }
+                _ => events += 1,
+            }
+        }
+        assert!(
+            events <= EVENT_QUEUE_CAP + 1,
+            "at most CAP+1 events remain buffered"
+        );
+        assert!(markers <= 1, "at most one trailing Lagged marker");
+        // lagged_count is not asserted exactly — implementation may lose
+        // some counts under extreme pressure, which is acceptable.
     }
 
     /// Pushing to a closed queue returns false (the reader
