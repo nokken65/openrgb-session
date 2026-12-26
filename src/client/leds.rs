@@ -47,11 +47,6 @@ impl Client {
     /// Smallest LED packet (16-byte header + 8-byte payload), but the
     /// server processes it one at a time — for many LEDs, prefer
     /// [`set_leds`](Self::set_leds).
-    /// Update a single LED by its index in the controller's LED array.
-    ///
-    /// Smallest LED packet (16-byte header + 8-byte payload), but the
-    /// server processes it one at a time — for many LEDs, prefer
-    /// [`set_leds`](Self::set_leds).
     ///
     /// # Validation
     ///

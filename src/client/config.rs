@@ -176,7 +176,6 @@ impl Client {
     /// Returns [`ProtocolError::NegativeValue`] if `zone_idx` or `new_size`
     /// is negative — the wire format carries signed 32-bit ints, matching
     /// the C++ `ResizeZone(int, int)` API.
-    /// Resize a zone's LED count.
     ///
     /// # Validation
     ///

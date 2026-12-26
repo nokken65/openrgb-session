@@ -59,15 +59,13 @@ impl Header {
             });
         }
 
-        // L-17 (audit 06): no unwrap/try_into in the production parse path —
-        // slice literals of the exact length avoid the fallible conversion
-        // entirely, so a future refactor of the length guard above can never
-        // turn these into reachable panics.
+        // L-17 / R-11 (audits 06, 07): no unwrap/try_into/expect in the
+        // production parse path — explicit byte indexing builds the
+        // diagnostic array, so a future refactor of the length guard
+        // above can never turn this into a reachable panic.
         if bytes[0..4] != MAGIC {
             return Err(ProtocolError::InvalidMagic {
-                got: bytes[0..4]
-                    .try_into()
-                    .expect("slice literal has length 4 by construction"),
+                got: [bytes[0], bytes[1], bytes[2], bytes[3]],
             });
         }
 
