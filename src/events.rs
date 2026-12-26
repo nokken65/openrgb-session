@@ -400,13 +400,11 @@ pub(crate) fn parse_event(
 }
 
 fn parse_server_name(payload: &[u8]) -> Result<Event, ProtocolError> {
-    // Null-terminated string, no length prefix.
-    let end = payload
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(payload.len());
-    let s = std::str::from_utf8(&payload[..end])?;
-    Ok(Event::ServerName(s.to_owned()))
+    // Null-terminated string, no length prefix. L-16: delegate to the
+    // shared parser instead of duplicating the NUL-scanning logic.
+    Ok(Event::ServerName(
+        crate::protocol::packets::parse_null_terminated(payload)?,
+    ))
 }
 
 fn parse_server_flags(payload: &[u8]) -> Result<Event, ProtocolError> {

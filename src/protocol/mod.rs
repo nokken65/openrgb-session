@@ -23,7 +23,7 @@ pub use writer::ByteWriter;
 /// have a stable 32-bit ID that survives device list reordering (e.g. when
 /// a USB device is plugged in or unplugged). Using a newtype makes it
 /// impossible to accidentally mix up an index and an ID.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
 pub struct DeviceId(pub u32);

@@ -345,12 +345,13 @@ impl Client {
     /// ```
     pub async fn resync_devices(&mut self) -> Result<DeviceChanges, Error> {
         // Snapshot before — the fp→ID lists are flattened to one ID per
-        // fingerprint (first entry wins); collisions make the diff
-        // approximate for those fingerprints by design.
+        // fingerprint. L-16: on fingerprint collisions the *smallest* ID
+        // wins (deterministic), instead of relying on Vec order, so the
+        // diff doesn't flip between runs when IDs are reassigned.
         let before: HashMap<DeviceFingerprint, DeviceId> = self
             .fingerprint_index
             .iter()
-            .filter_map(|(fp, ids)| ids.first().map(|id| (fp.clone(), *id)))
+            .filter_map(|(fp, ids)| ids.iter().min().map(|id| (fp.clone(), *id)))
             .collect();
 
         // Fetch fresh list.
@@ -378,12 +379,18 @@ impl Client {
         self.fingerprint_index = new_index;
         self.stale.clear();
 
-        // Diff.
-        let after: HashMap<DeviceFingerprint, DeviceId> = self
-            .cache
-            .iter()
-            .map(|(id, data)| (data.fingerprint(), *id))
-            .collect();
+        // Diff. L-16: same deterministic rule — on collisions keep the
+        // smallest ID (matching the `before` map's policy).
+        let mut after: HashMap<DeviceFingerprint, DeviceId> = HashMap::new();
+        for (id, data) in &self.cache {
+            let fp = data.fingerprint();
+            match after.get(&fp) {
+                Some(&existing) if existing <= *id => {}
+                _ => {
+                    after.insert(fp, *id);
+                }
+            }
+        }
 
         let mut changes = DeviceChanges::default();
         // Iterate in sorted fingerprint order so the diff is deterministic

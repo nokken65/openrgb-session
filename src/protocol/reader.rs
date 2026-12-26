@@ -10,6 +10,7 @@ use crate::error::ProtocolError;
 /// Slices returned by the internal `take` helper have the lifetime of the
 /// underlying buffer, not of `&mut self`, so the reader can keep advancing
 /// while callers hold onto parsed data.
+#[derive(Debug)]
 pub struct ByteReader<'a> {
     buf: &'a [u8],
     pos: usize,
