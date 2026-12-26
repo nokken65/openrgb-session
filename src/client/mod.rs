@@ -335,12 +335,37 @@ impl Client {
 
     // ── Reconnect ───────────────────────────────────────────────────────
 
+    /// Gracefully close the connection.
+    ///
+    /// Shuts down the reader task, sends FIN, and drains whatever the
+    /// peer still sends — the deterministic counterpart to `Drop` (which
+    /// can only abort the reader and close the socket *eventually*).
+    /// After this, the client is unusable: [`next_event`](Self::next_event)
+    /// and [`request`](Self::request) fail with
+    /// [`Error::Io`] (`NotConnected`).
+    ///
+    /// Takes `self` by value so a closed client can't be used by accident;
+    /// call [`reconnect`](Self::reconnect) instead if you want to keep
+    /// going on a new connection.
+    pub async fn close(mut self) -> Result<(), Error> {
+        // `self.conn.shutdown()` aborts the reader, sends FIN, and closes
+        // the event queue. Dropping `self` afterwards is a no-op for the
+        // connection (shutdown is idempotent).
+        self.conn.shutdown().await;
+        Ok(())
+    }
+
     /// Reconnect using the same address and client name.
     ///
     /// Drops the current connection, negotiates a fresh v6 session,
     /// re-registers the client name, and re-fetches the device list.
-    /// **Cache is cleared** — `cached_*` calls return `None` until you
-    /// call `get_controller_data` / `sync_controllers` again.
+    ///
+    /// **State is invalidated up front** — the cache, device list, stale
+    /// marks, and server flags are cleared *before* the new connection is
+    /// established, so a failed reconnect never leaves `cached_*`
+    /// returning "valid" data for a dead connection. After a successful
+    /// reconnect, `cached_*` calls return `None` until you call
+    /// `get_controller_data` / `sync_controllers` again.
     ///
     /// The address is re-resolved on every call (a hostname may have
     /// moved since the first connection).
@@ -355,6 +380,14 @@ impl Client {
     pub async fn reconnect(&mut self) -> Result<(), Error> {
         // Tear down the old reader task and socket first.
         self.conn.shutdown().await;
+
+        // Invalidate all server-derived state immediately: from here on a
+        // failed reconnect must not leave the client looking connected.
+        self.cache.clear();
+        self.fingerprint_index.clear();
+        self.stale.clear();
+        self.device_ids.clear();
+        self.server_flags = 0;
 
         // Re-resolve the stored address: DNS may have changed since the
         // first connection.
@@ -376,10 +409,6 @@ impl Client {
         conn.send(&header, &payload).await?;
 
         self.conn = conn;
-        self.cache.clear();
-        self.fingerprint_index.clear();
-        self.stale.clear();
-        self.server_flags = 0;
         self.send_client_flags().await?;
         self.refresh_device_ids().await?;
         Ok(())

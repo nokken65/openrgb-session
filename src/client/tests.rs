@@ -1337,3 +1337,90 @@ async fn load_profile_and_refresh_waits_and_preserves_mode() {
     assert_eq!(client.cached(DeviceId(7)).unwrap().name, "Mock 7");
     let _ = server.await;
 }
+
+// ── Reconnect / close regression tests ─────────────────────────────────────
+
+/// A *failed* reconnect must invalidate all server-derived state up front:
+/// after the error, `cached*` return `None` and the device list is empty —
+/// the client must never look "connected" with stale data.
+#[tokio::test]
+async fn failed_reconnect_clears_state() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(7)]).await;
+        // Serve the cache fill so the client has data to lose.
+        let (h, _) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        let data = mock_controller(7);
+        let mut w = ByteWriter::new();
+        data.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        send_packet(
+            &mut sock,
+            PacketId::RequestControllerData,
+            DeviceId(7),
+            &payload,
+        )
+        .await;
+
+        // The client reconnects to the same listener; accept that
+        // connection and close it immediately → EOF during negotiation.
+        if let Ok((_sock2, _)) = listener.accept().await {
+            // Dropping the accepted socket right away sends FIN/RST.
+        }
+        // Keep the first socket alive briefly so the client's connect()
+        // itself succeeds and the failure happens in negotiation.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    client.get_controller_data(DeviceId(7)).await.unwrap();
+    assert!(client.cached(DeviceId(7)).is_some());
+    assert!(!client.device_ids().is_empty());
+
+    // Reconnect against a server that kills the connection mid-negotiation.
+    let err = client.reconnect().await.unwrap_err();
+    assert!(
+        matches!(err, Error::Io(_) | Error::Timeout(_)),
+        "got {err:?}"
+    );
+
+    // All server-derived state must be invalidated, not just the conn.
+    assert!(
+        client.cached(DeviceId(7)).is_none(),
+        "cache survived a failed reconnect"
+    );
+    assert!(client.cached_all().next().is_none());
+    assert!(client.device_ids().is_empty());
+    assert_eq!(client.server_flags(), 0);
+    let _ = server.await;
+}
+
+/// `close()` must shut the connection down deterministically: the peer
+/// sees EOF (FIN) rather than an eventual drop-timeout close.
+#[tokio::test]
+async fn close_shuts_down_deterministically() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![]).await;
+        // The client closes; the server must observe EOF.
+        let mut buf = [0u8; 1];
+        let read = tokio::time::timeout(std::time::Duration::from_secs(2), sock.read(&mut buf))
+            .await
+            .expect("close() must send FIN within 2s")
+            .unwrap();
+        assert_eq!(read, 0, "close() must send FIN");
+    });
+
+    let client = Client::connect(addr).await.unwrap();
+    client.close().await.unwrap();
+    server.await.unwrap();
+}

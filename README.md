@@ -164,8 +164,42 @@ cargo run --example basic 192.168.1.5:6742
   for partial updates. Neither is exercised by live tests — destructive.
 - **Fingerprint collisions.** Two devices with the same non-empty `serial`
   collide (bad manufacturer firmware); two devices with empty serial and
-  empty location collide by `name|vendor|device_type`. `resync_devices`
-  will see only one of them.
+  empty location collide by `name|vendor|device_type`. Both devices stay
+  in the cache (the fingerprint index maps to a list of IDs and logs a
+  warning), but `find_by_fingerprint` resolves to only one of them and
+  `resync_devices` sees only one in the diff.
+
+## Reconnect with exponential backoff
+
+`reconnect()` invalidates all cached state up front, so a failed attempt
+never leaves the client looking connected. A typical supervision loop:
+
+~~~rust
+use std::time::Duration;
+
+async fn reconnect_with_backoff(client: &mut openrgb_rs_helper::Client) {
+    let mut delay = Duration::from_secs(1);
+    let max_delay = Duration::from_secs(30);
+    loop {
+        match client.reconnect().await {
+            Ok(()) => {
+                log::info!("reconnected");
+                delay = Duration::from_secs(1); // reset
+                return; // or continue serving
+            }
+            Err(e) => {
+                log::warn!("reconnect failed: {e}, retrying in {delay:?}");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(max_delay);
+            }
+        }
+    }
+}
+~~~
+
+For a clean teardown use `client.close().await` — it shuts the reader
+task down and sends FIN deterministically (plain `Drop` can only close
+the socket eventually).
 
 ## Testing
 
