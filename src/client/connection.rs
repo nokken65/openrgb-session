@@ -513,10 +513,14 @@ impl Connection {
         })
         .await;
         match result {
-            Ok(inner) => {
+            // Only a fully successful write disarms the guard; an I/O
+            // error (e.g. EINTR/WriteZero after a partial batch) leaves it
+            // armed so the connection is poisoned exactly like `send`.
+            Ok(Ok(())) => {
                 guard.disarm();
-                inner
+                Ok(())
             }
+            Ok(Err(e)) => Err(e),
             Err(_) => Err(Error::Timeout(self.timeout)),
         }
     }
@@ -920,30 +924,41 @@ async fn dispatch(
     //    *poisoned* — a half-written ACK
     //    desynchronizes framing just like a half-written request, so no
     //    further write may go out on this connection.
+    //
+    //    If the connection is already poisoned, skip the ACK entirely:
+    //    writing onto a desynchronized stream is exactly what poisoning
+    //    forbids. The server tolerates a missing ACK on a dead connection.
     if header.packet_id == PacketId::ProfileAboutToLoad {
-        let mut w = ByteWriter::new();
-        w.write_u32(PacketId::ProfileAboutToLoad.as_raw());
-        w.write_u32(0); // NET_PACKET_STATUS_OK
-        let ack_payload = w.into_bytes();
-        let ack_header = Header::new(PacketId::Ack, header.device_id, ack_payload.len() as u32);
-        let mut guard = write.lock().await;
-        match tokio::time::timeout(
-            timeout,
-            write_packet_vectored(&mut *guard, &ack_header, &ack_payload),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                log::debug!("auto-ack write failed: {e}; poisoning connection");
-                poisoned.store(true, core::sync::atomic::Ordering::Release);
-            }
-            Err(_) => {
-                log::warn!(
-                    "auto-ack write timed out ({}s); poisoning connection",
-                    timeout.as_secs()
-                );
-                poisoned.store(true, core::sync::atomic::Ordering::Release);
+        if poisoned.load(core::sync::atomic::Ordering::Acquire) {
+            log::warn!(
+                "connection poisoned; skipping auto-ack for ProfileAboutToLoad (dev {:?})",
+                header.device_id
+            );
+        } else {
+            let mut w = ByteWriter::new();
+            w.write_u32(PacketId::ProfileAboutToLoad.as_raw());
+            w.write_u32(0); // NET_PACKET_STATUS_OK
+            let ack_payload = w.into_bytes();
+            let ack_header = Header::new(PacketId::Ack, header.device_id, ack_payload.len() as u32);
+            let mut guard = write.lock().await;
+            match tokio::time::timeout(
+                timeout,
+                write_packet_vectored(&mut *guard, &ack_header, &ack_payload),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    log::debug!("auto-ack write failed: {e}; poisoning connection");
+                    poisoned.store(true, core::sync::atomic::Ordering::Release);
+                }
+                Err(_) => {
+                    log::warn!(
+                        "auto-ack write timed out ({}s); poisoning connection",
+                        timeout.as_secs()
+                    );
+                    poisoned.store(true, core::sync::atomic::Ordering::Release);
+                }
             }
         }
     }
@@ -1426,6 +1441,113 @@ mod tests {
 
         drop(conn);
         server.await.ok();
+    }
+
+    /// The `write_raw` path must poison the connection on an I/O error
+    /// exactly like `send` does. Before the fix, `write_raw` disarmed the
+    /// guard for any `Ok(inner)` — including `Ok(Err(Io))` — so a failed
+    /// raw write left the connection usable over a partial batch.
+    #[tokio::test]
+    async fn write_raw_error_poisons_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Read a couple of writes first so the peer's first write
+            // succeeds, THEN close abruptly with SO_LINGER=0 so the close
+            // sends an RST — subsequent writes fail with ECONNRESET.
+            let mut buf = [0u8; 64];
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_millis(300), sock.read(&mut buf))
+                    .await;
+            #[allow(deprecated)]
+            sock.set_linger(Some(std::time::Duration::ZERO)).unwrap();
+            drop(sock);
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        });
+
+        let stream = ProtocolStream::connect(addr).await.unwrap();
+        let mut conn = Connection::spawn(stream);
+        // Long per-write deadline: the failure under test must be the
+        // RST-induced I/O error, not the write deadline.
+        conn.set_timeout(std::time::Duration::from_secs(5));
+
+        // Writes until one fails (the RST lands after the peer closes).
+        let mut failed = false;
+        for _ in 0..50 {
+            if conn.write_raw(&[0xABu8; 16]).await.is_err() {
+                failed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            failed,
+            "a write_raw must eventually fail on the reset socket"
+        );
+        assert!(
+            conn.is_poisoned(),
+            "write_raw I/O error must poison the connection"
+        );
+
+        // Subsequent writes: refused *before touching the wire*.
+        let second = conn.write_raw(&[0u8; 16]).await;
+        assert!(
+            matches!(second, Err(Error::ConnectionPoisoned)),
+            "subsequent write_raw must be refused with ConnectionPoisoned, got {second:?}"
+        );
+
+        let _ = server.await;
+    }
+
+    /// A poisoned connection must not emit an auto-ack for
+    /// `ProfileAboutToLoad`: writing onto a desynchronized stream is
+    /// exactly what poisoning forbids. Before the fix the reader ACKed
+    /// regardless of the poison flag.
+    #[tokio::test]
+    async fn poisoned_connection_skips_auto_ack() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut w = ByteWriter::new();
+            w.write_u32(PacketId::ProfileAboutToLoad.as_raw());
+            let payload = w.into_bytes();
+            let header = Header::new(
+                PacketId::ProfileAboutToLoad,
+                DeviceId(0),
+                payload.len() as u32,
+            );
+            let _ = sock.write_all(&header.serialize()).await;
+            let _ = sock.write_all(&payload).await;
+            // Keep reading so the client's reader task stays scheduled and
+            // actually processes the ProfileAboutToLoad packet. If the
+            // client wrongly auto-acks, an ack frame arrives here.
+            let mut extra = [0u8; 64];
+            let got_extra =
+                tokio::time::timeout(std::time::Duration::from_millis(500), sock.read(&mut extra))
+                    .await
+                    .map(|r| r.map(|n| n > 0).unwrap_or(false))
+                    .unwrap_or(false);
+            assert!(
+                !got_extra,
+                "a poisoned connection must not emit an auto-ack frame"
+            );
+            drop(sock);
+        });
+
+        let stream = ProtocolStream::connect(addr).await.unwrap();
+        let conn = Connection::spawn(stream);
+        // Poison the connection directly, then let the reader see the
+        // ProfileAboutToLoad packet.
+        conn.poisoned
+            .store(true, core::sync::atomic::Ordering::Release);
+
+        // Propagate the server task's assertion failure if the client
+        // wrongly emits an auto-ack.
+        server.await.unwrap();
     }
 
     /// After a request times out, its slot must
