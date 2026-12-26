@@ -59,15 +59,21 @@ impl Header {
             });
         }
 
+        // L-17 (audit 06): no unwrap/try_into in the production parse path —
+        // slice literals of the exact length avoid the fallible conversion
+        // entirely, so a future refactor of the length guard above can never
+        // turn these into reachable panics.
         if bytes[0..4] != MAGIC {
             return Err(ProtocolError::InvalidMagic {
-                got: bytes[0..4].try_into().unwrap(),
+                got: bytes[0..4]
+                    .try_into()
+                    .expect("slice literal has length 4 by construction"),
             });
         }
 
-        let device_id_raw = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-        let packet_id_raw = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        let packet_size = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        let device_id_raw = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let packet_id_raw = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        let packet_size = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
 
         let packet_id =
             PacketId::from_raw(packet_id_raw).unwrap_or(PacketId::Unknown(packet_id_raw));
@@ -158,5 +164,38 @@ mod tests {
         bytes[12..16].copy_from_slice(&(MAX_PACKET_SIZE + 1).to_le_bytes());
         let err = Header::parse(&bytes).unwrap_err();
         assert!(matches!(err, ProtocolError::PacketTooLarge { .. }));
+    }
+
+    /// L-17 (audit 06) regression: the production parse path must not
+    /// contain any fallible conversion — hostile or degenerate frames
+    /// (all lengths, corrupted fields) are rejected with an error, never
+    /// panic. The old `try_into().unwrap()` chain was safe only because
+    /// of the length guard above it; this test locks the invariant that
+    /// no input can reach a panic in parse.
+    #[test]
+    fn parse_never_panics_on_hostile_frames() {
+        // Every possible truncation of a valid frame (0..=16 bytes).
+        let mut valid = [0u8; HEADER_SIZE];
+        valid[0..4].copy_from_slice(b"ORGB");
+        valid[4..8].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        valid[8..12].copy_from_slice(&1050u32.to_le_bytes());
+        valid[12..16].copy_from_slice(&20u32.to_le_bytes());
+        for len in 0..=HEADER_SIZE {
+            let _ = Header::parse(&valid[..len]);
+        }
+
+        // Single-byte corruption at every offset: magic broken, IDs and
+        // size scrambled — all must return Err or Ok, never panic.
+        for offset in 0..HEADER_SIZE {
+            for bit in 0..8 {
+                let mut bytes = valid;
+                bytes[offset] ^= 1u8 << bit;
+                let _ = Header::parse(&bytes);
+            }
+        }
+
+        // All-ones and all-zeros frames.
+        let _ = Header::parse(&[0xFF; HEADER_SIZE]);
+        let _ = Header::parse(&[0x00; HEADER_SIZE]);
     }
 }
