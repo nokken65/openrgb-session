@@ -414,6 +414,38 @@ mod tests {
         server.await.unwrap();
     }
 
+    /// Audit 06 regression: a peer that dies *mid-frame* (partial bytes
+    /// already on the wire, then RST/FIN) must surface an I/O error —
+    /// never a panic, never a silently-truncated "successful" read. The
+    /// buffered partial bytes are irrelevant at that point: the stream
+    /// is dead and the caller must reconnect (Connection poisoning, H-2,
+    /// covers the write side of the same hazard).
+    #[tokio::test]
+    async fn abrupt_close_mid_frame_returns_io_error() {
+        let (listener, mut client) = pair().await;
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let payload = b"abcdef".to_vec();
+            let header = Header::new(PacketId::Ack, DeviceId(1), payload.len() as u32);
+            let mut frame = header.serialize().to_vec();
+            frame.extend_from_slice(&payload);
+            // Send only the first 10 bytes of a 22-byte frame, then die
+            // abruptly (SO_LINGER=0 → RST, not FIN).
+            sock.write_all(&frame[..10]).await.unwrap();
+            sock.flush().await.unwrap();
+            #[allow(deprecated)]
+            sock.set_linger(Some(Duration::ZERO)).unwrap();
+            drop(sock);
+        });
+
+        let err = client.read().await.unwrap_err();
+        assert!(
+            matches!(err, Error::Io(_)),
+            "mid-frame death must surface as Io error, got {err:?}"
+        );
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn send_rebuilds_packet_size_from_payload() {
         let (listener, mut client) = pair().await;
