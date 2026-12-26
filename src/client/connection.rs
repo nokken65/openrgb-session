@@ -61,6 +61,10 @@ struct InFlight {
     /// cancelled (future dropped) — late packets then go to the event
     /// channel instead.
     tx: Option<oneshot::Sender<Result<Vec<u8>, Error>>>,
+    /// Set when the request timed out: the server may still deliver a late
+    /// reply for the *previous* attempt, which must not be routed to a new
+    /// request registered under the same (packet_id, device_id) key.
+    poisoned: bool,
 }
 
 /// Shared in-flight request table, keyed by (packet_id, device_id).
@@ -452,7 +456,13 @@ impl Connection {
                 }));
             }
             let (tx, rx) = oneshot::channel();
-            table.insert(key, InFlight { tx: Some(tx) });
+            table.insert(
+                key,
+                InFlight {
+                    tx: Some(tx),
+                    poisoned: false,
+                },
+            );
             rx
         };
         // The guard removes the slot on every exit path below —
@@ -470,17 +480,26 @@ impl Connection {
 
         // Wait for the reader to deliver the reply, bounded by the
         // per-request deadline.
-        match tokio::time::timeout(self.timeout, rx).await {
+        let result = match tokio::time::timeout(self.timeout, rx).await {
             Ok(Ok(result)) => result,
             // Deadline fired: the server accepted the packet but never
-            // answered. The guard releases the slot, so a late reply
-            // becomes an UnknownResponse event.
-            Err(_) => Err(Error::Timeout(self.timeout)),
+            // answered. Mark the slot as "poisoned" so a late reply is
+            // not routed to a *new* request under the same key.
+            Err(_) => {
+                let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(slot) = table.get_mut(&key) {
+                    slot.poisoned = true;
+                }
+                return Err(Error::Timeout(self.timeout));
+            }
             // The reader task died mid-request (EOF / malformed frame)
             // or the slot's sender was dropped: surface the failure
             // instead of hanging.
             Ok(Err(_)) => Err(dead_reader_error()),
-        }
+        };
+        // Guard removal happens in Drop; poisoned flag stays if timeout.
+        drop(_guard);
+        result
     }
 
     /// Next unsolicited packet (event, stray response, or ack).
@@ -636,16 +655,17 @@ async fn dispatch(
     {
         let mut table = table.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = table.get_mut(&key) {
-            if let Some(tx) = slot.tx.take() {
+            // M-1: If the slot is poisoned (timed out), this is likely a late reply
+            // from a *previous* attempt; route to events, don't deliver to current.
+            if slot.poisoned {
+                log::debug!(
+                    "discarding late reply for poisoned key {} dev {:?}; routing to events",
+                    header.packet_id.as_raw(),
+                    header.device_id
+                );
+                // Don't take tx — fall through to event queue
+            } else if let Some(tx) = slot.tx.take() {
                 table.remove(&key);
-                // A failed send means the waiting caller is gone
-                // (cancelled after the deadline, say). Fall through to
-                // the event queue so the payload surfaces as an
-                // UnknownResponse instead of vanishing.
-                // A failed send means the waiting caller is gone
-                // (cancelled after the deadline, say). Fall through to
-                // the event queue so the payload surfaces as an
-                // UnknownResponse instead of vanishing.
                 if tx.send(Ok(payload.clone())).is_ok() {
                     return true;
                 }
@@ -667,7 +687,16 @@ async fn dispatch(
             let ack_key = (acked_id, header.device_id);
             let mut table = table.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(slot) = table.get_mut(&ack_key) {
-                if let Some(tx) = slot.tx.take() {
+                // M-1: If poisoned, this Ack is likely for a timed-out request;
+                // route to events, don't deliver to current request under same key.
+                if slot.poisoned {
+                    log::debug!(
+                        "discarding late ack for poisoned key {} dev {:?}; routing to events",
+                        acked_id.as_raw(),
+                        header.device_id
+                    );
+                    // Fall through to event queue
+                } else if let Some(tx) = slot.tx.take() {
                     table.remove(&ack_key);
                     let result = match status {
                         // Fire-and-forget packets (UpdateLeds, SetHidden,
