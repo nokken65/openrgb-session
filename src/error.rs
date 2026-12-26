@@ -259,6 +259,14 @@ pub enum ClientError {
     )]
     StaleCache(crate::protocol::DeviceId),
 
+    /// The controller's authoritative descriptor has zero LEDs.
+    ///
+    /// Distinct from [`StaleCache`](Self::StaleCache): the cache *is*
+    /// fresh — the device genuinely has no LEDs, so layout-dependent
+    /// operations like `set_all_leds` have nothing to send.
+    #[error("controller {0:?} has no LEDs — nothing to update")]
+    NoLeds(crate::protocol::DeviceId),
+
     /// A request with the same (packet id, device id) is already awaiting
     /// its reply.
     ///

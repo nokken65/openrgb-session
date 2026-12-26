@@ -319,6 +319,7 @@ impl Event {
 /// Replaces the awkward `Option<Result<ControllerData, ProtocolError>>`
 /// double-wrap of [`Event::signal_update_data`] with one obvious enum.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 #[allow(clippy::large_enum_variant)]
 pub enum SignalUpdatePayload {
     /// `UPDATELEDS` reason: the new LED colors.
