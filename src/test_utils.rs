@@ -31,7 +31,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::consts::server_flag;
-use crate::error::Error;
+use crate::error::{Error, ProtocolError};
 use crate::events::signal_reason;
 use crate::protocol::packets::{ControllerData, ControllerList};
 use crate::protocol::{
@@ -129,13 +129,27 @@ impl MockServer {
         device_id: DeviceId,
         colors: &[Color],
     ) -> Result<(), Error> {
+        // L-1: checked cast instead of silent truncation (published
+        // downstream under the test-utils feature).
+        let count = u16::try_from(colors.len()).map_err(|_| {
+            Error::Protocol(ProtocolError::TooManyItems {
+                count: colors.len(),
+                max: u32::from(u16::MAX),
+            })
+        })?;
         let mut inner = ByteWriter::new();
-        inner.write_u16(colors.len() as u16);
+        inner.write_u16(count);
         inner.write_colors(colors);
         let inner_bytes = inner.into_bytes();
 
+        let size = u32::try_from(8 + inner_bytes.len()).map_err(|_| {
+            Error::Protocol(ProtocolError::PacketTooLarge {
+                size: u32::MAX,
+                max: crate::protocol::MAX_PACKET_SIZE,
+            })
+        })?;
         let mut w = ByteWriter::new();
-        w.write_u32((8 + inner_bytes.len()) as u32);
+        w.write_u32(size);
         w.write_u32(signal_reason::UPDATELEDS);
         w.write_bytes(&inner_bytes);
 

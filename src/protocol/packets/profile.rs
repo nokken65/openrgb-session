@@ -24,13 +24,22 @@ pub fn parse_profile_list(payload: &[u8]) -> Result<Vec<String>, ProtocolError> 
 
 /// Serialize a profile list (mostly for tests/mocks).
 pub fn serialize_profile_list(names: &[String], w: &mut ByteWriter) -> Result<(), ProtocolError> {
+    // L-1: check u16 range before casting (public API — reachable).
+    let count = u16::try_from(names.len()).map_err(|_| ProtocolError::TooManyItems {
+        count: names.len(),
+        max: u32::from(u16::MAX),
+    })?;
     let mut inner = ByteWriter::new();
-    inner.write_u16(names.len() as u16);
+    inner.write_u16(count);
     for name in names {
         inner.write_string(name)?;
     }
     let inner_bytes = inner.into_bytes();
-    w.write_u32(4 + inner_bytes.len() as u32);
+    let size = u32::try_from(4 + inner_bytes.len()).map_err(|_| ProtocolError::PacketTooLarge {
+        size: u32::MAX,
+        max: crate::protocol::MAX_PACKET_SIZE,
+    })?;
+    w.write_u32(size);
     w.write_bytes(&inner_bytes);
     Ok(())
 }
