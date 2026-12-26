@@ -77,11 +77,14 @@ impl MatrixMap {
     /// Wire size in bytes: 8 (height+width) + 4 * H * W.
     ///
     /// The size travels in a `u16` length prefix, so maps larger than
-    /// 16383 entries are rejected with [`ProtocolError::TooManyItems`]
-    /// instead of wrapping around.
+    /// 16381 entries (`(u16::MAX - 8) / 4`) are rejected with
+    /// [`ProtocolError::TooManyItems`] instead of wrapping around.
     pub fn wire_size(&self) -> Result<u16, ProtocolError> {
-        let size = 8usize
-            .checked_add(4 * self.positions.len())
+        // L-5: checked_mul keeps the multiplier's overflow local instead
+        // of relying on the allocation-bound to make it unreachable.
+        let size = 4usize
+            .checked_mul(self.positions.len())
+            .and_then(|s| 8usize.checked_add(s))
             .and_then(|s| u16::try_from(s).ok());
         size.ok_or(ProtocolError::TooManyItems {
             count: self.positions.len(),
@@ -423,7 +426,7 @@ mod tests {
 
     #[test]
     fn matrix_wire_size_rejects_overflow() {
-        // u16 prefix holds 8 + 4*n, so at most (65535 - 8) / 4 = 16382 entries.
+        // u16 prefix holds 8 + 4*n, so at most (65535 - 8) / 4 = 16381 entries.
         let map = MatrixMap {
             height: 0,
             width: 0,
