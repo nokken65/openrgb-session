@@ -158,6 +158,10 @@ pub struct Client {
     /// [`execute_ref`](Self::execute_ref) calls so a high-FPS animation
     /// loop doesn't allocate a fresh `Vec` per frame.
     cmd_scratch: Vec<u8>,
+    /// User-configured per-request deadline, kept so
+    /// [`reconnect`](Self::reconnect) can restore it on the new
+    /// connection (R-6, audit 07). Mirrors `conn.timeout`.
+    request_timeout: Duration,
 }
 
 /// The OpenRGB protocol version this crate speaks (v6).
@@ -223,6 +227,7 @@ impl Client {
         let header = Header::new(PacketId::SetClientName, DeviceId(0), payload.len() as u32);
         conn.send(&header, &payload).await?;
 
+        let request_timeout = conn.timeout;
         let mut client = Self {
             conn,
             addr: addr.to_string(),
@@ -234,6 +239,7 @@ impl Client {
             stale: std::collections::HashSet::new(),
             server_flags: 0,
             cmd_scratch: Vec::new(),
+            request_timeout,
         };
         client.send_client_flags().await?;
         client.refresh_device_ids().await?;
@@ -245,7 +251,12 @@ impl Client {
     /// Applies to all subsequent internal request calls and
     /// write operations (send/write_raw). Useful for WAN servers or slow
     /// plugins where the default is too tight.
+    ///
+    /// R-6 (audit 07): the deadline is also restored on
+    /// [`reconnect`](Self::reconnect) — previously the new connection
+    /// silently reverted to the 5s default.
     pub fn set_request_timeout(&mut self, timeout: Duration) {
+        self.request_timeout = timeout;
         self.conn.timeout = timeout;
     }
 
@@ -433,6 +444,10 @@ impl Client {
         let stream = ProtocolStream::connect(self.addr.as_str()).await?;
         self.peer = stream.peer_addr()?;
         let mut conn = Connection::spawn(stream);
+        // R-6 (audit 07): restore the user-configured request deadline —
+        // Connection::spawn snapshots the stream's default (5s), which
+        // would silently discard set_request_timeout.
+        conn.timeout = self.request_timeout;
 
         let server_version = negotiate_protocol(&mut conn).await?;
         if server_version < PROTOCOL_VERSION {

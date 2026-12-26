@@ -1731,6 +1731,46 @@ async fn resize_zone_rejects_negative_size_with_honest_diagnostics() {
     let _ = server.await;
 }
 
+/// Audit R-6 regression: `set_request_timeout` must survive a
+/// `reconnect`. Before the fix, reconnect spawned a fresh Connection
+/// that snapshotted the stream's default 5s deadline, silently
+/// discarding the user's setting.
+#[tokio::test]
+async fn reconnect_preserves_request_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    // Minimal server: answer the handshake, then drop the connection so
+    // reconnect has to establish a new one.
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            mock_handshake(&mut sock).await;
+            mock_controller_count(&mut sock, vec![]).await;
+            // Read until EOF, then hang up.
+            let mut buf = [0u8; 64];
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_millis(200), sock.read(&mut buf))
+                    .await;
+            drop(sock);
+        }
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    let custom = std::time::Duration::from_millis(1234);
+    client.set_request_timeout(custom);
+
+    client.reconnect().await.unwrap();
+    assert_eq!(
+        client.conn.timeout, custom,
+        "reconnect must restore the user-configured request timeout (R-6)"
+    );
+
+    server.abort();
+}
+
 /// Audit M-7 regression: set_led must reject an out-of-range LED index
 /// client-side. The mock controller has 3 LEDs; index 42 must fail with
 /// OutOfRange without touching the wire.
