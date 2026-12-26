@@ -1671,6 +1671,66 @@ async fn resize_zone_rejects_out_of_range_size() {
     let _ = server.await;
 }
 
+/// Audit R-5 regression: a *negative* new_size must be rejected with
+/// OutOfRange whose diagnostics do not lie — `value` must not be the
+/// unsigned_abs() of the negative input (the old code reported 1 for
+/// -1, indistinguishable from a legitimate resize to 1 LED). The
+/// rejection happens before any wire traffic.
+#[tokio::test]
+async fn resize_zone_rejects_negative_size_with_honest_diagnostics() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(7)]).await;
+
+        // Auto-fetch by resize_zone: zone with leds_min=1, leds_max=3.
+        let (h, _) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        let mut data = mock_controller(7);
+        data.zones[0].flags = crate::consts::zone_flag::MANUALLY_CONFIGURABLE_SIZE;
+        let mut w = ByteWriter::new();
+        data.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        send_packet(
+            &mut sock,
+            PacketId::RequestControllerData,
+            DeviceId(7),
+            &payload,
+        )
+        .await;
+
+        // No ResizeZone packet may follow — the client must reject locally.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    let err = client.resize_zone(DeviceId(7), 0, -1).await.unwrap_err();
+    match err {
+        Error::Protocol(ProtocolError::OutOfRange {
+            field,
+            value,
+            min,
+            max,
+        }) => {
+            assert_eq!(field, "zone size");
+            // The old code produced value == 1 (unsigned_abs of -1),
+            // which is a *valid* zone size — the diagnostics lied.
+            assert_ne!(
+                value, 1,
+                "negative size must not be reported as its absolute value"
+            );
+            // The negative-size branch reports the full u32 domain.
+            assert_eq!(min, 0, "negative-size rejection spans 0..=u32::MAX");
+            assert_eq!(max, u32::MAX, "negative-size rejection spans 0..=u32::MAX");
+        }
+        other => panic!("expected OutOfRange, got {other:?}"),
+    }
+    let _ = server.await;
+}
+
 /// Audit M-7 regression: set_led must reject an out-of-range LED index
 /// client-side. The mock controller has 3 LEDs; index 42 must fail with
 /// OutOfRange without touching the wire.

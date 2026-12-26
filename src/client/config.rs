@@ -202,17 +202,29 @@ impl Client {
             )));
         }
 
-        // M-7: bounds-check against cached geometry.
+        // M-7 / R-5: bounds-check against cached geometry in the u32
+        // domain. A negative `new_size` is rejected *before* any cast
+        // (unsigned_abs() would misreport it in the diagnostics), and
+        // the comparison uses the zones' native u32 bounds — no
+        // permissive i32 fallbacks that would let any non-negative
+        // size through when the bounds exceed i32::MAX.
+        if new_size < 0 {
+            return Err(Error::Protocol(ProtocolError::OutOfRange {
+                field: "zone size",
+                value: 0,
+                min: 0,
+                max: u32::MAX,
+            }));
+        }
+        let new_size_u32 = new_size as u32; // safe: new_size >= 0 checked above
         if let Ok(idx) = usize::try_from(zone_idx) {
             if let Some(zone) = self.cache.get(&id).and_then(|c| c.zones.get(idx)) {
-                let min = i32::try_from(zone.leds_min).unwrap_or(i32::MIN);
-                let max = i32::try_from(zone.leds_max).unwrap_or(i32::MAX);
-                if new_size < min || new_size > max {
+                if new_size_u32 < zone.leds_min || new_size_u32 > zone.leds_max {
                     return Err(Error::Protocol(ProtocolError::OutOfRange {
                         field: "zone size",
-                        value: new_size.unsigned_abs(),
-                        min: min.unsigned_abs(),
-                        max: max.unsigned_abs(),
+                        value: new_size_u32,
+                        min: zone.leds_min,
+                        max: zone.leds_max,
                     }));
                 }
             }
