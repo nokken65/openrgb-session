@@ -249,7 +249,7 @@ impl Drop for Connection {
         // holds a clone) has been aborted; its resources (including the Arc
         // clone) are dropped when the runtime cleans it up. Once all Arc
         // clones are gone, the OwnedWriteHalf is dropped, closing the socket.
-        // This is eventual, not synchronous — use Client::close() (Phase 3)
+        // This is eventual, not synchronous — use Connection::shutdown()
         // for deterministic cleanup.
         self.table.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
@@ -695,7 +695,7 @@ mod tests {
     use crate::protocol::DeviceId;
     use tokio::net::TcpListener;
 
-    /// C5 regression: framing must reject oversized payloads but accept a
+    /// Framing must reject oversized payloads but accept a
     /// payload of exactly MAX_PACKET_SIZE (the old `total > MAX` check
     /// killed the reader on legitimate packets).
     #[tokio::test]
@@ -735,13 +735,13 @@ mod tests {
         }
     }
 
-    // C3 regression test (drop aborts reader task) is deferred to Phase 7
-    // (T1-T5): verifying task cleanup requires either joining the handle
+    // The drop-aborts-reader-task test is deferred to the integration
+    // test phase: verifying task cleanup requires either joining the handle
     // (which Drop takes) or observing socket EOF (which is eventual).
     // The Drop impl correctly calls handle.abort(); the guarantee is
     // "no task leak", verified by code review and the shutdown() path.
 
-    /// A1 regression: the event queue must use a drop-*oldest* policy and
+    /// The event queue must use a drop-*oldest* policy and
     /// surface an `Event::Lagged` marker after an overflow burst, so the
     /// consumer knows its view may be incomplete.
     #[tokio::test]
@@ -799,7 +799,7 @@ mod tests {
         );
     }
 
-    /// A1 regression: pushing to a closed queue returns false (the reader
+    /// Pushing to a closed queue returns false (the reader
     /// loop uses this to detect the owner is gone).
     #[tokio::test]
     async fn push_to_closed_queue_returns_false() {
@@ -810,7 +810,7 @@ mod tests {
         assert!(queue.pop().await.is_none());
     }
 
-    /// C2 regression: when the reader task dies (EOF), the event channel
+    /// When the reader task dies (EOF), the event channel
     /// must close so `recv()` returns `None` and consumers see the death
     /// instead of hanging forever.
     #[tokio::test]

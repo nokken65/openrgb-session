@@ -1,12 +1,20 @@
 //! ProfileManager methods on [`Client`](super::Client).
 
+use std::time::Duration;
+
 use crate::error::{ClientError, Error};
+use crate::events::Event;
 use crate::protocol::packets::{
     parse_null_terminated, parse_profile_list, serialize_json, serialize_profile_name,
 };
 use crate::protocol::{ByteWriter, DeviceId, Header, PacketId};
 
 use super::Client;
+
+/// How long [`load_profile_and_refresh`](Client::load_profile_and_refresh)
+/// waits for the server's profile-load confirmation (`ProfileLoaded` /
+/// `ActiveProfileChanged`) before re-syncing on a best-effort basis.
+const PROFILE_LOAD_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Client {
     /// Fetch the list of profiles on the server.
@@ -44,43 +52,93 @@ impl Client {
 
     /// Load a profile by name.
     ///
-    /// After loading, the server's controller states change. You should
-    /// re-fetch all controllers (`sync_controllers`) and call `set_custom_mode`
-    /// on each to apply the new state. This method does **not** do that
-    /// automatically — callers decide when to refresh. Use
-    /// [`load_profile_and_refresh`](Self::load_profile_and_refresh) for
-    /// the common "load then apply" flow.
+    /// Fire-and-forget: the request is sent, but the server applies the
+    /// profile asynchronously and pushes `ProfileLoaded` /
+    /// `ActiveProfileChanged` / per-device `SignalUpdate` events when
+    /// done. Use [`load_profile_and_refresh`](Self::load_profile_and_refresh)
+    /// to wait for that confirmation before re-syncing state.
     pub async fn load_profile(&mut self, name: &str) -> Result<(), Error> {
-        self.send_load_profile(name).await?;
-        // Give the server a moment to apply the profile and push its
-        // server-initiated packets, then drain them so the event buffer
-        // doesn't fill with stale state updates.
-        Ok(())
+        self.send_load_profile(name).await
     }
 
-    /// Load a profile by name and immediately refresh the client state.
+    /// Load a profile by name and re-sync the client state after the
+    /// server has applied it.
     ///
-    /// Performs the full "load → re-sync" sequence that
-    /// [`load_profile`](Self::load_profile) leaves to the caller:
+    /// Sequence:
     ///
     /// 1. Sends the load request.
-    /// 2. Re-fetches all controllers ([`sync_controllers`](Client::sync_controllers))
+    /// 2. Waits (up to [`PROFILE_LOAD_TIMEOUT`]) for the server's
+    ///    `ProfileLoaded` or `ActiveProfileChanged` confirmation —
+    ///    syncing before that lands races the profile application and
+    ///    captures pre-profile state. Events consumed while waiting are
+    ///    applied to the cache automatically (see
+    ///    [`next_event_timeout`](Client::next_event_timeout)).
+    /// 3. Re-fetches all controllers ([`sync_controllers`](Client::sync_controllers))
     ///    so the cache reflects the profile's state.
-    /// 3. Switches every controller to custom mode
-    ///    ([`set_custom_mode`](Client::set_custom_mode)) so subsequent
-    ///    LED writes take effect.
+    ///
+    /// Unlike the old behavior, controller modes are **not** forced to
+    /// custom — the profile's own modes are preserved. If you need
+    /// custom mode afterwards (e.g. to write LEDs directly), call
+    /// [`load_profile_and_force_custom`](Self::load_profile_and_force_custom).
+    ///
+    /// If the confirmation doesn't arrive in time, this logs a warning
+    /// and still re-syncs (best-effort) rather than failing the load.
     ///
     /// # Errors
     ///
-    /// Propagates errors from any of the three steps. If a later step
-    /// fails, the earlier ones are **not** rolled back.
+    /// Propagates errors from the send and re-sync steps. If a later
+    /// step fails, the earlier ones are **not** rolled back.
     pub async fn load_profile_and_refresh(&mut self, name: &str) -> Result<(), Error> {
         self.send_load_profile(name).await?;
+        self.wait_for_profile_confirmation().await;
         self.sync_controllers().await?;
+        Ok(())
+    }
+
+    /// [`load_profile_and_refresh`] followed by switching every controller
+    /// to custom mode — for callers that write LEDs directly afterwards.
+    ///
+    /// Note this kicks every device out of the profile's own modes; only
+    /// use it when you know you'll overwrite the lighting yourself.
+    pub async fn load_profile_and_force_custom(&mut self, name: &str) -> Result<(), Error> {
+        self.load_profile_and_refresh(name).await?;
         for id in self.device_ids().to_vec() {
             self.set_custom_mode(id).await?;
         }
         Ok(())
+    }
+
+    /// Wait for the server's profile-load confirmation event.
+    ///
+    /// Returns `true` when `ProfileLoaded` or `ActiveProfileChanged`
+    /// arrived within [`PROFILE_LOAD_TIMEOUT`]. Other events consumed
+    /// while waiting are applied to the cache (via
+    /// [`next_event_timeout`](Client::next_event_timeout)) but don't
+    /// count as confirmation; a timeout logs a warning and returns
+    /// `false` — the caller may still re-sync on a best-effort basis.
+    async fn wait_for_profile_confirmation(&mut self) -> bool {
+        let deadline = std::time::Instant::now() + PROFILE_LOAD_TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                log::warn!("timed out waiting for profile-load confirmation");
+                return false;
+            }
+            match self
+                .next_event_timeout(remaining.min(Duration::from_millis(100)))
+                .await
+            {
+                Ok(Some(Event::ProfileLoaded(_))) | Ok(Some(Event::ActiveProfileChanged(_))) => {
+                    return true;
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) => continue,
+                Err(e) => {
+                    log::warn!("error while waiting for profile-load confirmation: {e}");
+                    return false;
+                }
+            }
+        }
     }
 
     /// Fire-and-forget part of profile loading, shared by both entry points.

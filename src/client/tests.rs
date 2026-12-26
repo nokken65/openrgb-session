@@ -478,7 +478,7 @@ async fn resize_zone_sends_packet() {
         assert_eq!(i32::from_le_bytes(payload[0..4].try_into().unwrap()), 0);
         assert_eq!(i32::from_le_bytes(payload[4..8].try_into().unwrap()), 47);
 
-        // A3: after the resize the cached layout is stale, so the zone
+        // After the resize the cached layout is stale, so the zone
         // descriptor in the cache is later reconciled by a fresh fetch.
         // Serve that refetch with the resized geometry.
         let (h, _) = read_one_packet(&mut sock).await;
@@ -502,7 +502,7 @@ async fn resize_zone_sends_packet() {
     let mut client = Client::connect(addr).await.unwrap();
     client.resize_zone(DeviceId(7), 0, 47).await.unwrap();
     assert_eq!(client.cached(DeviceId(7)).unwrap().zones[0].leds_count, 47);
-    // A3: the resize marked the cached layout stale...
+    // The resize marked the cached layout stale...
     assert!(client.is_stale(DeviceId(7)));
     // ...and the next layout-dependent access re-fetches authoritative data.
     client
@@ -739,7 +739,7 @@ async fn cache_evicts_stale_entry_on_id_reassignment() {
     server.await.unwrap();
 }
 
-// ── Phase 1 regression tests (C1/C3/C4 + P7) ───────────────────────────────
+// ── Connection-lifecycle regression tests ──────────────────────────────────
 
 /// Read one packet (header + payload) from the socket.
 async fn read_one_packet(sock: &mut tokio::net::TcpStream) -> (Header, Vec<u8>) {
@@ -767,10 +767,10 @@ async fn send_packet(
     }
 }
 
-/// C1/C4 regression: a *cancelled* request must free its in-flight slot
-/// (RAII guard), and the late reply must surface as an
-/// `Event::UnknownResponse` instead of vanishing or being misrouted to a
-/// future request that reuses the same (packet_id, device_id).
+/// A *cancelled* request must free its in-flight slot (RAII guard), and
+/// the late reply must surface as an `Event::UnknownResponse` instead of
+/// vanishing or being misrouted to a future request that reuses the same
+/// (packet_id, device_id).
 #[tokio::test]
 async fn cancelled_request_frees_slot_and_surfaces_late_reply() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -858,10 +858,8 @@ async fn cancelled_request_frees_slot_and_surfaces_late_reply() {
     let _ = server.await;
 }
 
-// C3 regression test moved to connection.rs (needs access to from_halves).
-
-/// P7 regression: the automatic `ProfileAboutToLoad` ACK must echo the
-/// original packet's device ID (not a hardcoded 0).
+/// The automatic `ProfileAboutToLoad` ACK must echo the original packet's
+/// device ID (not a hardcoded 0).
 #[tokio::test]
 async fn profile_about_to_load_ack_echoes_device_id() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -919,9 +917,9 @@ async fn profile_about_to_load_ack_echoes_device_id() {
     server.await.unwrap();
 }
 
-// ── Phase 2 regression tests (A2: unified cache policy) ─────────────────────
+// ── Cache-policy regression tests ──────────────────────────────────────────
 
-/// A2: a `SignalUpdate` carrying a full `ControllerData` (reason != UPDATELEDS)
+/// A `SignalUpdate` carrying a full `ControllerData` (reason != UPDATELEDS)
 /// must be applied to the cache automatically as events are consumed, and
 /// signals for unknown devices must not create cache entries.
 #[tokio::test]
@@ -1017,7 +1015,7 @@ async fn signal_update_applies_to_cache() {
     let _ = server.await;
 }
 
-/// A2: an error `Ack` after an optimistic config write must drop the
+/// An error `Ack` after an optimistic config write must drop the
 /// optimistically-updated cache entry instead of leaving unconfirmed
 /// state behind; `next_event` applies it automatically.
 #[tokio::test]
@@ -1093,9 +1091,9 @@ async fn error_ack_rolls_back_cache() {
     let _ = server.await;
 }
 
-// ── Phase 2 regression tests (A3: stale-layout handling) ───────────────────
+// ── Stale-layout regression tests ──────────────────────────────────────────
 
-/// A3: after `resize_zone` the cached LED layout is marked stale, and
+/// After `resize_zone` the cached LED layout is marked stale, and
 /// `set_all_leds` must re-fetch authoritative geometry before serializing
 /// instead of silently sending a packet sized against the stale layout.
 #[tokio::test]
@@ -1169,7 +1167,7 @@ async fn set_all_leds_after_resize_refetches() {
     let _ = server.await;
 }
 
-/// A3: a `SignalUpdate` carrying a fresh descriptor clears the stale mark
+/// A `SignalUpdate` carrying a fresh descriptor clears the stale mark
 /// automatically — the server's confirmation repopulates the layout.
 #[tokio::test]
 async fn signal_update_clears_stale_mark() {
@@ -1225,5 +1223,70 @@ async fn signal_update_clears_stale_mark() {
         "SignalUpdate with fresh data must clear the stale mark"
     );
     assert_eq!(client.cached(DeviceId(7)).unwrap().leds.len(), 5);
+    let _ = server.await;
+}
+
+// ── Profile-load regression tests ──────────────────────────────────────────
+
+/// `load_profile_and_refresh` must wait for the server's confirmation
+/// event before re-syncing, and must not force controllers into custom
+/// mode — the profile's own modes are preserved.
+#[tokio::test]
+async fn load_profile_and_refresh_waits_and_preserves_mode() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(7)]).await;
+
+        // RequestLoadProfile.
+        let (h, _) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::RequestLoadProfile);
+
+        // The confirmation arrives *late* — only after a short delay, so a
+        // client that syncs immediately would race it.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let mut w = ByteWriter::new();
+        w.write_string_u32("test-profile").unwrap();
+        let payload = w.into_bytes();
+        send_packet(&mut sock, PacketId::ProfileLoaded, DeviceId(0), &payload).await;
+
+        // Only *after* the confirmation may the client re-sync.
+        let (h, _) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        assert_eq!(h.device_id, DeviceId(7));
+        let data = mock_controller(7);
+        let mut w = ByteWriter::new();
+        data.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        send_packet(
+            &mut sock,
+            PacketId::RequestControllerData,
+            DeviceId(7),
+            &payload,
+        )
+        .await;
+
+        // No SetCustomMode may follow: the refresh must preserve the
+        // profile's modes. Anything else on the wire fails the read timeout.
+        let read = tokio::time::timeout(
+            std::time::Duration::from_millis(800),
+            read_one_packet(&mut sock),
+        )
+        .await;
+        assert!(
+            read.is_err(),
+            "load_profile_and_refresh must not send SetCustomMode"
+        );
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    client
+        .load_profile_and_refresh("test-profile")
+        .await
+        .unwrap();
+    assert_eq!(client.cached(DeviceId(7)).unwrap().name, "Mock 7");
     let _ = server.await;
 }
