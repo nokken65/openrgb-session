@@ -20,8 +20,11 @@
 //! - `ProfileAboutToLoad` packets are auto-ACKed by the reader itself, so
 //!   the server never blocks on a slow consumer.
 //! - Writes go through a `Mutex<OwnedWriteHalf>`; [`send`](Self::send) and
-//!   [`write_raw`](Self::write_raw) keep [`ProtocolStream`]'s semantics
-//!   (packet-size rebuild, vectored write).
+//!   [`write_raw`](Self::write_raw) keep [`ProtocolStream`]'s framing
+//!   semantics (packet-size rebuild, vectored write) but add deadlines and
+//!   poisoning. Per audit R-8, `ProtocolStream::send`/`write_raw` are
+//!   crate-internal precisely because they lack those guarantees — this
+//!   layer is the only supported write path.
 //!
 //! # Cancellation
 //!
@@ -414,8 +417,9 @@ impl Connection {
         self.timeout = timeout;
     }
 
-    /// Send one full packet (header + payload), mirroring
-    /// [`ProtocolStream::send`](super::stream::ProtocolStream::send).
+    /// Send one full packet (header + payload), mirroring the framing
+    /// semantics of the crate-internal `ProtocolStream::send` (packet-size
+    /// rebuild, vectored write) with added deadlines and poisoning (R-8).
     ///
     /// # Deadlines and poisoning (H-2, R-1)
     /// This operation is bounded by `self.timeout` (default 5s). Any

@@ -97,7 +97,18 @@ impl ProtocolStream {
     /// write from the caller's perspective, with **no intermediate
     /// concatenation buffer** (matters for large `UpdateLeds` payloads:
     /// ~2 KB per frame at 500 LEDs).
-    pub async fn send(&mut self, header: &Header, payload: &[u8]) -> Result<(), Error> {
+    ///
+    /// # Write semantics (R-8)
+    /// This method has **no deadline and no poisoning**: a stalled peer
+    /// can block it indefinitely, and a partial write left by a failure
+    /// or a cancelled future desynchronizes the wire. All timeout,
+    /// cancellation-safety, and poison guarantees live in the connection
+    /// layer (`Connection::send` / `Connection::write_raw`), which is the
+    /// only supported write path. That is why this is `pub(crate)`.
+    // Not called in-crate (all writes go through `Connection`), but kept
+    // for crate-level parity and tests of the framing behavior.
+    #[allow(dead_code)]
+    pub(crate) async fn send(&mut self, header: &Header, payload: &[u8]) -> Result<(), Error> {
         let packet_size = u32::try_from(payload.len()).map_err(|_| {
             Error::Protocol(ProtocolError::PacketTooLarge {
                 // Unreachable in practice (payloads are built in memory);
@@ -188,7 +199,13 @@ impl ProtocolStream {
     ///
     /// Used by the `Command` batch API to send multiple concatenated
     /// packets in a single TCP write.
-    pub async fn write_raw(&mut self, bytes: &[u8]) -> Result<(), Error> {
+    ///
+    /// # Write semantics (R-8)
+    /// No deadline, no poisoning — see [`send`](Self::send). Only the
+    /// connection layer (`Connection::write_raw`) provides bounded,
+    /// cancel-safe writes; hence `pub(crate)`.
+    #[allow(dead_code)]
+    pub(crate) async fn write_raw(&mut self, bytes: &[u8]) -> Result<(), Error> {
         if !bytes.is_empty() {
             self.stream.write_all(bytes).await?;
         }
