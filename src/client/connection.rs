@@ -569,8 +569,11 @@ async fn reader_loop(
             break; // Event queue closed — owner is gone.
         }
     }
-    // Reader is done: close the queue so consumers see the death.
+    // Reader is done: close the queue so consumers see the death, and
+    // clear the in-flight table so pending requests fail immediately
+    // instead of hanging until their deadline (audit M-2).
     queue.close();
+    table.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// Read one full frame (header + payload), depositing it into `frame`.
@@ -968,6 +971,53 @@ mod tests {
             conn.recv().await.is_none(),
             "recv must return None once the reader dies"
         );
+        server.await.unwrap();
+    }
+
+    /// Audit M-2 regression: when the reader task dies (EOF), in-flight
+    /// requests must fail immediately with NotConnected instead of hanging
+    /// until their deadline.
+    #[tokio::test]
+    async fn reader_death_fails_inflight_requests_immediately() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (read, write) = {
+            let stream = super::super::stream::ProtocolStream::connect(addr)
+                .await
+                .unwrap();
+            stream.into_split()
+        };
+        let mut conn = Connection::from_halves(read, write, Duration::from_secs(30));
+
+        // Server accepts, reads one packet, then drops the socket → reader
+        // sees EOF while a request is in flight.
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Read the request packet (header only, we don't care about payload).
+            let mut buf = [0u8; 16];
+            let _ = tokio::io::AsyncReadExt::read_exact(&mut sock, &mut buf).await;
+            // Drop the socket → EOF for the reader.
+            drop(sock);
+        });
+
+        // Send a request and wait for the result. It should fail quickly
+        // (well before the 30s deadline) with NotConnected.
+        let start = std::time::Instant::now();
+        let result = conn
+            .request(PacketId::RequestControllerCount, DeviceId(0), &[])
+            .await;
+        let elapsed = start.elapsed();
+
+        assert!(
+            result.is_err(),
+            "request must fail when reader dies, got {result:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "request must fail quickly (elapsed {elapsed:?}), not wait for deadline"
+        );
+
         server.await.unwrap();
     }
 }
