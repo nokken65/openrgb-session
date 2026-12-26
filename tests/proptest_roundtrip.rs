@@ -370,25 +370,33 @@ proptest! {
 
     #[test]
     fn string_with_internal_nul_rejected(s in "[a-z]{1,10}", pos in 0usize..10) {
-        // Build a string with an internal NUL at `pos`, then serialize+parse.
-        // serialize_string_u32 writes "text\0", so internal NULs should
-        // either be rejected at serialize time or round-trip faithfully.
+        // R-12 (audit 07): the previous version wrote with write_string
+        // (u16 length prefix) but read with read_string_u32 (u32 prefix)
+        // and discarded the result — it verified nothing. Now the test
+        // checks the real invariant (L-4): a string containing an
+        // internal NUL must be *rejected* by both string writers, so the
+        // parse/serialize asymmetry can never put an internal NUL on the
+        // wire.
         let mut chars: Vec<char> = s.chars().collect();
         prop_assume!(!chars.is_empty());
         let insert_at = pos.min(chars.len());
         chars.insert(insert_at, '\0');
         let with_nul: String = chars.into_iter().collect();
+        prop_assert!(with_nul.contains('\0'));
 
-        // Serialize should either succeed (internal NUL survives) or fail.
+        // u16-prefix writer must reject internal NULs.
         let mut w = ByteWriter::new();
-        let result = w.write_string(&with_nul);
-        if result.is_ok() {
-            let bytes = w.into_bytes();
-            // If serialized, it should parse back (possibly with truncation at NUL).
-            let mut r = ByteReader::new(&bytes);
-            let _ = r.read_string_u32();
-        }
-        // Either outcome is acceptable — the property is "no panic".
+        prop_assert!(
+            w.write_string(&with_nul).is_err(),
+            "write_string must reject internal NUL"
+        );
+
+        // u32-prefix writer must reject internal NULs too.
+        let mut w2 = ByteWriter::new();
+        prop_assert!(
+            w2.write_string_u32(&with_nul).is_err(),
+            "write_string_u32 must reject internal NUL"
+        );
     }
 
     #[test]

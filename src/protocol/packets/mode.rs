@@ -123,7 +123,15 @@ impl ModeData {
         };
         // L-3: clamp current values into the (possibly swapped) ranges so
         // serialize() of a parsed mode can never fail OutOfRange.
+        // R-13 (audit 07): the clamp is observable — warn when it actually
+        // changes a value, mirroring the swap warnings above.
+        if speed < speed_min || speed > speed_max {
+            log::warn!("ModeData {name:?}: speed {speed} outside range, clamping");
+        }
         let speed = speed.clamp(speed_min, speed_max);
+        if brightness < brightness_min || brightness > brightness_max {
+            log::warn!("ModeData {name:?}: brightness {brightness} outside range, clamping");
+        }
         let brightness = brightness.clamp(brightness_min, brightness_max);
 
         Ok(Self {
