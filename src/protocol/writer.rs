@@ -33,8 +33,8 @@ impl ByteWriter {
     ///
     /// Lets callers serialize into a scratch [`ByteWriter`] and splice the
     /// result into a larger frame (e.g. a [`Command`](crate::Command) batch)
-    /// without converting to an intermediate `Vec` and copying it again —
-    /// the bytes move straight out of the writer's allocation.
+    /// without an intermediate `Vec` — this saves one allocation; the bytes
+    /// are still copied into `buf` via `extend_from_slice`.
     pub fn append_to(self, buf: &mut Vec<u8>) {
         buf.reserve(self.buf.len());
         buf.extend_from_slice(&self.buf);

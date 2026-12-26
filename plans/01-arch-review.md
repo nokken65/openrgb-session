@@ -1,5 +1,12 @@
 # Architectural review — openrgb-rs-helper (post Batch 6)
 
+> **Status: historical.** This review predates the remediation in
+> [02-remediation-plan.md](02-remediation-plan.md), which resolved the
+> C-items (Phases 1-4) and most A/D items. Several descriptions below are
+> intentionally out of date (e.g. the event channel is now a bounded
+> drop-oldest `EventQueue`, not an mpsc channel; `Connection` is `pub(crate)`).
+> Kept for context and traceability.
+
 Deep review of `connection.rs` (reader task), `mod.rs` (Client lifecycle),
 `devices.rs` (cache/index), `config.rs`, `profiles.rs`, `events.rs`.
 

@@ -177,10 +177,10 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
         // Root schema for key "" lists sections as top-level keys.
         match client.get_settings_schema("").await {
             Ok(schema) if schema != "null" && !schema.is_empty() => {
+                let head: String = schema.chars().take(80).collect();
                 println!(
-                    "  root schema: {} bytes (starts with {:.80}...)",
-                    schema.len(),
-                    &schema[..schema.len().min(80)]
+                    "  root schema: {} bytes (starts with {head}...)",
+                    schema.len()
                 );
             }
             Ok(_) => println!("  root schema: (not available)"),

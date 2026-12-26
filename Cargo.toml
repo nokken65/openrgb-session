@@ -14,9 +14,6 @@ categories = ["api-bindings", "hardware-support"]
 
 [dependencies]
 thiserror = "2"
-# `rt` is needed to spawn the connection reader task; `rt-multi-thread`
-# only because tests spawn blocking work, but the lib itself works on a
-# current-thread runtime.
 # `rt` backs `tokio::spawn`, which the connection reader task needs;
 # `rt-multi-thread` is only for dev-dependencies (tests/examples).
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "rt"] }
@@ -33,7 +30,4 @@ serde_json = "1"
 [features]
 default = []
 serde = ["dep:serde", "dep:serde_json"]
-# `test_utils` spawns tasks and uses `tokio::task::JoinHandle`, both of
-# which live behind tokio's `rt` feature. The library itself also spawns
-# a reader task (see `client::connection`), so `rt` is a hard dependency.
-test-utils = ["tokio/rt"]
+test-utils = []

@@ -347,12 +347,13 @@ impl Client {
             .ok_or(Error::Protocol(ProtocolError::NotCached(id)))?;
         let idx =
             usize::try_from(zone_idx).map_err(|_| ProtocolError::InvalidZoneIndex(zone_idx))?;
-        let zone = data.zones.get(idx).ok_or({
-            Error::Protocol(ProtocolError::ZoneIndexOutOfRange {
-                idx,
-                count: data.zones.len(),
-            })
-        })?;
+        let zone =
+            data.zones
+                .get(idx)
+                .ok_or(Error::Protocol(ProtocolError::ZoneIndexOutOfRange {
+                    idx,
+                    count: data.zones.len(),
+                }))?;
         Ok(zone.flags)
     }
 }

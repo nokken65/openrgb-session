@@ -226,15 +226,26 @@ impl ProtocolStream {
 ///
 /// Long-lived bridges benefit: a half-open connection (cable pulled,
 /// server host vanished) is eventually detected by the OS instead of
-/// lingering forever. OS default timings apply.
+/// lingering forever. Timings are tuned for local bridges (probe after
+/// 60s idle, 10s between probes, 3 probes) instead of the OS defaults
+/// (~2 hours idle before the first probe).
 ///
 /// tokio doesn't expose keepalive, so the stream makes a short round trip
 /// through `std::net::TcpStream` and `socket2` (which encapsulates the
-/// `setsockopt` call — no `unsafe` in this crate).
+/// `setsockopt` calls — no `unsafe` in this crate).
 fn enable_keepalive(stream: TcpStream) -> Result<TcpStream, Error> {
+    use std::time::Duration;
+
     let std_stream = stream.into_std()?;
     let socket = socket2::Socket::from(std_stream);
     socket.set_keepalive(true)?;
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(10))
+        .with_retries(3);
+    // Timing knobs are only available on some platforms; failure here is
+    // non-fatal — the plain keepalive above still applies with OS defaults.
+    let _ = socket.set_tcp_keepalive(&keepalive);
     let std_stream: std::net::TcpStream = socket.into();
     Ok(TcpStream::from_std(std_stream)?)
 }

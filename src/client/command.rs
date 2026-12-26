@@ -27,8 +27,6 @@
 //! # }
 //! ```
 
-use std::borrow::Cow;
-
 use crate::error::Error;
 use crate::protocol::{
     packets::{UpdateSingleLed, UpdateZoneLeds},
@@ -52,12 +50,12 @@ enum CommandOp {
     CustomMode(DeviceId),
     Leds {
         device: DeviceId,
-        colors: Cow<'static, [Color]>,
+        colors: Vec<Color>,
     },
     ZoneLeds {
         device: DeviceId,
         zone_idx: i32,
-        colors: Cow<'static, [Color]>,
+        colors: Vec<Color>,
     },
     SingleLed {
         device: DeviceId,
@@ -124,6 +122,7 @@ impl Command {
     ///
     /// Most controllers ignore `UpdateLeds` until they've been switched to
     /// custom mode, so this is typically the first op for each device.
+    #[must_use]
     pub fn set_custom_mode(mut self, device: DeviceId) -> Self {
         self.ops.push(CommandOp::CustomMode(device));
         self
@@ -140,10 +139,11 @@ impl Command {
     ///
     /// The colors are copied into an owned `Vec` — a `Command` always
     /// outlives the call, so borrowing the slice isn't an option.
+    #[must_use]
     pub fn set_leds(mut self, device: DeviceId, colors: &[Color]) -> Self {
         self.ops.push(CommandOp::Leds {
             device,
-            colors: Cow::Owned(colors.to_vec()),
+            colors: colors.to_vec(),
         });
         self
     }
@@ -213,16 +213,18 @@ impl Command {
     /// `zone_idx` is signed to match the rest of the zone-addressed API
     /// (see [`Client::set_zone_leds`](crate::Client::set_zone_leds));
     /// a negative index is rejected when the batch is serialized.
+    #[must_use]
     pub fn set_zone_leds(mut self, device: DeviceId, zone_idx: i32, colors: &[Color]) -> Self {
         self.ops.push(CommandOp::ZoneLeds {
             device,
             zone_idx,
-            colors: Cow::Owned(colors.to_vec()),
+            colors: colors.to_vec(),
         });
         self
     }
 
     /// Append an `UpdateSingleLed` — updates one LED.
+    #[must_use]
     pub fn set_led(mut self, device: DeviceId, led_idx: u32, color: Color) -> Self {
         self.ops.push(CommandOp::SingleLed {
             device,
@@ -248,7 +250,7 @@ impl Command {
     pub fn push_leds(&mut self, device: DeviceId, colors: &[Color]) {
         self.ops.push(CommandOp::Leds {
             device,
-            colors: Cow::Owned(colors.to_vec()),
+            colors: colors.to_vec(),
         });
     }
 
@@ -257,7 +259,7 @@ impl Command {
         self.ops.push(CommandOp::ZoneLeds {
             device,
             zone_idx,
-            colors: Cow::Owned(colors.to_vec()),
+            colors: colors.to_vec(),
         });
     }
 

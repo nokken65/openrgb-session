@@ -40,6 +40,12 @@ impl DeviceId {
     }
 }
 
+impl core::fmt::Display for DeviceId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "DeviceId({})", self.0)
+    }
+}
+
 /// Plugin index in the `GetPluginList` response.
 ///
 /// `PluginSpecific` packets are addressed by putting this index in the

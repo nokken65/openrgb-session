@@ -154,9 +154,9 @@ cargo run --example basic 192.168.1.5:6742
 
 - **Single connection.** One `Client` = one TCP stream. For concurrent
   access, wrap in `Arc<tokio::sync::Mutex<Client>>`.
-- **`next_event` is not cancel-safe.** Don't use it in `tokio::select!`
-  without acknowledging that a dropped future can leave the stream in an
-  unknown state.
+- **`next_event` is cancel-safe.** It parks on a notify-based event
+  queue; dropping the future mid-wait loses nothing, so it is safe to
+  use in `tokio::select!`.
 - **No v4/v5 support.** By design.
 - **`plugin_specific` returns raw bytes.** Reply format is plugin-defined;
   parsing is on the caller (see each plugin's SDK docs, e.g. Effects plugin).

@@ -13,9 +13,10 @@
 //!   waiting caller has already gone away (future cancelled), the packet
 //!   falls through to the event channel as [`Event::UnknownResponse`]
 //!   instead of vanishing.
-//! - Everything else is pushed onto an mpsc channel that the owner drains
-//!   with [`recv`](Self::recv) — events no longer wait for a request to be
-//!   in flight.
+//! - Everything else is pushed onto an internal bounded event queue that
+//!   the owner drains with [`recv`](Self::recv) — events no longer wait
+//!   for a request to be in flight, and overflow drops the oldest event
+//!   while surfacing an [`Event::Lagged`] marker.
 //! - `ProfileAboutToLoad` packets are auto-ACKed by the reader itself, so
 //!   the server never blocks on a slow consumer.
 //! - Writes go through a `Mutex<OwnedWriteHalf>`; [`send`](Self::send) and
