@@ -73,8 +73,10 @@
 //! primitive, event buffering, and reconnection.
 
 pub mod command;
-pub mod connection;
 pub mod stream;
+
+// Internal connection plumbing — no public constructor exists.
+pub(crate) mod connection;
 
 mod config;
 mod device_info;
@@ -112,8 +114,7 @@ pub use stream::ProtocolStream;
 /// [`sync_controllers`](Self::sync_controllers).
 ///
 /// Server-initiated packets (`DeviceListUpdated`, `SignalUpdate`, `Ack`, …)
-/// are picked up by a background reader task (see
-/// [`Connection`](connection::Connection)) and queued; drain them with
+/// are picked up by a background reader task and queued; drain them with
 /// [`poll_events`](Self::poll_events) or wait with
 /// [`next_event`](Self::next_event) — events arrive even while no request
 /// is in flight.
