@@ -750,7 +750,11 @@ mod tests {
 
         assert_eq!(payload.len(), 8, "Ack must be exactly 8 bytes");
         // 1050 = 0x41A, little-endian: [0x1A, 0x04, 0x00, 0x00]
-        assert_eq!(payload[0..4], [0x1A, 0x04, 0x00, 0x00], "acked_packet_id=1050 LE");
+        assert_eq!(
+            payload[0..4],
+            [0x1A, 0x04, 0x00, 0x00],
+            "acked_packet_id=1050 LE"
+        );
         assert_eq!(payload[4..8], [0, 0, 0, 0], "status=Ok(0) LE");
 
         let event = parse_event(PacketId::Ack, DeviceId(2), &payload)
