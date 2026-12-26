@@ -522,14 +522,25 @@ async fn live_events_buffer_has_server_name() {
     let mut client = connect().await;
 
     // The server sends SetServerName during the connect handshake; our
-    // `send_client_flags` loop buffers it as Event::ServerName.
-    let events = client.poll_events();
-    println!("live: {} event(s) buffered during connect", events.len());
-
-    let has_name = events.iter().any(|e| matches!(e, Event::ServerName(_)));
+    // `send_client_flags` loop buffers it as Event::ServerName. The event
+    // queue is drop-oldest, so under a burst of push packets the marker
+    // could in principle be evicted — wait a little instead of trusting
+    // a single poll.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut has_name = false;
+    while std::time::Instant::now() < deadline {
+        let events = client.poll_events();
+        println!("live: {} event(s) buffered during connect", events.len());
+        if events.iter().any(|e| matches!(e, Event::ServerName(_))) {
+            has_name = true;
+            break;
+        }
+        // Give the server time to finish pushing connect-time events.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     assert!(
         has_name,
-        "expected Event::ServerName buffered during connect, got: {events:?}"
+        "expected Event::ServerName buffered during connect"
     );
 }
 

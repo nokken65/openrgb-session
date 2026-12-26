@@ -253,6 +253,15 @@ proptest! {
     }
 
     #[test]
+    fn zone_with_hostile_matrix_no_panic(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+        // ZoneData::parse routes into MatrixMap::parse_body whenever the
+        // matrix length field is non-zero, so hostile matrix geometry is
+        // covered through the public parser.
+        let mut r = ByteReader::new(&bytes);
+        let _ = ZoneData::parse(&mut r);
+    }
+
+    #[test]
     fn zone_data_roundtrip(zone in arb_zone()) {
         let mut w = ByteWriter::new();
         zone.serialize(&mut w).unwrap();
@@ -283,5 +292,56 @@ proptest! {
     fn color_hex_roundtrip(color in arb_color()) {
         let hex = color.to_hex();
         prop_assert_eq!(Color::from_hex(&hex), Some(color));
+    }
+}
+
+// ── Hostile-input properties ─────────────────────────────────────────────
+//
+// "Zero panics on server data" — every parser must return Err (or Some)
+// on arbitrary bytes, never panic, never loop forever. These run on every
+// commit; a cargo-fuzz setup adds nothing a determined proptest can't
+// already find at these input sizes.
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn header_parse_no_panic(bytes in any::<[u8; 16]>()) {
+        let _ = openrgb_rs_helper::Header::parse(&bytes);
+    }
+
+    #[test]
+    fn controller_data_parse_no_panic(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+        let mut r = ByteReader::new(&bytes);
+        let _ = ControllerData::parse_body(&mut r);
+    }
+
+    #[test]
+    fn mode_data_parse_no_panic(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+        let mut r = ByteReader::new(&bytes);
+        let _ = ModeData::parse(&mut r);
+    }
+
+    #[test]
+    fn zone_data_parse_no_panic(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+        let mut r = ByteReader::new(&bytes);
+        let _ = ZoneData::parse(&mut r);
+    }
+
+    #[test]
+    fn segment_parse_no_panic(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+        let mut r = ByteReader::new(&bytes);
+        let _ = ZoneSegment::parse(&mut r);
+    }
+
+    #[test]
+    fn controller_list_parse_no_panic(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+        let _ = openrgb_rs_helper::ControllerList::parse(&bytes);
+    }
+
+    #[test]
+    fn led_data_parse_no_panic(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+        let mut r = ByteReader::new(&bytes);
+        let _ = LedData::parse(&mut r);
     }
 }

@@ -113,6 +113,16 @@ impl MockServer {
             .await
     }
 
+    /// Emit `SetServerName` with a null-terminated name, like a real
+    /// OpenRGB server does on connect.
+    pub async fn emit_server_name(&self, name: &str) -> Result<(), Error> {
+        let mut payload = Vec::with_capacity(name.len() + 1);
+        payload.extend_from_slice(name.as_bytes());
+        payload.push(0);
+        self.emit_event(PacketId::SetServerName, DeviceId(0), &payload)
+            .await
+    }
+
     /// Emit `SignalUpdate` with `UPDATELEDS` reason and given colors.
     pub async fn emit_signal_update_colors(
         &self,

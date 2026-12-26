@@ -1461,6 +1461,33 @@ async fn close_shuts_down_deterministically() {
     server.await.unwrap();
 }
 
+/// Dropping a `Client` without `close()` must still stop the reader task
+/// and close the socket — no task or fd may outlive the owner. The
+/// `Connection::drop` aborts the reader and drops the write half; the
+/// server observes EOF.
+#[tokio::test]
+async fn drop_client_stops_reader_task() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![]).await;
+        // The client is dropped; the server must observe EOF.
+        let mut buf = [0u8; 1];
+        let read = tokio::time::timeout(std::time::Duration::from_secs(2), sock.read(&mut buf))
+            .await
+            .expect("drop(Client) must close the connection within 2s")
+            .unwrap();
+        assert_eq!(read, 0, "drop(Client) must close the socket");
+    });
+
+    let client = Client::connect(addr).await.unwrap();
+    drop(client);
+    server.await.unwrap();
+}
+
 // Protocol-hardening regression tests.
 
 /// A data request answered with a bare OK Ack (no payload) must fail with

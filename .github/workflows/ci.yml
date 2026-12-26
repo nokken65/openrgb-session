@@ -22,10 +22,24 @@ jobs:
         with:
           toolchain: ${{ matrix.rust }}
       - uses: Swatinem/rust-cache@v2
-      - name: cargo test
+      - name: cargo test (all features)
         run: cargo test --all-features --all-targets -- --skip live
+      - name: cargo test (no default features)
+        run: cargo test --no-default-features --all-targets -- --skip live
       - name: cargo test (doc)
         run: RUSTDOCFLAGS="-D warnings" cargo test --all-features --doc
+
+  docs:
+    name: Documentation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo doc
+        run: cargo doc --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   clippy:
     name: Clippy

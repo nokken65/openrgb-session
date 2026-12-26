@@ -783,11 +783,12 @@ mod tests {
         }
     }
 
-    // The drop-aborts-reader-task test is deferred to the integration
-    // test phase: verifying task cleanup requires either joining the handle
-    // (which Drop takes) or observing socket EOF (which is eventual).
-    // The Drop impl correctly calls handle.abort(); the guarantee is
-    // "no task leak", verified by code review and the shutdown() path.
+    // Dropping a Connection must abort the reader task and close the
+    // socket: no task or fd may outlive the owner.
+    //
+    // (The end-to-end variant — drop(Client) observed as EOF by a mock
+    // server — lives in the client test module, where the mock
+    // handshake helpers are available.)
 
     /// The event queue must use a drop-*oldest* policy and
     /// surface an `Event::Lagged` marker after an overflow burst, so the
