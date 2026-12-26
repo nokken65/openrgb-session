@@ -56,6 +56,13 @@ impl Color {
     /// Very large hue values (e.g. `1e10`) may produce unexpected results
     /// due to `f32` precision limits when computing `rem_euclid(360.0)`.
     /// For practical use, keep `h` within a reasonable range (e.g. `[-720, 720]`).
+    ///
+    /// # NaN behavior
+    ///
+    /// NaN inputs are sanitized to zero (black): `clamp` returns NaN for
+    /// NaN, and the saturating `f32 → u8` cast maps NaN to 0. All
+    /// components are computed through this path, so `from_hsv(NaN, ..)`
+    /// always yields `Color::BLACK` rather than panicking or wrapping.
     pub fn from_hsv(h: f32, s: f32, v: f32) -> Self {
         let h = h.rem_euclid(360.0);
         let s = s.clamp(0.0, 1.0);
@@ -109,7 +116,8 @@ impl Color {
 
     /// Linear interpolation: `self` at `t = 0`, `other` at `t = 1`.
     ///
-    /// `t` is clamped to `[0, 1]`.
+    /// `t` is clamped to `[0, 1]`. A NaN `t` clamps to 0, so the result
+    /// is `self` (never panics; saturating float casts handle the rest).
     pub fn lerp(self, other: Color, t: f32) -> Color {
         let t = t.clamp(0.0, 1.0);
         let l = |a: u8, b: u8| -> u8 {

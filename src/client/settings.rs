@@ -99,6 +99,14 @@ impl Client {
     /// - [`ClientError::NotLocalClient`] — n/a here; server errors
     ///   propagate from [`get_settings`](Self::get_settings).
     /// - `serde_json::Error` if the server's JSON doesn't match `T`.
+    ///
+    /// # Error chain
+    ///
+    /// The original `serde_json::Error` is stringified into
+    /// `ProtocolError::InvalidJson` — its type is not preserved as a
+    /// `#[source]` (that would pull `serde_json` into the crate's public
+    /// error hierarchy). The message still carries the full deserialization
+    /// diagnostics (line/column/context).
     #[cfg(feature = "serde")]
     pub async fn get_settings_typed<T: serde::de::DeserializeOwned>(
         &mut self,
