@@ -77,23 +77,41 @@ impl Client {
 
     /// Cache one controller's descriptor, keeping the fingerprint index in sync.
     ///
-    /// A fingerprint identifies one physical device, so it must map to
-    /// exactly one ID. If any *other* ID previously held this
-    /// fingerprint (e.g. a rescan reassigned IDs, or the same device was
-    /// re-fetched under a new ID), that stale mapping **and its cache
-    /// entry** are dropped: keeping them would leave the displaced
-    /// device's data readable under an old ID — exactly the staleness
-    /// `refresh_device_ids` clears for, reachable when the ID *set* is
-    /// unchanged but a device was replaced in place.
+    /// A fingerprint identifies one physical device, so IDs previously
+    /// mapped to it that are no longer in the device list (a rescan
+    /// reassigned IDs, or the same device was re-fetched under a new ID)
+    /// are evicted — keeping them would leave the displaced device's data
+    /// readable under an old ID.
+    ///
+    /// Two *live* devices can nonetheless share a fingerprint (identical
+    /// serials from bad manufacturer firmware). That is a collision, not
+    /// a replacement: the old ID stays in the index and its cache entry
+    /// is kept, with a warning logged. Evicting a live device would lose
+    /// it silently and make `find_by_*` thrash (the cache would never
+    /// hold one entry per device ID again).
     pub(crate) fn cache_controller_data(&mut self, id: DeviceId, data: ControllerData) {
         let fp = data.fingerprint();
-        if let Some(&old_id) = self.fingerprint_index.get(&fp) {
-            if old_id != id {
-                self.fingerprint_index.remove(&fp);
-                self.cache.remove(&old_id);
+        if let Some(old_ids) = self.fingerprint_index.get(&fp) {
+            for &old_id in old_ids {
+                if old_id == id {
+                    continue;
+                }
+                if self.device_ids.contains(&old_id) {
+                    log::warn!(
+                        "fingerprint collision: {old_id:?} and {id:?} share fingerprint {fp}; keeping both"
+                    );
+                } else {
+                    self.cache.remove(&old_id);
+                }
             }
         }
-        self.fingerprint_index.insert(fp, id);
+        {
+            let ids = self.fingerprint_index.entry(fp).or_default();
+            ids.retain(|old| *old == id || self.device_ids.contains(old));
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
         self.cache.insert(id, data);
         // A freshly fetched descriptor is authoritative — the layout can no
         // longer be stale.
@@ -124,8 +142,11 @@ impl Client {
     pub(crate) fn drop_cache_entry(&mut self, id: DeviceId) {
         if let Some(data) = self.cache.remove(&id) {
             let fp = data.fingerprint();
-            if self.fingerprint_index.get(&fp) == Some(&id) {
-                self.fingerprint_index.remove(&fp);
+            if let Some(ids) = self.fingerprint_index.get_mut(&fp) {
+                ids.retain(|old| *old != id);
+                if ids.is_empty() {
+                    self.fingerprint_index.remove(&fp);
+                }
             }
         }
     }
@@ -264,7 +285,7 @@ impl Client {
     pub fn find_by_fingerprint(&self, fp: &str) -> Option<DeviceId> {
         self.fingerprint_index
             .get(&DeviceFingerprint::from_raw(fp))
-            .copied()
+            .and_then(|ids| ids.first().copied())
     }
 
     /// Re-fetch the device list and all controller data, returning a diff
@@ -291,17 +312,14 @@ impl Client {
     /// # }
     /// ```
     pub async fn resync_devices(&mut self) -> Result<DeviceChanges, Error> {
-        // Snapshot before — reuse the maintained index when it covers the
-        // whole cache, otherwise recompute from the cache directly.
-        let before: HashMap<DeviceFingerprint, DeviceId> =
-            if self.fingerprint_index.len().eq(&self.cache.len()) {
-                self.fingerprint_index.clone()
-            } else {
-                self.cache
-                    .iter()
-                    .map(|(id, data)| (data.fingerprint(), *id))
-                    .collect()
-            };
+        // Snapshot before — the fp→ID lists are flattened to one ID per
+        // fingerprint (first entry wins); collisions make the diff
+        // approximate for those fingerprints by design.
+        let before: HashMap<DeviceFingerprint, DeviceId> = self
+            .fingerprint_index
+            .iter()
+            .filter_map(|(fp, ids)| ids.first().map(|id| (fp.clone(), *id)))
+            .collect();
 
         // Fetch fresh list.
         let list_payload = self
@@ -314,11 +332,11 @@ impl Client {
         // wire-level fetch as `get_controller_data`.
         let mut new_cache: HashMap<DeviceId, ControllerData> =
             HashMap::with_capacity(list.device_ids.len());
-        let mut new_index: HashMap<DeviceFingerprint, DeviceId> =
+        let mut new_index: HashMap<DeviceFingerprint, Vec<DeviceId>> =
             HashMap::with_capacity(list.device_ids.len());
         for &id in &list.device_ids {
             let data = self.fetch_controller_data(id).await?;
-            new_index.insert(data.fingerprint(), id);
+            new_index.entry(data.fingerprint()).or_default().push(id);
             new_cache.insert(id, data);
         }
 
@@ -326,6 +344,7 @@ impl Client {
         self.device_ids = list.device_ids;
         self.cache = new_cache;
         self.fingerprint_index = new_index;
+        self.stale.clear();
 
         // Diff.
         let after: HashMap<DeviceFingerprint, DeviceId> = self

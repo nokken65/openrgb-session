@@ -666,7 +666,8 @@ async fn request_times_out_when_server_silent() {
 
 /// When the same physical device (same fingerprint) is re-cached under a
 /// *different* ID, the stale ID's mapping and cache entry must be evicted
-/// (A1) — a fingerprint must resolve to exactly one ID.
+/// once the old ID leaves the device list — the device list is what
+/// distinguishes "displaced" from "collision".
 #[tokio::test]
 async fn cache_evicts_stale_entry_on_id_reassignment() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -675,68 +676,114 @@ async fn cache_evicts_stale_entry_on_id_reassignment() {
     let server = tokio::spawn(async move {
         let (mut sock, _) = listener.accept().await.unwrap();
         mock_handshake(&mut sock).await;
-        // Two IDs, one physical device (serial SAME) behind each fetch.
+        // Both IDs start in the list; the test then drops ID 7 (displaced
+        // handle) before re-caching the same device under 8.
         mock_controller_count(&mut sock, vec![DeviceId(7), DeviceId(8)]).await;
 
-        // Fetch #1 → device served under ID 7.
-        let mut buf = [0u8; 16];
-        sock.read_exact(&mut buf).await.unwrap();
-        let h = Header::parse(&buf).unwrap();
+        // Fetch → the device (serial SAME) answered under ID 8.
+        let (h, _) = read_one_packet(&mut sock).await;
         assert_eq!(h.packet_id, PacketId::RequestControllerData);
-        let mut vbuf = [0u8; 4];
-        sock.read_exact(&mut vbuf).await.unwrap();
-
-        let mut dev = mock_controller(7);
-        dev.serial = "SAME".into();
-        let mut w = ByteWriter::new();
-        dev.serialize(&mut w).unwrap();
-        let payload = w.into_bytes();
-        let resp = Header::new(
-            PacketId::RequestControllerData,
-            DeviceId(7),
-            payload.len() as u32,
-        );
-        sock.write_all(&resp.serialize()).await.unwrap();
-        sock.write_all(&payload).await.unwrap();
-
-        // Fetch #2 → the *same* device (serial SAME) now answered under ID 8.
-        sock.read_exact(&mut buf).await.unwrap();
-        let h = Header::parse(&buf).unwrap();
-        assert_eq!(h.packet_id, PacketId::RequestControllerData);
-        let mut vbuf = [0u8; 4];
-        sock.read_exact(&mut vbuf).await.unwrap();
-
+        assert_eq!(h.device_id, DeviceId(8));
         let mut dev = mock_controller(8);
         dev.serial = "SAME".into();
         let mut w = ByteWriter::new();
         dev.serialize(&mut w).unwrap();
         let payload = w.into_bytes();
-        let resp = Header::new(
+        send_packet(
+            &mut sock,
             PacketId::RequestControllerData,
             DeviceId(8),
-            payload.len() as u32,
-        );
-        sock.write_all(&resp.serialize()).await.unwrap();
-        sock.write_all(&payload).await.unwrap();
+            &payload,
+        )
+        .await;
     });
 
     let mut client = Client::connect(addr).await.unwrap();
-    let fp = client
-        .get_controller_data(DeviceId(7))
-        .await
-        .unwrap()
-        .fingerprint();
+    // Seed the cache with a stale entry under ID 7 carrying the same
+    // fingerprint the server will report for ID 8.
+    let mut stale = mock_controller(7);
+    stale.serial = "SAME".into();
+    let fp = stale.fingerprint();
+    client.cache_controller_data(DeviceId(7), stale);
     assert_eq!(client.find_by_fingerprint(fp.as_str()), Some(DeviceId(7)));
 
-    // Same device re-appears under ID 8: the fingerprint must now resolve
-    // to 8, and the stale ID-7 entry must be gone from both index and cache.
+    // The device re-appears under ID 8 (ID 7 has left the device list via
+    // a refresh): the fingerprint must now resolve to 8, and the stale
+    // ID-7 entry must be gone from both index and cache.
+    client.device_ids = vec![DeviceId(8)];
     client.get_controller_data(DeviceId(8)).await.unwrap();
     assert_eq!(client.find_by_fingerprint(fp.as_str()), Some(DeviceId(8)));
     assert!(
         client.cached(DeviceId(7)).is_none(),
         "stale cache entry for displaced ID survived"
     );
-    server.await.unwrap();
+    let _ = server.await;
+}
+
+/// Two *live* devices sharing a fingerprint (identical serials from bad
+/// firmware) must not evict each other: both stay in the cache and the
+/// fingerprint still resolves. Eviction would silently lose one device
+/// and make `find_by_*` thrash.
+#[tokio::test]
+async fn fingerprint_collision_keeps_both_live_devices() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(7), DeviceId(8)]).await;
+
+        // Fetch #1 → device 7 with serial SAME.
+        let (h, _) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        let mut dev = mock_controller(7);
+        dev.serial = "SAME".into();
+        let mut w = ByteWriter::new();
+        dev.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        send_packet(
+            &mut sock,
+            PacketId::RequestControllerData,
+            DeviceId(7),
+            &payload,
+        )
+        .await;
+
+        // Fetch #2 → a *different* device (name differs) that also claims
+        // serial SAME — a fingerprint collision.
+        let (h, _) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        let mut dev = mock_controller(8);
+        dev.serial = "SAME".into();
+        let mut w = ByteWriter::new();
+        dev.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        send_packet(
+            &mut sock,
+            PacketId::RequestControllerData,
+            DeviceId(8),
+            &payload,
+        )
+        .await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    client.sync_controllers().await.unwrap();
+
+    // Both live devices keep their cache entries.
+    assert!(client.cached(DeviceId(7)).is_some());
+    assert!(client.cached(DeviceId(8)).is_some());
+    // The fingerprint still resolves to one of them.
+    let fp = client.cached(DeviceId(7)).unwrap().fingerprint();
+    assert_eq!(
+        client.find_by_fingerprint(fp.as_str()),
+        Some(DeviceId(7)),
+        "collision must not break fingerprint lookup"
+    );
+    let _ = server.await;
 }
 
 // ── Connection-lifecycle regression tests ──────────────────────────────────

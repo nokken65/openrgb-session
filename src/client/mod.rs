@@ -137,7 +137,12 @@ pub struct Client {
     client_name: String,
     device_ids: Vec<DeviceId>,
     cache: HashMap<DeviceId, ControllerData>,
-    fingerprint_index: HashMap<DeviceFingerprint, DeviceId>,
+    /// Fingerprint → IDs mapping. Normally one ID per fingerprint, but
+    /// two physical devices can share a fingerprint (e.g. identical
+    /// serials from bad manufacturer firmware), so the value is a list —
+    /// dropping colliding entries would silently lose devices and make
+    /// `find_by_*` thrash. See [`cache_controller_data`](devices::Client::cache_controller_data).
+    fingerprint_index: HashMap<DeviceFingerprint, Vec<DeviceId>>,
     /// Controllers whose cached descriptor's LED *layout* is known to be
     /// stale (e.g. after [`resize_zone`](Client::resize_zone) changed the
     /// zone geometry). The flat `leds`/`colors`/`led_display_names` vectors
