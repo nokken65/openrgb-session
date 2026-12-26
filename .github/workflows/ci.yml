@@ -10,22 +10,27 @@ env:
 
 jobs:
   test:
-    name: Test (${{ matrix.rust }})
+    name: Test (${{ matrix.rust }} on ${{ matrix.target }})
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        # MSRV (pinned by thiserror 2) plus stable.
         rust: ["1.81", stable]
+        target: [x86_64-unknown-linux-gnu, i686-unknown-linux-gnu]
+        exclude:
+          # MSRV check on 32-bit is optional; focus on 64-bit for MSRV.
+          - rust: "1.81"
+            target: i686-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ matrix.rust }}
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: cargo test (all features)
-        run: cargo test --all-features --all-targets -- --skip live
+        run: cargo test --target ${{ matrix.target }} --all-features --all-targets -- --skip live
       - name: cargo test (no default features)
-        run: cargo test --no-default-features --all-targets -- --skip live
+        run: cargo test --target ${{ matrix.target }} --no-default-features --all-targets -- --skip live
       - name: cargo test (doc)
         run: RUSTDOCFLAGS="-D warnings" cargo test --all-features --doc
 
@@ -52,6 +57,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
+      # rec 4: non-blocking report of usize→u32 truncation warnings.
+      # Future work: fix each with try_from or add justified #[allow].
+      - name: cast_possible_truncation report (non-blocking)
+        run: |
+          cargo clippy --all-targets --all-features 2>&1 \
+            | grep "cast_possible_truncation" \
+            | wc -l \
+            | xargs -I{} echo "cast_possible_truncation warnings: {}"
+        continue-on-error: true
 
   fmt:
     name: Format
