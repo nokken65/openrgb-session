@@ -15,9 +15,13 @@ impl Client {
     /// Hidden controllers stay addressable by `DeviceId` but are filtered
     /// out of OpenRGB GUI. Sets/clears [`controller_flag::HIDDEN`].
     ///
-    /// Optimistically updates the cache; the server also sends a
-    /// `SignalUpdate` with reason [`HIDDEN`](crate::signal_reason::HIDDEN)
-    /// or [`UNHIDDEN`](crate::signal_reason::UNHIDDEN).
+    /// Optimistically updates the cache; the server confirms with a
+    /// `SignalUpdate` (reason [`HIDDEN`](crate::signal_reason::HIDDEN) /
+    /// [`UNHIDDEN`](crate::signal_reason::UNHIDDEN)) that event-polling
+    /// applies to the cache automatically. If the server instead rejects
+    /// the packet, the `Ack` handler drops the optimistic cache entry —
+    /// see the "Controller-data caching" section of the [`Client`](super::Client)
+    /// module docs.
     pub async fn set_hidden(&mut self, id: DeviceId, hidden: bool) -> Result<(), Error> {
         // Auto-fetch like the other config methods so the optimistic cache
         // update below always has something to update.
@@ -159,6 +163,13 @@ impl Client {
     /// Requires `zone_flag::MANUALLY_CONFIGURABLE_SIZE` (or
     /// `MANUALLY_CONFIGURABLE_SIZE_EFFECTS_ONLY`) on the zone. The controller
     /// is fetched into cache on demand if not present.
+    ///
+    /// Updates the zone descriptor optimistically and **invalidates** the
+    /// controller-level `leds`/`colors` layout (the wire protocol gives no
+    /// way to know how the resize redistributes LEDs across zones). The
+    /// server's `SignalUpdate` confirms the new geometry and is applied to
+    /// the cache automatically by event polling; until then, re-fetch with
+    /// [`get_controller_data`](super::Client::get_controller_data).
     ///
     /// # Errors
     ///

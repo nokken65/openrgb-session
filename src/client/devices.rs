@@ -84,7 +84,7 @@ impl Client {
     /// device's data readable under an old ID — exactly the staleness
     /// `refresh_device_ids` clears for, reachable when the ID *set* is
     /// unchanged but a device was replaced in place.
-    fn cache_controller_data(&mut self, id: DeviceId, data: ControllerData) {
+    pub(crate) fn cache_controller_data(&mut self, id: DeviceId, data: ControllerData) {
         let fp = data.fingerprint();
         if let Some(&old_id) = self.fingerprint_index.get(&fp) {
             if old_id != id {
@@ -94,6 +94,21 @@ impl Client {
         }
         self.fingerprint_index.insert(fp, id);
         self.cache.insert(id, data);
+    }
+
+    /// Remove a controller's cache and fingerprint entries.
+    ///
+    /// Used when the server rejects a packet ([`Event::Ack`] with a
+    /// non-OK status): the optimistic cache update made when the packet
+    /// was sent is unconfirmed, so it is dropped rather than kept.
+    /// The consumer re-fetches with [`get_controller_data`](Self::get_controller_data).
+    pub(crate) fn drop_cache_entry(&mut self, id: DeviceId) {
+        if let Some(data) = self.cache.remove(&id) {
+            let fp = data.fingerprint();
+            if self.fingerprint_index.get(&fp) == Some(&id) {
+                self.fingerprint_index.remove(&fp);
+            }
+        }
     }
 
     /// Fetch and cache data for every device in `device_ids()`.

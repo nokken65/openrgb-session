@@ -890,3 +890,177 @@ async fn profile_about_to_load_ack_echoes_device_id() {
     // the reader auto-ACKed the ProfileAboutToLoad.
     server.await.unwrap();
 }
+
+// ── Phase 2 regression tests (A2: unified cache policy) ─────────────────────
+
+/// A2: a `SignalUpdate` carrying a full `ControllerData` (reason != UPDATELEDS)
+/// must be applied to the cache automatically as events are consumed, and
+/// signals for unknown devices must not create cache entries.
+#[tokio::test]
+async fn signal_update_applies_to_cache() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(7), DeviceId(9)]).await;
+
+        // Serve the client's RequestControllerData(7) so it populates the
+        // cache before the pushes below arrive.
+        let (h, _) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        assert_eq!(h.device_id, DeviceId(7));
+        let data = mock_controller(7);
+        let mut w = ByteWriter::new();
+        data.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        send_packet(
+            &mut sock,
+            PacketId::RequestControllerData,
+            DeviceId(7),
+            &payload,
+        )
+        .await;
+
+        // The server pushes a full-descriptor SignalUpdate for device 7
+        // (renamed) and one for an unknown device 99.
+        let mut renamed = mock_controller(7);
+        renamed.name = "Renamed 7".into();
+        let mut w = ByteWriter::new();
+        renamed.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        let mut su = Vec::with_capacity(4 + payload.len());
+        su.extend_from_slice(&crate::events::signal_reason::CONFIGUREDEVICE.to_le_bytes());
+        su.extend_from_slice(&payload);
+        send_packet(&mut sock, PacketId::SignalUpdate, DeviceId(7), &su).await;
+
+        let mut unknown = mock_controller(99);
+        unknown.name = "Ghost".into();
+        let mut w = ByteWriter::new();
+        unknown.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        let mut su = Vec::with_capacity(4 + payload.len());
+        su.extend_from_slice(&crate::events::signal_reason::CONFIGUREDEVICE.to_le_bytes());
+        su.extend_from_slice(&payload);
+        send_packet(&mut sock, PacketId::SignalUpdate, DeviceId(99), &su).await;
+
+        // Keep the socket alive until the client observes both events.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    client
+        .conn
+        .set_timeout(std::time::Duration::from_millis(500));
+    // Fetch on the client side *after* the pushes are already queued —
+    // the pushes were written before any request existed, so no ordering
+    // dependency with the server's reads is needed.
+    client.get_controller_data(DeviceId(7)).await.unwrap();
+    assert_eq!(client.cached(DeviceId(7)).unwrap().name, "Mock 7");
+
+    // Consume events; the cache update happens automatically.
+    let ev = client.next_event().await.unwrap();
+    assert!(matches!(
+        ev,
+        Event::SignalUpdate {
+            device_id: DeviceId(7),
+            ..
+        }
+    ));
+    assert_eq!(
+        client.cached(DeviceId(7)).unwrap().name,
+        "Renamed 7",
+        "SignalUpdate payload was not applied to the cache"
+    );
+
+    let ev = client.next_event().await.unwrap();
+    assert!(matches!(
+        ev,
+        Event::SignalUpdate {
+            device_id: DeviceId(99),
+            ..
+        }
+    ));
+    assert!(
+        client.cached(DeviceId(99)).is_none(),
+        "SignalUpdate for an unknown device must not create a cache entry"
+    );
+    let _ = server.await;
+}
+
+/// A2: an error `Ack` after an optimistic config write must drop the
+/// optimistically-updated cache entry instead of leaving unconfirmed
+/// state behind; `next_event` applies it automatically.
+#[tokio::test]
+async fn error_ack_rolls_back_cache() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(7)]).await;
+
+        // Serve RequestControllerData(7).
+        let (h, _) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        assert_eq!(h.device_id, DeviceId(7));
+        let data = mock_controller(7);
+        let mut w = ByteWriter::new();
+        data.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        send_packet(
+            &mut sock,
+            PacketId::RequestControllerData,
+            DeviceId(7),
+            &payload,
+        )
+        .await;
+
+        // Read the SetHidden(7, true) the client sends.
+        let (h, _) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::SetHidden);
+        assert_eq!(h.device_id, DeviceId(7));
+
+        // Reject it: Ack with status 3 (ErrorNotAllowed).
+        let mut ack_payload = [0u8; 8];
+        ack_payload[0..4].copy_from_slice(&PacketId::SetHidden.as_raw().to_le_bytes());
+        ack_payload[4..8].copy_from_slice(&3u32.to_le_bytes());
+        send_packet(&mut sock, PacketId::Ack, DeviceId(7), &ack_payload).await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    client
+        .conn
+        .set_timeout(std::time::Duration::from_millis(500));
+
+    // Optimistic write: cache gets the HIDDEN flag immediately.
+    client.set_hidden(DeviceId(7), true).await.unwrap();
+    assert_ne!(
+        client.cached(DeviceId(7)).unwrap().flags & crate::consts::controller_flag::HIDDEN,
+        0,
+        "set_hidden must update the cache optimistically"
+    );
+
+    // The server rejects it; consuming the Ack event must drop the entry.
+    let ev = client.next_event().await.unwrap();
+    match ev {
+        Event::Ack {
+            status,
+            acked_packet_id,
+            ..
+        } => {
+            assert_eq!(status, crate::events::AckStatus::ErrorNotAllowed);
+            assert_eq!(acked_packet_id, PacketId::SetHidden.as_raw());
+        }
+        other => panic!("expected Ack, got {other:?}"),
+    }
+    assert!(
+        client.cached(DeviceId(7)).is_none(),
+        "error Ack must drop the unconfirmed optimistic cache entry"
+    );
+    let _ = server.await;
+}

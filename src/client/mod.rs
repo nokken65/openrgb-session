@@ -21,6 +21,36 @@
 //! # }
 //! ```
 //!
+//! # Controller-data caching
+//!
+//! `Client` keeps a cache of [`ControllerData`] keyed by [`DeviceId`],
+//! populated and kept fresh through a single documented policy:
+//!
+//! - [`get_controller_data`](Client::get_controller_data) and
+//!   [`sync_controllers`](Client::sync_controllers) fill the cache from
+//!   server responses.
+//! - Config methods ([`set_hidden`](Client::set_hidden),
+//!   [`configure_device`](Client::configure_device), zone config, …)
+//!   update the cache **optimistically** right after the packet is
+//!   accepted for sending; the server's confirmation is the `SignalUpdate`
+//!   it broadcasts in response.
+//! - The server broadcasts a [`Event::SignalUpdate`] for every state
+//!   change (including changes made by other clients or by the OpenRGB
+//!   GUI). Events carrying a full descriptor (`reason != UPDATELEDS`)
+//!   are applied to the cache **automatically** as they arrive (via
+//!   [`poll_events`](Client::poll_events) /
+//!   [`next_event`](Client::next_event) /
+//!   [`next_event_timeout`](Client::next_event_timeout)), so the cache
+//!   converges to the server's view without consumer action.
+//!   `UPDATELEDS` carries only colors, not a descriptor, so it leaves
+//!   the cache untouched — cached descriptors describe geometry and
+//!   mode, not live LED colors.
+//! - [`Error::Timeout`] or a failed-send error leaves the cache
+//!   untouched — the write never landed. A non-OK [`Event::Ack`] drops
+//!   the optimistically-updated cache entry entirely: the cache never
+//!   fabricates server state, and the consumer re-fetches with
+//!   [`get_controller_data`](Client::get_controller_data) to resync.
+//!
 //! # Module layout
 //!
 //! The public surface is a single [`Client`] type, but its ~60 methods are
@@ -197,7 +227,11 @@ impl Client {
     /// background task and queue up here whether or not a request is in
     /// flight. This drains them.
     pub fn poll_events(&mut self) -> Vec<Event> {
-        self.conn.drain_events()
+        let events = self.conn.drain_events();
+        for event in &events {
+            self.apply_server_state(event);
+        }
+        events
     }
 
     /// Wait for the next event.
@@ -207,12 +241,14 @@ impl Client {
     /// a `SignalUpdate` that arrives during a `request` is queued and
     /// returned here.
     pub async fn next_event(&mut self) -> Result<Event, Error> {
-        self.conn.recv().await.ok_or_else(|| {
+        let event = self.conn.recv().await.ok_or_else(|| {
             Error::Io(std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
                 "connection closed",
             ))
-        })
+        })?;
+        self.apply_server_state(&event);
+        Ok(event)
     }
 
     /// Wait for the next event, or return `Ok(None)` after `timeout`.
@@ -221,7 +257,66 @@ impl Client {
     /// Otherwise blocks for up to `timeout`, then returns `Ok(None)` if
     /// no packet arrived. The timeout applies to this call only.
     pub async fn next_event_timeout(&mut self, timeout: Duration) -> Result<Option<Event>, Error> {
-        self.conn.recv_timeout(timeout).await
+        let event = self.conn.recv_timeout(timeout).await?;
+        if let Some(event) = &event {
+            self.apply_server_state(event);
+        }
+        Ok(event)
+    }
+
+    /// Reconcile the cache with a server push packet.
+    ///
+    /// Called automatically by [`poll_events`](Self::poll_events),
+    /// [`next_event`](Self::next_event), and
+    /// [`next_event_timeout`](Self::next_event_timeout) — consumers
+    /// normally never call it directly.
+    ///
+    /// - `SignalUpdate` with `reason != UPDATELEDS` carries a full
+    ///   [`ControllerData`]: it is applied via
+    ///   [`cache_controller_data`](Self::cache_controller_data) when the
+    ///   device is known (its ID appears in [`device_ids`](Self::device_ids))
+    ///   — an unknown ID is ignored rather than cached, since it may be a
+    ///   stale or spoofed packet. An unparseable payload is logged and
+    ///   skipped: one bad push must not poison the event stream.
+    /// - `Ack` with a non-OK status means a config write was rejected:
+    ///   the optimistic cache entry for that device is **dropped** (the
+    ///   cache never fabricates server state). `Ack::Ok` and `UPDATELEDS`
+    ///   (colors only — the cached descriptor doesn't store LED colors)
+    ///   leave the cache untouched.
+    fn apply_server_state(&mut self, event: &Event) {
+        match event {
+            Event::SignalUpdate {
+                device_id,
+                reason,
+                payload,
+            } => {
+                if *reason == crate::events::signal_reason::UPDATELEDS {
+                    return;
+                }
+                if !self.device_ids.contains(device_id) {
+                    log::debug!("ignoring SignalUpdate for unknown device {device_id:?}");
+                    return;
+                }
+                let mut r = crate::protocol::ByteReader::new(payload);
+                match ControllerData::parse_body(&mut r) {
+                    Ok(data) => self.cache_controller_data(*device_id, data),
+                    Err(e) => {
+                        log::warn!("unparseable SignalUpdate payload for {device_id:?}: {e}");
+                    }
+                }
+            }
+            Event::Ack {
+                device_id,
+                acked_packet_id,
+                status,
+            } if *status != crate::events::AckStatus::Ok => {
+                log::warn!(
+                    "server rejected packet {acked_packet_id:#x} for {device_id:?}: {status:?}; dropping optimistic cache entry"
+                );
+                self.drop_cache_entry(*device_id);
+            }
+            _ => {}
+        }
     }
 
     // ── Reconnect ───────────────────────────────────────────────────────
