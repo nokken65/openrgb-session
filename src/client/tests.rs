@@ -492,6 +492,10 @@ async fn resize_zone_sends_packet() {
 
         let mut data = mock_controller(7);
         data.zones[0].flags = crate::consts::zone_flag::MANUALLY_CONFIGURABLE_SIZE;
+        // M-7: widen the resizable bounds so the client-side validation
+        // accepts the resize to 47 LEDs.
+        data.zones[0].leds_min = 1;
+        data.zones[0].leds_max = 64;
         let mut w = ByteWriter::new();
         data.serialize(&mut w).unwrap();
         let payload = w.into_bytes();
@@ -1194,6 +1198,10 @@ async fn set_all_leds_after_resize_refetches() {
         assert_eq!(h.packet_id, PacketId::RequestControllerData);
         let mut data = mock_controller(7);
         data.zones[0].flags = crate::consts::zone_flag::MANUALLY_CONFIGURABLE_SIZE;
+        // M-7: widen the resizable bounds so the client-side validation
+        // accepts the resize to 5 LEDs.
+        data.zones[0].leds_min = 1;
+        data.zones[0].leds_max = 64;
         let mut w = ByteWriter::new();
         data.serialize(&mut w).unwrap();
         let payload = w.into_bytes();
@@ -1617,6 +1625,91 @@ async fn reordered_device_list_keeps_cache() {
     assert!(
         client.cached(DeviceId(1)).is_some() && client.cached(DeviceId(2)).is_some(),
         "reordered list must not clear the cache"
+    );
+    let _ = server.await;
+}
+
+/// Audit M-7 regression: resize_zone must reject a new_size outside the
+/// zone's leds_min..=leds_max bounds client-side, before anything hits the
+/// wire. Fails without the M-7 validation (packet would be sent).
+#[tokio::test]
+async fn resize_zone_rejects_out_of_range_size() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(7)]).await;
+
+        // Auto-fetch by resize_zone: zone with leds_min=1, leds_max=3.
+        let (h, _) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        let mut data = mock_controller(7);
+        data.zones[0].flags = crate::consts::zone_flag::MANUALLY_CONFIGURABLE_SIZE;
+        let mut w = ByteWriter::new();
+        data.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        send_packet(
+            &mut sock,
+            PacketId::RequestControllerData,
+            DeviceId(7),
+            &payload,
+        )
+        .await;
+
+        // No ResizeZone packet may follow — the client must reject locally.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    let err = client.resize_zone(DeviceId(7), 0, 99).await.unwrap_err();
+    assert!(
+        matches!(err, Error::Protocol(ProtocolError::OutOfRange { .. })),
+        "expected OutOfRange, got {err:?}"
+    );
+    let _ = server.await;
+}
+
+/// Audit M-7 regression: set_led must reject an out-of-range LED index
+/// client-side. The mock controller has 3 LEDs; index 42 must fail with
+/// OutOfRange without touching the wire.
+#[tokio::test]
+async fn set_led_rejects_out_of_range_index() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(7)]).await;
+
+        let (h, _) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        let data = mock_controller(7);
+        let mut w = ByteWriter::new();
+        data.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        send_packet(
+            &mut sock,
+            PacketId::RequestControllerData,
+            DeviceId(7),
+            &payload,
+        )
+        .await;
+
+        // No UpdateSingleLed packet may follow.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    let err = client
+        .set_led(DeviceId(7), 42, Color::new(1, 2, 3))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Protocol(ProtocolError::OutOfRange { .. })),
+        "expected OutOfRange, got {err:?}"
     );
     let _ = server.await;
 }

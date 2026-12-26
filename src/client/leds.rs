@@ -1,6 +1,6 @@
 //! LED-update methods on [`Client`](super::Client).
 
-use crate::error::Error;
+use crate::error::{Error, ProtocolError};
 use crate::protocol::packets::{UpdateLeds, UpdateSingleLed, UpdateZoneLeds};
 use crate::protocol::{ByteWriter, Color, DeviceId, Header, PacketId};
 
@@ -47,7 +47,31 @@ impl Client {
     /// Smallest LED packet (16-byte header + 8-byte payload), but the
     /// server processes it one at a time — for many LEDs, prefer
     /// [`set_leds`](Self::set_leds).
+    /// Update a single LED by its index in the controller's LED array.
+    ///
+    /// Smallest LED packet (16-byte header + 8-byte payload), but the
+    /// server processes it one at a time — for many LEDs, prefer
+    /// [`set_leds`](Self::set_leds).
+    ///
+    /// # Validation
+    ///
+    /// M-7: validates `led_idx` against the cached LED count before sending.
+    /// If the cache is missing or stale, fetches first. Out-of-range indices
+    /// are rejected with [`ProtocolError::OutOfRange`] rather than sent to
+    /// the server, which may misinterpret or crash on invalid indices.
     pub async fn set_led(&mut self, id: DeviceId, led_idx: u32, color: Color) -> Result<(), Error> {
+        if !self.cache.contains_key(&id) || self.is_stale(id) {
+            self.get_controller_data(id).await?;
+        }
+        let count = self.cache[&id].leds.len();
+        if led_idx >= count as u32 {
+            return Err(Error::Protocol(ProtocolError::OutOfRange {
+                field: "led_idx",
+                value: led_idx,
+                min: 0,
+                max: (count as u32).saturating_sub(1),
+            }));
+        }
         let mut w = ByteWriter::new();
         UpdateSingleLed::serialize(led_idx, color, &mut w);
         let payload = w.into_bytes();

@@ -176,13 +176,21 @@ impl Client {
     /// Returns [`ProtocolError::NegativeValue`] if `zone_idx` or `new_size`
     /// is negative — the wire format carries signed 32-bit ints, matching
     /// the C++ `ResizeZone(int, int)` API.
+    /// Resize a zone's LED count.
+    ///
+    /// # Validation
+    ///
+    /// M-7: validates `new_size` against the zone's `leds_min..=leds_max`
+    /// bounds from the cached descriptor before serializing. If the cache is
+    /// missing or stale, fetches first. Out-of-range sizes are rejected with
+    /// [`ProtocolError::OutOfRange`] rather than sent to the server.
     pub async fn resize_zone(
         &mut self,
         id: DeviceId,
         zone_idx: i32,
         new_size: i32,
     ) -> Result<(), Error> {
-        if !self.cache.contains_key(&id) {
+        if !self.cache.contains_key(&id) || self.is_stale(id) {
             self.get_controller_data(id).await?;
         }
         let flags = self.zone_flags(id, zone_idx)?;
@@ -192,6 +200,22 @@ impl Client {
             return Err(Error::Protocol(ProtocolError::FeatureNotSupported(
                 "zone_flag::MANUALLY_CONFIGURABLE_SIZE",
             )));
+        }
+
+        // M-7: bounds-check against cached geometry.
+        if let Ok(idx) = usize::try_from(zone_idx) {
+            if let Some(zone) = self.cache.get(&id).and_then(|c| c.zones.get(idx)) {
+                let min = i32::try_from(zone.leds_min).unwrap_or(i32::MIN);
+                let max = i32::try_from(zone.leds_max).unwrap_or(i32::MAX);
+                if new_size < min || new_size > max {
+                    return Err(Error::Protocol(ProtocolError::OutOfRange {
+                        field: "zone size",
+                        value: new_size.unsigned_abs(),
+                        min: min.unsigned_abs(),
+                        max: max.unsigned_abs(),
+                    }));
+                }
+            }
         }
 
         let mut w = ByteWriter::new();
