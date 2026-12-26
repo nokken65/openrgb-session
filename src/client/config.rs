@@ -240,7 +240,7 @@ impl Client {
         }
 
         let mut w = ByteWriter::new();
-        configure_zone::serialize_clear_segments(zone_idx, &mut w);
+        configure_zone::serialize_clear_segments(zone_idx, &mut w)?;
         let payload = w.into_bytes();
         let header = Header::new(PacketId::ClearSegments, id, payload.len() as u32);
         self.conn.send(&header, &payload).await?;

@@ -631,10 +631,37 @@ async fn dispatch(
                 if let Some(tx) = slot.tx.take() {
                     table.remove(&ack_key);
                     let result = match status {
-                        AckStatus::Ok => {
-                            // An OK ack with no response packet: treat as
-                            // done with an empty payload.
+                        // Fire-and-forget packets (UpdateLeds, SetHidden,
+                        // …) legitimately answer with a bare OK Ack and
+                        // empty payload. For those, an OK Ack *is* the
+                        // completion.
+                        AckStatus::Ok
+                            if matches!(
+                                acked_id,
+                                PacketId::UpdateLeds
+                                    | PacketId::UpdateZoneLeds
+                                    | PacketId::UpdateSingleLed
+                                    | PacketId::SetHidden
+                                    | PacketId::SetCustomMode
+                                    | PacketId::SaveMode
+                                    | PacketId::ConfigureDevice
+                                    | PacketId::SetDeviceSpecificConfiguration
+                                    | PacketId::SetDeviceSpecificZoneConfiguration
+                                    | PacketId::ResizeZone
+                                    | PacketId::ClearSegments
+                                    | PacketId::AddSegment
+                                    | PacketId::ConfigureZone
+                            ) =>
+                        {
                             Ok(Vec::new())
+                        }
+                        // Any *data* request (RequestControllerData,
+                        // RequestControllerCount, …) answered with a bare
+                        // OK Ack means the data never arrived — failing
+                        // loudly beats handing the caller an empty payload
+                        // it would misparse.
+                        AckStatus::Ok => {
+                            Err(Error::Protocol(ProtocolError::EmptyAckForDataRequest))
                         }
                         other => Err(Error::ServerRejected(other)),
                     };

@@ -108,22 +108,6 @@ pub enum ProtocolError {
     #[error("invalid data_size: {0} (must be >= 4)")]
     InvalidDataSize(u32),
 
-    /// Server replied with a packet ID we weren't expecting for this request.
-    #[error("unexpected packet id: expected {expected:#x}, got {got:#x}")]
-    UnexpectedPacketId {
-        /// Packet ID we asked for.
-        expected: u32,
-        /// Packet ID the server replied with.
-        got: u32,
-    },
-
-    /// Received a packet while waiting for an event, but it wasn't an event.
-    #[error("received packet id {got} while waiting for an event")]
-    NotAnEvent {
-        /// Raw packet ID of the packet that wasn't an event.
-        got: u32,
-    },
-
     /// More items than the wire format's counter field can represent.
     ///
     /// Guards against silent truncation: a `u16` counter wrapping to a
@@ -178,6 +162,18 @@ pub enum ProtocolError {
     /// first.
     #[error("controller {0:?} is not in the cache — call get_controller_data first")]
     NotCached(DeviceId),
+
+    /// A request expected a data response, but the server answered with an
+    /// OK Ack and no payload — the data never arrived.
+    #[error("server acknowledged the request with OK but sent no data")]
+    EmptyAckForDataRequest,
+
+    /// A string destined for the wire contains an internal NUL byte.
+    ///
+    /// The v6 wire format is null-terminated, so an embedded NUL would
+    /// truncate the string server-side (or desynchronize framing).
+    #[error("string contains a null byte")]
+    StringContainsNul,
 
     /// Negative zone index where the wire format carries an unsigned one.
     #[error("invalid zone index {0}: must be >= 0 for this packet")]

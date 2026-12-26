@@ -97,10 +97,30 @@ impl ModeData {
         let direction = r.read_u32()?;
         let color_mode = ColorMode::from_raw(r.read_u32()?);
         let num_colors = r.read_u16()? as usize;
-        let mut colors = Vec::with_capacity(num_colors);
+        let mut colors = Vec::with_capacity(num_colors.min(r.remaining() / 4));
         for _ in 0..num_colors {
             colors.push(r.read_u32_color()?);
         }
+
+        // A descriptor from broken firmware can arrive with inverted
+        // min/max ranges. `serialize` would then reject the mode it just
+        // parsed, so it can't be sent back — normalize at parse time
+        // instead (swap and log) so a round-trip stays possible.
+        let (speed_min, speed_max) = if speed_min > speed_max {
+            log::warn!("ModeData {:?}: speed_min > speed_max, swapping", name);
+            (speed_max, speed_min)
+        } else {
+            (speed_min, speed_max)
+        };
+        let (brightness_min, brightness_max) = if brightness_min > brightness_max {
+            log::warn!(
+                "ModeData {:?}: brightness_min > brightness_max, swapping",
+                name
+            );
+            (brightness_max, brightness_min)
+        } else {
+            (brightness_min, brightness_max)
+        };
 
         Ok(Self {
             name,

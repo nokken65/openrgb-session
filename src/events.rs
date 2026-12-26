@@ -173,9 +173,9 @@ pub enum Event {
     /// A response packet that matched no in-flight request and isn't an
     /// event — typically a late reply to a request that already timed out.
     ///
-    /// Surfaced instead of failing the request/event loop with
-    /// `NotAnEvent`, so one stray packet can't kill a long-running
-    /// consumer. Inspect `packet_id`/`payload` if you care to correlate it.
+    /// Surfaced instead of failing the request/event loop, so one stray
+    /// packet can't kill a long-running consumer. Inspect `packet_id`/
+    /// `payload` if you care to correlate it.
     UnknownResponse {
         /// Device the packet was addressed to.
         device_id: DeviceId,
@@ -219,9 +219,15 @@ impl Event {
         }
         let mut r = ByteReader::new(payload);
         let count = r.read_u16().ok()? as usize;
-        let mut colors = Vec::with_capacity(count);
+        let mut colors = Vec::with_capacity(count.min(r.remaining() / 4));
         for _ in 0..count {
             colors.push(r.read_u32_color().ok()?);
+        }
+        if !r.is_empty() {
+            log::warn!(
+                "{} trailing bytes in SignalUpdate color payload",
+                r.remaining()
+            );
         }
         Some(colors)
     }
@@ -412,8 +418,19 @@ fn parse_signal_update(device_id: DeviceId, payload: &[u8]) -> Result<Event, Pro
         });
     }
     let mut r = ByteReader::new(payload);
-    let _data_size = r.read_u32()?;
+    let data_size = r.read_u32()?;
     let reason = r.read_u32()?;
+    // The declared `data_size` must match the bytes that follow; a
+    // mismatch means the server (or a middlebox) truncated or extended
+    // the packet. Not fatal — the tail is still surfaced — but logged so
+    // the desync is traceable instead of silently misparsed downstream.
+    let expected = data_size as usize;
+    let actual = payload.len() - 8;
+    if expected != actual {
+        log::warn!(
+            "SignalUpdate for {device_id:?}: data_size mismatch (declared {expected}, got {actual})"
+        );
+    }
     let data = payload[8..].to_vec();
     Ok(Event::SignalUpdate {
         device_id,

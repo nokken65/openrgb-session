@@ -24,7 +24,8 @@ pub fn parse_plugin_list(payload: &[u8]) -> Result<Vec<PluginInfo>, ProtocolErro
     let mut r = ByteReader::new(payload);
     let _data_size = r.read_u32()?;
     let count = r.read_u16()? as usize;
-    let mut plugins = Vec::with_capacity(count);
+    // Cap by remaining buffer: each entry needs >= 8 bytes of fixed fields.
+    let mut plugins = Vec::with_capacity(count.min(r.remaining() / 8));
     for _ in 0..count {
         let name = r.read_string()?;
         let description = r.read_string()?;

@@ -73,8 +73,13 @@ impl ByteWriter {
     /// Write a `u16`-length-prefixed UTF-8 string.
     ///
     /// Returns [`ProtocolError::StringTooLong`] if `s.len() + 1` exceeds
-    /// `u16::MAX`.
+    /// `u16::MAX`, or [`ProtocolError::StringContainsNul`] if `s` contains
+    /// an internal NUL — the wire format is null-terminated, so an
+    /// embedded NUL would truncate the string server-side.
     pub fn write_string(&mut self, s: &str) -> Result<(), ProtocolError> {
+        if s.contains('\0') {
+            return Err(ProtocolError::StringContainsNul);
+        }
         let len = s.len();
         let total = len + 1; // include null terminator
         let total_u16 = u16::try_from(total).map_err(|_| ProtocolError::StringTooLong {
@@ -137,7 +142,14 @@ impl ByteWriter {
     }
 
     /// Write a `u32`-length-prefixed UTF-8 string (null-terminated, length includes null).
+    ///
+    /// Rejects internal NUL bytes with
+    /// [`ProtocolError::StringContainsNul`], same as
+    /// [`write_string`](Self::write_string).
     pub fn write_string_u32(&mut self, s: &str) -> Result<(), ProtocolError> {
+        if s.contains('\0') {
+            return Err(ProtocolError::StringContainsNul);
+        }
         let len = s.len();
         let total = len + 1;
         let total_u32 = u32::try_from(total).map_err(|_| ProtocolError::StringTooLong {

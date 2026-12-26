@@ -80,6 +80,10 @@ impl ControllerData {
     /// 2. `loc:<name>|<vendor>|<location>` — if `location` is non-empty.
     /// 3. `type:<name>|<vendor>|<device_type>` — last resort.
     ///
+    /// `|` and `\` inside components are escaped (`\|`, `\\`) so component
+    /// boundaries can't be forged: `name="A|B"` and `name="A", vendor="B"`
+    /// produce different keys.
+    ///
     /// The version prefix makes it possible to tell fingerprints of
     /// different scheme generations apart; see
     /// [`FINGERPRINT_VERSION`](Self::FINGERPRINT_VERSION).
@@ -87,8 +91,8 @@ impl ControllerData {
     /// # Caveats
     ///
     /// - Two devices with the same non-empty `serial` will collide (bad
-    ///   manufacturer firmware). `resync_devices` will then see only one
-    ///   of them in the diff.
+    ///   manufacturer firmware). Both stay in the client cache, but
+    ///   `resync_devices` will then see only one of them in the diff.
     /// - `display_name` (user-renamed via `configure_device`) is **not**
     ///   used — only the base `name`. Renaming doesn't change the
     ///   fingerprint.
@@ -99,20 +103,37 @@ impl ControllerData {
         let v = Self::FINGERPRINT_VERSION;
         let serial = self.serial.trim();
         if !serial.is_empty() {
-            return DeviceFingerprint(format!("v{v}:serial:{serial}"));
+            return DeviceFingerprint(format!("v{v}:serial:{}", escape_fp(serial)));
         }
         let location = self.location.trim();
         if !location.is_empty() {
             return DeviceFingerprint(format!(
                 "v{v}:loc:{}|{}|{}",
-                self.name, self.vendor, location
+                escape_fp(&self.name),
+                escape_fp(&self.vendor),
+                escape_fp(location)
             ));
         }
         DeviceFingerprint(format!(
             "v{v}:type:{}|{}|{}",
-            self.name, self.vendor, self.device_type
+            escape_fp(&self.name),
+            escape_fp(&self.vendor),
+            self.device_type
         ))
     }
+}
+
+/// Escape the fingerprint separator characters so component boundaries
+/// can't be forged (`"A|B"` + `"C"` must not equal `"A"` + `"B|C"`).
+fn escape_fp(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c == '|' || c == '\\' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Result of [`crate::Client::resync_devices`]: what changed
@@ -218,6 +239,26 @@ mod tests {
         d.vendor = "V".into();
         d.device_type = 2;
         assert!(d.fingerprint().as_str().starts_with("v1:type:"));
+    }
+
+    #[test]
+    fn separator_in_components_cannot_be_forged() {
+        // name="A|B", vendor="C" must NOT collide with name="A", vendor="B|C".
+        let mut a = minimal_controller();
+        a.location = "L1".into();
+        a.name = "A|B".into();
+        a.vendor = "C".into();
+        let mut b = minimal_controller();
+        b.location = "L1".into();
+        b.name = "A".into();
+        b.vendor = "B|C".into();
+        assert_ne!(a.fingerprint(), b.fingerprint());
+        // Backslashes are escaped too.
+        let mut c = minimal_controller();
+        c.location = "L1".into();
+        c.name = "A\\B".into();
+        c.vendor = "C".into();
+        assert_ne!(a.fingerprint(), c.fingerprint());
     }
 
     #[test]

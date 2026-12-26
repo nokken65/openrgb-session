@@ -43,7 +43,10 @@ pub fn parse_hid_device_info(payload: &[u8]) -> Result<Vec<HidDeviceInfo>, Proto
     let mut r = ByteReader::new(payload);
     let _data_size = r.read_u32()?;
     let count = r.read_u16()? as usize;
-    let mut devices = Vec::with_capacity(count);
+    // Cap the pre-allocation by the remaining buffer: every entry needs
+    // at least 10 bytes of fixed fields, so a lying count can't force a
+    // huge allocation up front (the parse itself still fails on EOF).
+    let mut devices = Vec::with_capacity(count.min(r.remaining() / 10));
     for _ in 0..count {
         devices.push(HidDeviceInfo {
             vendor_id: r.read_u16()?,
@@ -82,7 +85,8 @@ pub fn parse_usb_device_info(payload: &[u8]) -> Result<Vec<UsbDeviceInfo>, Proto
     let mut r = ByteReader::new(payload);
     let _data_size = r.read_u32()?;
     let count = r.read_u16()? as usize;
-    let mut devices = Vec::with_capacity(count);
+    // Cap by remaining buffer: each entry needs >= 4 bytes of fixed fields.
+    let mut devices = Vec::with_capacity(count.min(r.remaining() / 4));
     for _ in 0..count {
         devices.push(UsbDeviceInfo {
             vendor_id: r.read_u16()?,
@@ -100,7 +104,8 @@ pub fn parse_serial_ports(payload: &[u8]) -> Result<Vec<String>, ProtocolError> 
     let mut r = ByteReader::new(payload);
     let _data_size = r.read_u32()?;
     let count = r.read_u16()? as usize;
-    let mut ports = Vec::with_capacity(count);
+    // Cap by remaining buffer: each string needs >= 1 byte (just the NUL).
+    let mut ports = Vec::with_capacity(count.min(r.remaining()));
     for _ in 0..count {
         ports.push(r.read_string()?);
     }
@@ -126,7 +131,8 @@ pub fn parse_usb_serial_ports(payload: &[u8]) -> Result<Vec<UsbSerialPort>, Prot
     let mut r = ByteReader::new(payload);
     let _data_size = r.read_u32()?;
     let count = r.read_u16()? as usize;
-    let mut ports = Vec::with_capacity(count);
+    // Cap by remaining buffer: each entry needs >= 4 bytes of fixed fields.
+    let mut ports = Vec::with_capacity(count.min(r.remaining() / 4));
     for _ in 0..count {
         ports.push(UsbSerialPort {
             vendor_id: r.read_u16()?,

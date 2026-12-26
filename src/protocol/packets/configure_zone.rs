@@ -46,9 +46,19 @@ pub fn serialize_resize_zone(
 
 /// Payload of `NET_PACKET_ID_RGBCONTROLLER_CLEARSEGMENTS` (1001).
 ///
-/// No `data_size` field — payload is exactly 4 bytes.
-pub fn serialize_clear_segments(zone_idx: i32, w: &mut ByteWriter) {
+/// No `data_size` field — payload is exactly 4 bytes. The zone index is
+/// signed on the wire (matching the C++ `ClearSegments(int)` API), but a
+/// negative index is rejected here like the other zone-addressed payloads.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::InvalidZoneIndex`] if `zone_idx` is negative.
+pub fn serialize_clear_segments(zone_idx: i32, w: &mut ByteWriter) -> Result<(), ProtocolError> {
+    if zone_idx < 0 {
+        return Err(ProtocolError::InvalidZoneIndex(zone_idx));
+    }
     w.write_i32(zone_idx);
+    Ok(())
 }
 
 /// Payload of `NET_PACKET_ID_RGBCONTROLLER_ADDSEGMENT` (1002).
@@ -183,7 +193,7 @@ mod tests {
     #[test]
     fn clear_segments_layout() {
         let mut w = ByteWriter::new();
-        serialize_clear_segments(5, &mut w);
+        serialize_clear_segments(5, &mut w).unwrap();
         let bytes = w.into_bytes();
         assert_eq!(bytes.len(), 4);
         assert_eq!(i32::from_le_bytes(bytes[0..4].try_into().unwrap()), 5);

@@ -1424,3 +1424,136 @@ async fn close_shuts_down_deterministically() {
     client.close().await.unwrap();
     server.await.unwrap();
 }
+
+// Protocol-hardening regression tests.
+
+/// A data request answered with a bare OK Ack (no payload) must fail with
+/// `EmptyAckForDataRequest` instead of resolving with an empty payload the
+/// caller would misparse.
+#[tokio::test]
+async fn empty_ok_ack_for_data_request_fails() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(7)]).await;
+
+        // Read RequestControllerData(7) and answer with a bare OK Ack.
+        let (h, _) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        let mut ack_payload = [0u8; 8];
+        ack_payload[0..4].copy_from_slice(&PacketId::RequestControllerData.as_raw().to_le_bytes());
+        ack_payload[4..8].copy_from_slice(&0u32.to_le_bytes()); // status OK
+        send_packet(&mut sock, PacketId::Ack, DeviceId(7), &ack_payload).await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    client
+        .conn
+        .set_timeout(std::time::Duration::from_millis(500));
+    let err = client.get_controller_data(DeviceId(7)).await.unwrap_err();
+    assert!(
+        matches!(err, Error::Protocol(ProtocolError::EmptyAckForDataRequest)),
+        "got {err:?}"
+    );
+    let _ = server.await;
+}
+
+/// Empty search needles must return `None` instead of matching everything.
+#[tokio::test]
+async fn empty_search_needles_match_nothing() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(7)]).await;
+        // Serve the cache fill.
+        let (h, _) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        let data = mock_controller(7);
+        let mut w = ByteWriter::new();
+        data.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        send_packet(
+            &mut sock,
+            PacketId::RequestControllerData,
+            DeviceId(7),
+            &payload,
+        )
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    client.get_controller_data(DeviceId(7)).await.unwrap();
+    assert_eq!(client.find_by_name_contains("").await.unwrap(), None);
+    assert_eq!(client.find_by_serial("").await.unwrap(), None);
+    let _ = server.await;
+}
+
+/// A server list that only *reorders* the same device IDs must not clear
+/// the cache (set comparison, not vector comparison).
+#[tokio::test]
+async fn reordered_device_list_keeps_cache() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(1), DeviceId(2)]).await;
+
+        // Fill the cache.
+        for id in [1u32, 2] {
+            let (h, _) = read_one_packet(&mut sock).await;
+            assert_eq!(h.packet_id, PacketId::RequestControllerData);
+            let data = mock_controller(id);
+            let mut w = ByteWriter::new();
+            data.serialize(&mut w).unwrap();
+            let payload = w.into_bytes();
+            send_packet(
+                &mut sock,
+                PacketId::RequestControllerData,
+                DeviceId(id),
+                &payload,
+            )
+            .await;
+        }
+
+        // Same devices, reordered.
+        let (h, _) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::RequestControllerCount);
+        let mut w = ByteWriter::new();
+        ControllerList {
+            device_ids: vec![DeviceId(2), DeviceId(1)],
+        }
+        .serialize(&mut w)
+        .unwrap();
+        let payload = w.into_bytes();
+        send_packet(
+            &mut sock,
+            PacketId::RequestControllerCount,
+            DeviceId(0),
+            &payload,
+        )
+        .await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    client.sync_controllers().await.unwrap();
+    client.refresh_device_ids().await.unwrap();
+    assert_eq!(client.device_ids(), &[DeviceId(2), DeviceId(1)]);
+    assert!(
+        client.cached(DeviceId(1)).is_some() && client.cached(DeviceId(2)).is_some(),
+        "reordered list must not clear the cache"
+    );
+    let _ = server.await;
+}

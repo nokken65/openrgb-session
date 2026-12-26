@@ -14,7 +14,8 @@ pub fn parse_profile_list(payload: &[u8]) -> Result<Vec<String>, ProtocolError> 
     let mut r = ByteReader::new(payload);
     let _data_size = r.read_u32()?;
     let count = r.read_u16()? as usize;
-    let mut names = Vec::with_capacity(count);
+    // Cap by remaining buffer: each entry needs >= 1 byte (just the NUL).
+    let mut names = Vec::with_capacity(count.min(r.remaining()));
     for _ in 0..count {
         names.push(r.read_string()?);
     }

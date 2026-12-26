@@ -31,8 +31,23 @@ impl Client {
             .request(PacketId::RequestControllerCount, DeviceId(0), &[])
             .await?;
         let list = ControllerList::parse(&payload)?;
-        let changed = list.device_ids != self.device_ids;
-        self.device_ids = list.device_ids;
+        // Compare as *sets*: the server may report the same devices in a
+        // different order, which is not a change worth clearing the cache
+        // for. Duplicates in the server's list are a protocol violation —
+        // logged, and the first occurrence wins.
+        let mut new_ids: Vec<DeviceId> = Vec::with_capacity(list.device_ids.len());
+        for id in list.device_ids {
+            if new_ids.contains(&id) {
+                log::warn!("server sent duplicate device ID {id:?}");
+                continue;
+            }
+            new_ids.push(id);
+        }
+        let old_set: std::collections::HashSet<DeviceId> =
+            self.device_ids.iter().copied().collect();
+        let new_set: std::collections::HashSet<DeviceId> = new_ids.iter().copied().collect();
+        let changed = old_set != new_set;
+        self.device_ids = new_ids;
         if changed {
             // Full clear — a subset retain would leave "complete but stale"
             // entries behind when IDs were reused across the rescan.
@@ -197,10 +212,16 @@ impl Client {
     /// Matching is allocation-free: both sides are compared byte-wise
     /// with ASCII case folding, so no lowercased `String` is built per
     /// device per search.
+    ///
+    /// An empty substring matches nothing (`Ok(None)`) — "contains
+    /// everything" would make the result arbitrary and hide caller bugs.
     pub async fn find_by_name_contains(
         &mut self,
         substring: &str,
     ) -> Result<Option<DeviceId>, Error> {
+        if substring.is_empty() {
+            return Ok(None);
+        }
         if let Some(id) = self.search_cache_by_name_contains(substring) {
             return Ok(Some(id));
         }
@@ -211,7 +232,13 @@ impl Client {
     }
 
     /// Find a controller by exact serial number.
+    ///
+    /// An empty serial matches nothing (`Ok(None)`) — devices without a
+    /// serial must not be found by an empty needle.
     pub async fn find_by_serial(&mut self, serial: &str) -> Result<Option<DeviceId>, Error> {
+        if serial.is_empty() {
+            return Ok(None);
+        }
         if let Some(id) = self
             .cache
             .iter()
