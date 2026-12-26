@@ -423,15 +423,14 @@ fn parse_signal_update(device_id: DeviceId, payload: &[u8]) -> Result<Event, Pro
     let mut r = ByteReader::new(payload);
     let data_size = r.read_u32()?;
     let reason = r.read_u32()?;
-    // The declared `data_size` must match the bytes that follow; a
-    // mismatch means the server (or a middlebox) truncated or extended
-    // the packet. Not fatal — the tail is still surfaced — but logged so
-    // the desync is traceable instead of silently misparsed downstream.
-    let expected = data_size as usize;
-    let actual = payload.len() - 8;
-    if expected != actual {
+    // `data_size` includes itself; a mismatch means the server (or a
+    // middlebox) truncated or extended the packet. Not fatal — the
+    // tail is still surfaced — but logged so the desync is traceable
+    // instead of silently misparsed downstream.
+    if data_size as usize != payload.len() {
         log::warn!(
-            "SignalUpdate for {device_id:?}: data_size mismatch (declared {expected}, got {actual})"
+            "SignalUpdate for {device_id:?}: data_size mismatch (declared {data_size}, got {})",
+            payload.len()
         );
     }
     let data = payload[8..].to_vec();
@@ -521,13 +520,19 @@ mod tests {
 
     #[test]
     fn parse_signal_update_with_colors() {
+        // Audit M-4: data_size is self-inclusive (declared value == total
+        // payload length), matching emit_signal_update_colors and the crate
+        // convention documented in the README.
         // UPDATELEDS signal: data_size, reason=0, u16 count, 2 colors
         let mut w = ByteWriter::new();
-        w.write_u32(16); // data_size (4 + 4 + 2 + 8 = 18, but arbitrary here)
+        w.write_u32(0); // data_size patched below: 4 + 4 + 2 + 8 = 18
         w.write_u32(0); // UPDATELEDS
         w.write_u16(2);
         w.write_colors(&[Color::new(255, 0, 0), Color::new(0, 255, 0)]);
-        let event = parse_event(PacketId::SignalUpdate, DeviceId(3), &w.into_bytes())
+        let mut bytes = w.into_bytes();
+        let total = bytes.len() as u32;
+        bytes[..4].copy_from_slice(&total.to_le_bytes());
+        let event = parse_event(PacketId::SignalUpdate, DeviceId(3), &bytes)
             .unwrap()
             .unwrap();
         let colors = event.signal_update_colors().unwrap();
