@@ -74,8 +74,30 @@ impl Client {
     /// See [`Command`] for the builder API. Nothing in the batch expects
     /// a reply, so this never blocks on the server's response.
     pub async fn execute(&mut self, command: Command) -> Result<(), Error> {
-        let mut buf = Vec::new();
+        let mut buf = std::mem::take(&mut self.cmd_scratch);
+        buf.clear();
         command.write_into(&mut buf)?;
-        self.conn.write_raw(&buf).await
+        let result = self.conn.write_raw(&buf).await;
+        self.cmd_scratch = buf;
+        result
+    }
+
+    /// Execute an already-built batch without consuming it, reusing the
+    /// client's internal scratch buffer — the zero-allocation path for
+    /// high-FPS animation loops.
+    ///
+    /// Equivalent to [`execute`](Self::execute) but takes `&Command`, so
+    /// a reusable [`Command`] (built with the `push_*` methods) can be
+    /// sent every frame without rebuilding or re-allocating it.
+    pub async fn execute_ref(&mut self, command: &Command) -> Result<(), Error> {
+        let mut buf = std::mem::take(&mut self.cmd_scratch);
+        buf.clear();
+        if let Err(e) = command.write_into(&mut buf) {
+            self.cmd_scratch = buf;
+            return Err(e);
+        }
+        let result = self.conn.write_raw(&buf).await;
+        self.cmd_scratch = buf;
+        result
     }
 }

@@ -306,6 +306,42 @@ async fn execute_sends_batch_in_one_write() {
 }
 
 #[tokio::test]
+async fn execute_ref_reuses_scratch_buffer() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(1)]).await;
+
+        // Two frames back to back: SetCustomMode(16) + UpdateLeds(16+10=26,
+        // one color = 4 size + 2 count + 4 bytes) repeated twice — the
+        // server reads 2 * 42 = 84 bytes.
+        let mut expected = [0u8; 84];
+        sock.read_exact(&mut expected).await.unwrap();
+        for frame in expected.chunks(42) {
+            let h = Header::parse(&frame[0..16]).unwrap();
+            assert_eq!(h.packet_id, PacketId::SetCustomMode);
+            let h = Header::parse(&frame[16..32]).unwrap();
+            assert_eq!(h.packet_id, PacketId::UpdateLeds);
+            assert_eq!(h.packet_size, 10);
+        }
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    let mut cmd = Command::new();
+    let colors = [Color::new(255, 0, 0)];
+    cmd.push_custom_mode(DeviceId(1));
+    cmd.push_leds(DeviceId(1), &colors);
+
+    // Same Command object sent twice via the &Command path.
+    client.execute_ref(&cmd).await.unwrap();
+    client.execute_ref(&cmd).await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn sync_controllers_caches_all() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

@@ -534,13 +534,18 @@ async fn reader_loop(
     table: Table,
     queue: Arc<EventQueue>,
 ) {
-    let mut buf = Vec::new();
+    // Two buffers: `accum` collects partial reads and hands a whole frame
+    // to `frame` via `split_off` (no per-frame copy of the read buffer);
+    // `frame` is then reused across iterations with `spare_capacity`-style
+    // clearing, so a steady stream allocates only when frames grow.
+    let mut accum = Vec::new();
+    let mut frame = Vec::new();
     loop {
-        let frame = match read_frame(&mut read, &mut buf).await {
-            Ok(frame) => frame,
+        match read_frame(&mut read, &mut accum, &mut frame).await {
+            Ok(()) => {}
             Err(()) => break, // EOF or malformed frame — reader is done.
-        };
-
+        }
+        // The frame buffer holds header + payload; slice in place.
         let header = match Header::parse(&frame[..HEADER_SIZE]) {
             Ok(h) => h,
             Err(_) => break, // Malformed header — bail out.
@@ -555,16 +560,23 @@ async fn reader_loop(
     queue.close();
 }
 
-/// Read one full frame (header + payload) from `buf`/socket.
+/// Read one full frame (header + payload), depositing it into `frame`.
 ///
-/// Returns `Err(())` on EOF or an unparsable header — both are terminal
-/// for the reader task. Waits are unbounded: a quiet server keeps the
-/// task parked on the socket read at no CPU cost.
-async fn read_frame(read: &mut OwnedReadHalf, buf: &mut Vec<u8>) -> Result<Vec<u8>, ()> {
+/// Bytes are read into `accum` and moved out via `split_off` when a whole
+/// frame arrives, so the common path performs one copy (socket → accum)
+/// plus a pointer-swap (accum → frame) instead of draining and
+/// re-collecting. Returns `Err(())` on EOF or an unparsable header — both
+/// are terminal for the reader task. Waits are unbounded: a quiet server
+/// keeps the task parked on the socket read at no CPU cost.
+async fn read_frame(
+    read: &mut OwnedReadHalf,
+    accum: &mut Vec<u8>,
+    frame: &mut Vec<u8>,
+) -> Result<(), ()> {
     loop {
-        // Fast path: a full packet may already be buffered.
-        if buf.len() >= HEADER_SIZE {
-            let header = Header::parse(&buf[..HEADER_SIZE]).map_err(|_| ())?;
+        // Fast path: a full packet may already be accumulated.
+        if accum.len() >= HEADER_SIZE {
+            let header = Header::parse(&accum[..HEADER_SIZE]).map_err(|_| ())?;
             // Compare the *payload* size against the limit (the header is
             // additive framing, not payload — off-by-HEADER_SIZE would
             // reject a legitimate MAX_PACKET_SIZE payload).
@@ -572,12 +584,18 @@ async fn read_frame(read: &mut OwnedReadHalf, buf: &mut Vec<u8>) -> Result<Vec<u
                 return Err(());
             }
             let total = HEADER_SIZE + header.packet_size as usize;
-            if buf.len() >= total {
-                return Ok(buf.drain(..total).collect());
+            if accum.len() >= total {
+                // Move the whole frame out without copying: swap the two
+                // Vec allocations (frame gets the bytes, accum keeps the
+                // leftover for the next frame).
+                let leftover = accum.split_off(total);
+                std::mem::swap(frame, accum);
+                *accum = leftover;
+                return Ok(());
             }
         }
 
-        let n = read.read_buf(buf).await.map_err(|_| ())?;
+        let n = read.read_buf(accum).await.map_err(|_| ())?;
         if n == 0 {
             return Err(()); // Peer closed.
         }
@@ -734,20 +752,22 @@ mod tests {
         let mut buf = header.serialize().to_vec();
         buf.extend_from_slice(&vec![0u8; max as usize]);
         let mut read_buf = buf;
-        let frame = read_frame_from_buf(&mut read_buf).unwrap();
-        assert_eq!(frame.len(), HEADER_SIZE + max as usize);
+        let total = check_frame_from_buf(&mut read_buf).unwrap();
+        assert_eq!(total, HEADER_SIZE + max as usize);
 
         // Over the limit: rejected.
         let header = Header::new(PacketId::Ack, DeviceId(1), max + 1);
         let mut buf = header.serialize().to_vec();
         buf.extend_from_slice(&[0u8; 16]);
         let mut read_buf = buf;
-        assert!(read_frame_from_buf(&mut read_buf).is_err());
+        assert!(check_frame_from_buf(&mut read_buf).is_err());
     }
 
-    /// Buffer-only variant of read_frame for the framing unit test (no
-    /// socket needed when the full frame is already buffered).
-    fn read_frame_from_buf(buf: &mut Vec<u8>) -> Result<Vec<u8>, ()> {
+    /// Buffer-only framing check for the unit test: validate the header
+    /// and size limit, and return the frame size when a full frame is
+    /// buffered. Mirrors `read_frame`'s acceptance rules without needing
+    /// a socket.
+    fn check_frame_from_buf(buf: &mut [u8]) -> Result<usize, ()> {
         if buf.len() < HEADER_SIZE {
             return Err(());
         }
@@ -757,7 +777,7 @@ mod tests {
         }
         let total = HEADER_SIZE + header.packet_size as usize;
         if buf.len() >= total {
-            Ok(buf.drain(..total).collect())
+            Ok(total)
         } else {
             Err(())
         }

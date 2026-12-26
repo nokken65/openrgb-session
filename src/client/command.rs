@@ -68,7 +68,11 @@ enum CommandOp {
 /// `header + payload` to `buf` in one place.
 ///
 /// Keeps the op arms from re-implementing the same
-/// scratch-writer → header → `append_to` dance.
+/// scratch-writer → header → `append_to` dance. The scratch writer
+/// exists because the header's `packet_size` field needs the final
+/// payload length, which isn't known until the payload is written;
+/// writing into `buf` directly would require backpatching the header
+/// afterwards for no measurable gain at batch sizes in use.
 fn write_payload_into(
     buf: &mut Vec<u8>,
     packet_id: PacketId,

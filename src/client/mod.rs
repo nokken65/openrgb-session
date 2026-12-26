@@ -152,6 +152,10 @@ pub struct Client {
     /// marker.
     stale: std::collections::HashSet<DeviceId>,
     server_flags: u32,
+    /// Scratch buffer reused across [`execute`](Self::execute) /
+    /// [`execute_ref`](Self::execute_ref) calls so a high-FPS animation
+    /// loop doesn't allocate a fresh `Vec` per frame.
+    cmd_scratch: Vec<u8>,
 }
 
 /// The OpenRGB protocol version this crate speaks (v6).
@@ -227,6 +231,7 @@ impl Client {
             fingerprint_index: HashMap::new(),
             stale: std::collections::HashSet::new(),
             server_flags: 0,
+            cmd_scratch: Vec::new(),
         };
         client.send_client_flags().await?;
         client.refresh_device_ids().await?;

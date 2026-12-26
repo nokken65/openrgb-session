@@ -61,6 +61,11 @@ impl Client {
     // ── Controller data ─────────────────────────────────────────────────
 
     /// Fetch the full descriptor for one controller and cache it.
+    ///
+    /// The fetched descriptor is moved into the cache and a clone is
+    /// handed back to the caller — the cache and the caller own
+    /// independent copies, so later cache mutations (e.g. from a
+    /// `SignalUpdate`) never disturb a descriptor the caller is holding.
     pub async fn get_controller_data(&mut self, id: DeviceId) -> Result<ControllerData, Error> {
         let data = self.fetch_controller_data(id).await?;
         self.cache_controller_data(id, data.clone());
