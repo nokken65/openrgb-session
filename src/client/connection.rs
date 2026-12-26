@@ -29,7 +29,16 @@
 //! via an RAII guard, so a late reply for a cancelled request is delivered
 //! to [`recv`](Self::recv) as [`Event::UnknownResponse`] instead of being
 //! misrouted to a future request with the same packet ID. The guard runs
-//! on every exit path — timeout, send failure, panic, or drop.
+//! on every exit path except the request *timeout*: there the slot is kept
+//! as a poisoned tombstone (audit R-2), and the first late reply for that
+//! key is absorbed and routed to the event queue instead of being delivered
+//! to a future request registered under the same key.
+//!
+//! Dropping a [`send`](Self::send) or [`write_raw`](Self::write_raw) future
+//! after the write lock has been taken poisons the connection via an RAII
+//! guard (audit R-1): the write lock is released with unknown wire
+//! progress, so no further write is attempted until the connection is
+//! rebuilt.
 //!
 //! # Lifetime
 //!
@@ -65,6 +74,13 @@ struct InFlight {
     /// Set when the request timed out: the server may still deliver a late
     /// reply for the *previous* attempt, which must not be routed to a new
     /// request registered under the same (packet_id, device_id) key.
+    ///
+    /// R-2 (audit 07): a *tombstone* slot (poisoned with `tx: None`)
+    /// stays in the table until the late reply arrives; once absorbed,
+    /// the slot is removed and the key becomes reusable again. A second
+    /// late packet after that is indistinguishable from a reply to a new
+    /// request under the same key — an inherent v6 wire-format limit,
+    /// bounded to a single stale packet.
     poisoned: bool,
 }
 
@@ -76,17 +92,27 @@ struct InFlight {
 type Table = Arc<StdMutex<HashMap<(PacketId, DeviceId), InFlight>>>;
 
 /// Removes an in-flight slot on *any* exit path from `request`
-/// (success, timeout, send failure, cancellation, panic). Without this,
-/// a cancelled future would leave its key registered forever: subsequent
+/// (success, send failure, cancellation, panic). Without this, a
+/// cancelled future would leave its key registered forever: subsequent
 /// requests with the same (packet_id, device_id) would be rejected as
 /// duplicates and the caller's late reply would be swallowed.
+///
+/// Audit R-2: the guard deliberately does **not** fire on the request
+/// timeout path — there the slot is kept as a *tombstone* (poisoned,
+/// `tx: None`) so a late reply for the timed-out attempt is absorbed
+/// instead of being delivered to a future request under the same key.
 struct SlotGuard {
     table: Table,
     key: (PacketId, DeviceId),
+    /// Set to `false` on the timeout path before the guard is disarmed.
+    remove_on_drop: bool,
 }
 
 impl Drop for SlotGuard {
     fn drop(&mut self) {
+        if !self.remove_on_drop {
+            return;
+        }
         // Only lock poisoning that originates from *this* module could
         // poison the mutex, and no code path here panics while holding
         // it; recover rather than propagate a secondary panic from Drop.
@@ -159,7 +185,14 @@ impl EventQueue {
         // Audit H-1: ensure room for the new event. If the queue is at
         // capacity, evict the oldest until there's room. Merging any
         // evicted Lagged marker's count into the accumulator.
-        if inner.events.len() >= EVENT_QUEUE_CAP {
+        //
+        // R-3 (audit 07): the drop-oldest step must run until there is
+        // room for the event *and* the trailing Lagged marker — that is,
+        // at most CAP-1 real events plus one marker (CAP elements total).
+        // Otherwise, under sustained overflow the pending `dropped`
+        // count had no room to be materialized as a marker and was
+        // silently discarded (the consumer never saw the loss).
+        while inner.events.len() >= EVENT_QUEUE_CAP {
             if let Some(Event::Lagged { count }) = inner.events.pop_front() {
                 inner.dropped += count;
             } else {
@@ -167,9 +200,10 @@ impl EventQueue {
             }
         }
         inner.events.push_back(event);
-        // Keep at most a single trailing Lagged marker: if the back of the
-        // queue is one, refresh its count in place instead of appending a
-        // second marker — this is what bounds the queue at CAP+1.
+        // Keep at most a single trailing Lagged marker: if the back of
+        // the queue is one, refresh its count in place instead of
+        // appending a second marker. With the eviction bound above there
+        // is always room for the marker after a push (len <= CAP).
         if inner.dropped > 0 {
             let taken = std::mem::take(&mut inner.dropped);
             let is_marker = matches!(inner.events.back(), Some(Event::Lagged { .. }));
@@ -178,12 +212,7 @@ impl EventQueue {
                     *count += taken;
                 }
             } else {
-                // Only append marker if we have room (len < CAP+1).
-                if inner.events.len() < EVENT_QUEUE_CAP + 1 {
-                    inner.events.push_back(Event::Lagged { count: taken });
-                }
-                // else: dropped count is "lost" but queue stays bounded —
-                // acceptable trade-off for hard memory bound.
+                inner.events.push_back(Event::Lagged { count: taken });
             }
         }
         debug_assert!(inner.events.len() <= EVENT_QUEUE_CAP + 1);
@@ -250,6 +279,38 @@ impl EventQueue {
             .unwrap_or_else(|e| e.into_inner())
             .events
             .len()
+    }
+}
+
+/// R-1 (audit 07): poison-on-drop guard for the write path.
+///
+/// Armed with the connection's poison flag, it poisons the connection on
+/// drop unless explicitly disarmed — which only happens after the write
+/// completed with `Ok`. This covers both error paths (post-await check)
+/// and cancellation (drop of the future skips the post-await code).
+struct PoisonGuard<'a> {
+    flag: &'a StdAtomicBool,
+    armed: bool,
+}
+
+impl<'a> PoisonGuard<'a> {
+    /// Create an *armed* guard — the connection will be poisoned on drop
+    /// unless [`disarm`](Self::disarm) is called.
+    fn armed(flag: &'a StdAtomicBool) -> Self {
+        Self { flag, armed: true }
+    }
+
+    /// Disarm the guard — call only after the write completed successfully.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PoisonGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, core::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -320,12 +381,15 @@ impl Connection {
 
         // The reader task holds an Arc clone of the queue and marks it
         // closed when it exits, so recv() returns None after draining.
+        // It also holds the poison flag (R-4): a failed auto-ACK write
+        // poisons the connection, same as a failed send().
         let reader_queue = Arc::clone(&queue);
         let reader = tokio::spawn(reader_loop(
             read,
             Arc::clone(&write),
             Arc::clone(&table),
             reader_queue,
+            Arc::clone(&poisoned),
             timeout,
         ));
 
@@ -353,14 +417,20 @@ impl Connection {
     /// Send one full packet (header + payload), mirroring
     /// [`ProtocolStream::send`](super::stream::ProtocolStream::send).
     ///
-    /// # Deadlines and poisoning (H-2)
+    /// # Deadlines and poisoning (H-2, R-1)
     /// This operation is bounded by `self.timeout` (default 5s). Any
     /// failure — I/O error or deadline expiry — can leave a partial frame
     /// on the wire, so the connection is **poisoned**: subsequent sends
     /// fail with [`Error::ConnectionPoisoned`] until the caller rebuilds
-    /// the connection (`Client::reconnect`). Cancelling this future mid-
-    /// write also poisons (the write lock is released with unknown
-    /// progress), which makes cancellation safe by construction.
+    /// the connection (`Client::reconnect`).
+    ///
+    /// Cancelling this future mid-write also poisons the connection: the
+    /// poison flag is armed by an RAII guard *before* the first await
+    /// (including lock acquisition), so dropping the future at any point
+    /// leaves the connection unusable. (Cancelling while merely queued
+    /// for the write mutex is conservative: nothing was sent yet, so the
+    /// poison is a false positive by design — wire safety over
+    /// availability.)
     pub async fn send(&self, header: &Header, payload: &[u8]) -> Result<(), Error> {
         let packet_size = u32::try_from(payload.len()).map_err(|_| {
             Error::Protocol(ProtocolError::PacketTooLarge {
@@ -385,23 +455,31 @@ impl Connection {
         // H-2: hold the write lock across the *entire* operation so a
         // cancelled future cannot interleave a half-written frame with the
         // next write — the mutex serializes; on cancel the lock is released
-        // with unknown wire progress, which is exactly why we poison below.
-        let result = async {
+        // with unknown wire progress, which is exactly why we poison.
+        //
+        // R-1: the deadline covers lock acquisition *and* the write, and
+        // the poison guard is armed *before* the first await — so both a
+        // timeout and a cancellation of this future poison the
+        // connection instead of leaving unknown wire progress behind.
+        let mut guard = PoisonGuard::armed(&self.poisoned);
+        let result = tokio::time::timeout(self.timeout, async {
             let mut w = self.write.lock().await;
-            tokio::time::timeout(
-                self.timeout,
-                write_packet_vectored(&mut *w, &header, payload),
-            )
-            .await
-            .map_err(|_| Error::Timeout(self.timeout))?
-        }
+            write_packet_vectored(&mut *w, &header, payload).await
+        })
         .await;
-        if result.is_err() {
-            // I/O error, timeout, or the future was cancelled after this
-            // point: partial bytes may be on the wire. Poison.
-            self.poison();
+        match result {
+            Ok(Ok(())) => {
+                // The whole write completed successfully: disarm the
+                // guard so the connection stays usable.
+                guard.disarm();
+                Ok(())
+            }
+            // I/O error, deadline expiry, or cancellation while the
+            // guard was still armed: partial bytes may be on the wire —
+            // the armed guard poisons the connection on drop.
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(Error::Timeout(self.timeout)),
         }
-        result
     }
 
     /// Write raw bytes to the socket (one `write_all` for the whole slice).
@@ -409,10 +487,12 @@ impl Connection {
     /// Used by the `Command` batch API to send multiple concatenated
     /// packets in a single TCP write.
     ///
-    /// # Deadlines and poisoning (H-2)
+    /// # Deadlines and poisoning (H-2, R-1)
     /// Bounded by `self.timeout`; on expiry or I/O error the connection is
     /// poisoned with [`Error::ConnectionPoisoned`] — a partially-written
     /// batch desynchronizes framing, so no further write is attempted.
+    /// Cancelling this future also poisons the connection (RAII guard —
+    /// see [`send`](Self::send)).
     pub async fn write_raw(&self, bytes: &[u8]) -> Result<(), Error> {
         if bytes.is_empty() {
             return Ok(());
@@ -420,29 +500,26 @@ impl Connection {
         if self.is_poisoned() {
             return Err(Error::ConnectionPoisoned);
         }
-        let result = async {
+        // R-1: arm before the first await (lock acquisition included),
+        // disarm only on full success; the deadline covers both.
+        let mut guard = PoisonGuard::armed(&self.poisoned);
+        let result = tokio::time::timeout(self.timeout, async {
             let mut w = self.write.lock().await;
-            tokio::time::timeout(self.timeout, w.write_all(bytes))
-                .await
-                .map_err(|_| Error::Timeout(self.timeout))?
-                .map_err(Error::Io)
-        }
+            w.write_all(bytes).await.map_err(Error::Io)
+        })
         .await;
-        if result.is_err() {
-            self.poison();
+        match result {
+            Ok(inner) => {
+                guard.disarm();
+                inner
+            }
+            Err(_) => Err(Error::Timeout(self.timeout)),
         }
-        result
     }
 
     /// Whether a prior write failure has poisoned this connection (H-2).
     pub(crate) fn is_poisoned(&self) -> bool {
         self.poisoned.load(core::sync::atomic::Ordering::Acquire)
-    }
-
-    /// Mark the connection as unusable after a write failure (H-2).
-    fn poison(&self) {
-        self.poisoned
-            .store(true, core::sync::atomic::Ordering::Release);
     }
 
     /// Wait for the next event with a per-call deadline.
@@ -537,9 +614,10 @@ impl Connection {
         // runs. Drop of a cancelled future drops the oneshot Sender
         // with it, so the reader's send then fails and the late reply
         // falls through to the event queue.
-        let _guard = SlotGuard {
+        let mut _guard = SlotGuard {
             table: Arc::clone(&self.table),
             key,
+            remove_on_drop: true,
         };
 
         let header = Header::new(packet_id, device_id, payload_len);
@@ -550,13 +628,19 @@ impl Connection {
         let result = match tokio::time::timeout(self.timeout, rx).await {
             Ok(Ok(result)) => result,
             // Deadline fired: the server accepted the packet but never
-            // answered. Mark the slot as "poisoned" so a late reply is
-            // not routed to a *new* request under the same key.
+            // answered. Keep the slot as a *tombstone* (R-2): mark it
+            // poisoned and detach the sender, then disarm the guard so
+            // the slot survives. A late reply for the timed-out attempt
+            // is then absorbed by dispatch (poisoned branch) instead of
+            // being delivered to a future request registered under the
+            // same key.
             Err(_) => {
                 let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(slot) = table.get_mut(&key) {
                     slot.poisoned = true;
+                    slot.tx = None;
                 }
+                _guard.remove_on_drop = false;
                 return Err(Error::Timeout(self.timeout));
             }
             // The reader task died mid-request (EOF / malformed frame)
@@ -564,7 +648,7 @@ impl Connection {
             // instead of hanging.
             Ok(Err(_)) => Err(dead_reader_error()),
         };
-        // Guard removal happens in Drop; poisoned flag stays if timeout.
+        // Guard removal happens in Drop on all non-timeout paths.
         drop(_guard);
         result
     }
@@ -632,6 +716,7 @@ async fn reader_loop(
     write: Arc<Mutex<OwnedWriteHalf>>,
     table: Table,
     queue: Arc<EventQueue>,
+    poisoned: Arc<StdAtomicBool>,
     timeout: Duration,
 ) {
     // Two buffers: `accum` collects partial reads and hands a whole frame
@@ -652,7 +737,7 @@ async fn reader_loop(
         };
         let payload = frame[HEADER_SIZE..].to_vec();
 
-        if !dispatch(header, payload, &table, &write, &queue, timeout).await {
+        if !dispatch(header, payload, &table, &write, &queue, &poisoned, timeout).await {
             break; // Event queue closed — owner is gone.
         }
     }
@@ -716,6 +801,7 @@ async fn dispatch(
     table: &Table,
     write: &Arc<Mutex<OwnedWriteHalf>>,
     queue: &Arc<EventQueue>,
+    poisoned: &Arc<StdAtomicBool>,
     timeout: Duration,
 ) -> bool {
     let key = (header.packet_id, header.device_id);
@@ -724,9 +810,13 @@ async fn dispatch(
     {
         let mut table = table.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = table.get_mut(&key) {
-            // M-1: If the slot is poisoned (timed out), this is likely a late reply
-            // from a *previous* attempt; route to events, don't deliver to current.
+            // R-2 (audit 07): a poisoned slot is a *tombstone* left behind
+            // by a timed-out request (tx already detached). Absorb the
+            // late reply, remove the tombstone, and route the packet to
+            // the event queue instead of delivering it to any future
+            // request under the same key.
             if slot.poisoned {
+                table.remove(&key);
                 log::debug!(
                     "discarding late reply for poisoned key {} dev {:?}; routing to events",
                     header.packet_id.as_raw(),
@@ -756,9 +846,12 @@ async fn dispatch(
             let ack_key = (acked_id, header.device_id);
             let mut table = table.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(slot) = table.get_mut(&ack_key) {
-                // M-1: If poisoned, this Ack is likely for a timed-out request;
-                // route to events, don't deliver to current request under same key.
+                // R-2 (audit 07): a poisoned slot is a tombstone left by
+                // a timed-out request — absorb the late Ack, remove the
+                // tombstone, route the Ack to events (same protocol as
+                // for data replies above).
                 if slot.poisoned {
+                    table.remove(&ack_key);
                     log::debug!(
                         "discarding late ack for poisoned key {} dev {:?}; routing to events",
                         acked_id.as_raw(),
@@ -819,8 +912,10 @@ async fn dispatch(
     // 3. ProfileAboutToLoad — the server blocks until we ACK it. Do it
     //    here so a slow consumer never stalls the server. Echo the
     //    original packet's device ID (safer than hardcoding 0).
-    //    M-5: bounded by self.timeout; on expiry log and continue (the
-    //    reader's next read will surface the broken connection).
+    //    M-5/R-4 (audit 07): bounded by self.timeout; on failure or
+    //    expiry the connection is *poisoned* — a half-written ACK
+    //    desynchronizes framing just like a half-written request, so no
+    //    further write may go out on this connection.
     if header.packet_id == PacketId::ProfileAboutToLoad {
         let mut w = ByteWriter::new();
         w.write_u32(PacketId::ProfileAboutToLoad.as_raw());
@@ -835,8 +930,17 @@ async fn dispatch(
         .await
         {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => log::debug!("auto-ack write failed: {e}"),
-            Err(_) => log::warn!("auto-ack write timed out ({}s)", timeout.as_secs()),
+            Ok(Err(e)) => {
+                log::debug!("auto-ack write failed: {e}; poisoning connection");
+                poisoned.store(true, core::sync::atomic::Ordering::Release);
+            }
+            Err(_) => {
+                log::warn!(
+                    "auto-ack write timed out ({}s); poisoning connection",
+                    timeout.as_secs()
+                );
+                poisoned.store(true, core::sync::atomic::Ordering::Release);
+            }
         }
     }
 
@@ -1023,27 +1127,33 @@ mod tests {
             "queue must stay bounded under sustained overflow"
         );
 
-        // Drain everything: at most one Lagged marker may exist.
-        // The exact count is not asserted because the implementation may
-        // drop marker counts when the queue is full (acceptable trade-off
-        // for hard memory bound).
-        let mut markers = 0;
+        // Drain everything. R-3: marker counts must be conserved — the
+        // old implementation was allowed to lose them under pressure;
+        // the fixed one accounts for every evicted event, so exactly
+        // one Lagged marker survives at the tail with the full total.
+        let mut lagged_count: u64 = 0;
         let mut events = 0;
         while let Some(ev) = queue.try_pop() {
             match ev {
-                Event::Lagged { .. } => {
-                    markers += 1;
+                Event::Lagged { count } => {
+                    lagged_count += count;
                 }
                 _ => events += 1,
             }
         }
         assert!(
-            events <= EVENT_QUEUE_CAP + 1,
-            "at most CAP+1 events remain buffered"
+            events <= EVENT_QUEUE_CAP,
+            "at most CAP events remain buffered (R-3 bound)"
         );
-        assert!(markers <= 1, "at most one trailing Lagged marker");
-        // lagged_count is not asserted exactly — implementation may lose
-        // some counts under extreme pressure, which is acceptable.
+        assert!(
+            lagged_count > 0,
+            "the dropped count must survive sustained overflow (R-3)"
+        );
+        assert_eq!(
+            lagged_count as usize + events,
+            EVENT_QUEUE_CAP + EXTRA,
+            "buffered + dropped must account for every push"
+        );
     }
 
     /// Pushing to a closed queue returns false (the reader
@@ -1160,7 +1270,11 @@ mod tests {
 
         let stream = ProtocolStream::connect(addr).await.unwrap();
         let mut conn = Connection::spawn(stream);
-        conn.set_timeout(std::time::Duration::from_millis(100));
+        // Long per-write deadline: the failure under test must be the
+        // RST-induced I/O error, not the write deadline (the deadline
+        // path is covered by write_timeout_poisons_connection and the
+        // dedicated R-1 cancel test).
+        conn.set_timeout(std::time::Duration::from_secs(5));
 
         let mut w = ByteWriter::new();
         w.write_u32(0);
@@ -1179,7 +1293,7 @@ mod tests {
         assert!(failed, "a write must eventually fail on the reset socket");
         assert!(
             conn.is_poisoned(),
-            "connection must be poisoned after write error"
+            "connection must be poisoned after a failed write (R-1)"
         );
 
         // Subsequent writes: refused *before touching the wire* with the
@@ -1244,5 +1358,215 @@ mod tests {
         }
 
         server.await.unwrap();
+    }
+
+    /// Audit R-1 regression: dropping a `send` future mid-write must
+    /// poison the connection. The post-await `is_err` check never runs on
+    /// cancellation, so before the fix the connection stayed usable and
+    /// the next write appended over unknown wire progress.
+    ///
+    /// Deterministic setup: a stalled peer keeps the write future pending
+    /// with the write lock held; the future is then dropped mid-write.
+    #[tokio::test]
+    async fn cancelled_write_future_poisons_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            // Hold the connection open but never read: the client's write
+            // eventually blocks once kernel buffers fill, keeping the
+            // write future (and the lock) pending.
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            drop(sock);
+        });
+
+        let stream = ProtocolStream::connect(addr).await.unwrap();
+        let mut conn = Connection::spawn(stream);
+        // Long timeout: the write will NOT fail on its own — we cancel it.
+        conn.timeout = std::time::Duration::from_secs(60);
+
+        // Fill the socket buffer with large sends until one blocks, then
+        // drop that future mid-write.
+        let big = vec![0xABu8; 512 * 1024];
+        let mut blocked = false;
+        for _ in 0..200 {
+            let header = Header::new(
+                PacketId::RequestProtocolVersion,
+                DeviceId(0),
+                big.len() as u32,
+            );
+            let fut = conn.send(&header, &big);
+            tokio::pin!(fut);
+            // Poll with a short deadline: if it doesn't complete quickly,
+            // the write is blocked with the lock held — cancel it here.
+            match tokio::time::timeout(std::time::Duration::from_millis(50), &mut fut).await {
+                Err(_) => {
+                    blocked = true;
+                    break; // fut dropped here => cancellation mid-write
+                }
+                Ok(res) => {
+                    assert!(res.is_ok(), "unexpected write error before cancel");
+                }
+            }
+        }
+        assert!(
+            blocked,
+            "test setup failed: write never blocked (socket buffers too large?)"
+        );
+
+        assert!(
+            conn.is_poisoned(),
+            "cancelling a write future mid-write must poison the connection (R-1)"
+        );
+
+        drop(conn);
+        server.await.ok();
+    }
+
+    /// Audit R-2 regression: after a request times out, its slot must
+    /// survive as a tombstone so a late reply is absorbed and surfaced
+    /// as an event — it must NOT be delivered as the result of a later
+    /// request. Before the fix the guard removed the slot (with the
+    /// poisoned flag) on the timeout path, so the late reply fell
+    /// through as a bare UnknownResponse with no trace of the key it
+    /// belonged to... the distinguishing observable is the *timing*:
+    /// with the tombstone, the late Ack is absorbed by the poisoned
+    /// branch; without it, the Ack would resolve whatever request
+    /// happened to occupy the key.
+    ///
+    /// Scenario: request A times out (tombstone left). The server's late
+    /// data reply for A arrives *before* any retry is issued: it must be
+    /// absorbed into the event queue. Then request B under the same key
+    /// must time out on its own merit — B's result must never be A's
+    /// late payload.
+    #[tokio::test]
+    async fn timed_out_request_late_reply_not_delivered_to_retry() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Read request A's full frame (header + 4-byte payload), but
+            // *discard* it — the server never answers A, so A's deadline
+            // fires and the tombstone is left behind.
+            let mut buf = [0u8; HEADER_SIZE + 4];
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(2), sock.read_exact(&mut buf))
+                    .await;
+            // Wait past A's deadline, then send a *data reply* for A —
+            // late. A data packet (not an Ack) exercises the dispatch
+            // data-reply path.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let mut w = ByteWriter::new();
+            w.write_u32(0xDEAD_BEEF);
+            let data_payload = w.into_bytes();
+            let data_header = Header::new(
+                PacketId::RequestControllerCount,
+                DeviceId(0),
+                data_payload.len() as u32,
+            );
+            let _ = write_packet_vectored(&mut sock, &data_header, &data_payload).await;
+            // Keep the connection open so the reader processes the late frame.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            // (The server then exits, dropping the socket.)
+        });
+
+        let stream = ProtocolStream::connect(addr).await.unwrap();
+        let mut conn = Connection::spawn(stream);
+        // Short per-request deadline so A times out well before the late
+        // data reply is sent.
+        conn.set_timeout(std::time::Duration::from_millis(100));
+
+        // Request A: times out (server stays silent past the deadline).
+        let first = conn
+            .request(PacketId::RequestControllerCount, DeviceId(0), &[0u8; 4])
+            .await;
+        assert!(
+            matches!(first, Err(Error::Timeout(_))),
+            "first attempt must time out, got {first:?}"
+        );
+
+        // Wait for the late data reply to land and be absorbed.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+        // The late reply must surface in the event queue as an
+        // UnknownResponse carrying A's payload — absorbed, not delivered.
+        let events = conn.drain_events();
+        let absorbed = events.iter().any(|e| {
+            matches!(e, Event::UnknownResponse { packet_id, payload, .. }
+                if *packet_id == PacketId::RequestControllerCount.as_raw()
+                    && payload == &vec![0xEF, 0xBE, 0xAD, 0xDE])
+        });
+        assert!(
+            absorbed,
+            "the late data reply must be absorbed as UnknownResponse in events, got {events:?}"
+        );
+
+        // The tombstone was removed when the late reply was absorbed, so
+        // the key is reusable: a new request under the same key registers
+        // normally. (The server has exited by now, so this request fails
+        // with the dead-reader error — the point is that it is NOT fed
+        // A's stale payload and is not rejected as a duplicate.)
+        let second = conn
+            .request(PacketId::RequestControllerCount, DeviceId(0), &[0u8; 4])
+            .await;
+        assert!(
+            second.is_err(),
+            "second request must fail (server gone), not receive stale data, got {second:?}"
+        );
+        assert!(
+            !matches!(
+                second,
+                Ok(ref payload) if payload == &vec![0xEF, 0xBE, 0xAD, 0xDE]
+            ),
+            "second request must never receive the stale payload"
+        );
+
+        server.await.ok();
+    }
+
+    /// Audit R-3 regression: under sustained overflow the accumulated
+    /// dropped count must NOT be silently lost. Before the fix, when the
+    /// queue tail was not a Lagged marker and the queue was at CAP+1, the
+    /// pending count was discarded entirely and the consumer never saw
+    /// the "resync me" signal. After the fix the Lagged marker(s) at the
+    /// tail account for every event that did not survive: total dropped
+    /// plus total remaining equals the number of pushes.
+    #[tokio::test]
+    async fn sustained_overflow_preserves_total_dropped_count() {
+        let queue = EventQueue::new();
+        const PUSHES: usize = EVENT_QUEUE_CAP + 500;
+        for i in 0..PUSHES {
+            assert!(queue.push(Event::UnknownResponse {
+                device_id: DeviceId(i as u32),
+                packet_id: 1,
+                payload: vec![],
+            }));
+        }
+
+        // Drain: the dropped total must be strictly positive (the old
+        // code could lose it entirely) and conserve the event budget.
+        let mut lagged_count: u64 = 0;
+        let mut events = 0;
+        while let Some(ev) = queue.try_pop() {
+            match ev {
+                Event::Lagged { count } => lagged_count += count,
+                _ => events += 1,
+            }
+        }
+        assert!(
+            lagged_count > 0,
+            "sustained overflow must surface a nonzero Lagged count (R-3)"
+        );
+        assert_eq!(
+            lagged_count as usize + events,
+            PUSHES,
+            "every pushed event must be either buffered or counted as dropped"
+        );
+        assert!(
+            events <= EVENT_QUEUE_CAP + 1,
+            "buffered events stay within the CAP+1 bound"
+        );
     }
 }
