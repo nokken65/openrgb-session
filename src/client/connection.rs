@@ -40,7 +40,7 @@
 //! [`Client`](super::Client) is dropped without an explicit
 //! [`shutdown`](Self::shutdown).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -48,7 +48,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{oneshot, Mutex, Notify};
 
 use crate::error::{ClientError, Error, ProtocolError};
 use crate::events::{parse_event, AckStatus, Event};
@@ -91,19 +91,141 @@ impl Drop for SlotGuard {
     }
 }
 
-/// Channel capacity for unsolicited events.
-const EVENT_CHANNEL_CAP: usize = 1024;
+/// Maximum number of unsolicited events buffered before overflow handling
+/// kicks in (drop-oldest + [`Event::Lagged`] marker).
+const EVENT_QUEUE_CAP: usize = 1024;
+
+/// Shared, bounded event queue with a **drop-oldest** overflow policy.
+///
+/// When the queue is full, the *oldest* event is evicted to make room for
+/// the newest one: the latest state always wins, which matters for
+/// animation frames and `DeviceListUpdated` (an old list update is worthless
+/// once a newer one exists). Each eviction burst increments a counter; the
+/// counter is surfaced to the consumer as an [`Event::Lagged { count }`]
+/// marker appended after the queue becomes non-full again, so the consumer
+/// knows its view may be incomplete.
+///
+/// `closed` is set when the reader task dies (EOF / malformed frame /
+/// abort): [`recv`](Connection::recv) then drains the remaining events and
+/// returns `None`, so a dead reader is visible instead of a silent hang.
+#[derive(Debug, Default)]
+struct EventQueueInner {
+    events: VecDeque<Event>,
+    /// Events dropped since the last `Lagged` marker was queued.
+    dropped: u64,
+    /// Set when the reader task has ended (owner gone or EOF).
+    closed: bool,
+}
+
+/// Shared event queue + wakeup primitive. `Arc` so the reader task and the
+/// owner can both hold it; the `Notify` wakes a parked `recv`.
+#[derive(Debug)]
+struct EventQueue {
+    inner: StdMutex<EventQueueInner>,
+    wake: Notify,
+}
+
+impl EventQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: StdMutex::new(EventQueueInner::default()),
+            wake: Notify::new(),
+        })
+    }
+
+    /// Push an event, evicting the oldest if the queue is full. Returns
+    /// `false` if the queue is closed (reader/owner gone) — the reader loop
+    /// treats that as "the owner left" and exits.
+    ///
+    /// On eviction the queue may temporarily hold `EVENT_QUEUE_CAP + 1`
+    /// items: the evicted slot is taken by an [`Event::Lagged`] marker that
+    /// records how many events were dropped. The marker is always appended
+    /// (even under sustained overflow) so the consumer never misses the
+    /// signal; sustained overflow simply evicts older markers first.
+    fn push(&self, event: Event) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            return false;
+        }
+        if inner.events.len() >= EVENT_QUEUE_CAP {
+            // Drop-oldest: evict the oldest event to make room.
+            inner.events.pop_front();
+            inner.dropped += 1;
+            if inner.dropped == 1 {
+                log::warn!("event queue full; dropping oldest event (newest kept)");
+            }
+            // Surface the drop counter as a Lagged marker immediately.
+            let count = std::mem::take(&mut inner.dropped);
+            inner.events.push_back(Event::Lagged { count });
+        }
+        inner.events.push_back(event);
+        drop(inner);
+        self.wake.notify_one();
+        true
+    }
+
+    /// Pop the next event, waiting until one is available or the queue
+    /// closes. Returns `None` once closed and drained.
+    async fn pop(&self) -> Option<Event> {
+        loop {
+            {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(event) = inner.events.pop_front() {
+                    return Some(event);
+                }
+                if inner.closed {
+                    return None;
+                }
+            }
+            // Wait for a push or a close. `notified()` is cancel-safe: if
+            // the future is dropped while parked, the waiter is removed and
+            // a subsequent notify_one still wakes the next poll.
+            self.wake.notified().await;
+        }
+    }
+
+    /// Mark the queue closed (reader died) and wake any parked consumer.
+    fn close(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.closed = true;
+        drop(inner);
+        self.wake.notify_waiters();
+    }
+
+    /// Non-blocking pop.
+    fn try_pop(&self) -> Option<Event> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.events.pop_front()
+    }
+
+    /// Drain everything currently buffered.
+    fn drain(&self) -> Vec<Event> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(inner.events.len());
+        out.extend(inner.events.drain(..));
+        out
+    }
+
+    /// Number of buffered events (for tests / diagnostics).
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .events
+            .len()
+    }
+}
 
 /// A split connection: background reader task + mutex-guarded write half.
 #[derive(Debug)]
 pub struct Connection {
     write: Arc<Mutex<OwnedWriteHalf>>,
-    /// Weak sender: the *reader task* holds the strong sender. When the
-    /// reader dies (EOF, malformed frame, abort) the strong sender drops,
-    /// the channel closes, and [`recv`](Self::recv) returns `None` — a
-    /// dead reader is visible to event consumers instead of a silent hang.
-    events_tx: mpsc::WeakSender<Event>,
-    events_rx: mpsc::Receiver<Event>,
+    /// Shared bounded event queue (drop-oldest on overflow). The reader
+    /// task holds an `Arc` clone and marks it `closed` when it dies, so
+    /// [`recv`](Self::recv) returns `None` after draining — a dead reader
+    /// is visible to event consumers instead of a silent hang.
+    queue: Arc<EventQueue>,
     /// In-flight request slots, shared with the reader task.
     table: Table,
     /// The reader task's join handle; taken on shutdown/drop so repeated
@@ -153,25 +275,23 @@ impl Connection {
         timeout: Duration,
         peer: SocketAddr,
     ) -> Self {
-        let (events_tx, events_rx) = mpsc::channel(EVENT_CHANNEL_CAP);
+        let queue = EventQueue::new();
         let write = Arc::new(Mutex::new(write));
         let table: Table = Arc::new(StdMutex::new(HashMap::new()));
 
-        // The reader task holds the strong sender; the owner keeps a weak
-        // clone. When the reader dies, the strong sender drops and the
-        // channel closes — recv() returns None immediately.
-        let reader_tx = events_tx.clone();
+        // The reader task holds an Arc clone of the queue and marks it
+        // closed when it exits, so recv() returns None after draining.
+        let reader_queue = Arc::clone(&queue);
         let reader = tokio::spawn(reader_loop(
             read,
             Arc::clone(&write),
             Arc::clone(&table),
-            reader_tx,
+            reader_queue,
         ));
 
         Self {
             write,
-            events_tx: events_tx.downgrade(),
-            events_rx,
+            queue,
             table,
             reader: Some(reader),
             timeout,
@@ -241,9 +361,9 @@ impl Connection {
     /// Buffered events are returned immediately; otherwise waits up to
     /// `timeout` for the reader task to deliver one. Returns `Ok(None)`
     /// on timeout, or `Err` if the reader task died while waiting (the
-    /// event channel closed — see the module docs on lifetime).
+    /// queue closed and drained — see the module docs on lifetime).
     pub async fn recv_timeout(&mut self, timeout: Duration) -> Result<Option<Event>, Error> {
-        match tokio::time::timeout(timeout, self.events_rx.recv()).await {
+        match tokio::time::timeout(timeout, self.queue.pop()).await {
             Ok(Some(e)) => Ok(Some(e)),
             Ok(None) => Err(dead_reader_error()),
             Err(_) => Ok(None),
@@ -347,36 +467,28 @@ impl Connection {
     /// Next unsolicited packet (event, stray response, or ack).
     ///
     /// Blocks until one arrives; returns `None` once the reader task has
-    /// ended and the channel is drained.
+    /// ended and the queue is drained.
     pub async fn recv(&mut self) -> Option<Event> {
-        self.events_rx.recv().await
+        self.queue.pop().await
     }
 
     /// Try to receive one unsolicited packet without blocking.
     pub fn try_recv(&mut self) -> Option<Event> {
-        self.events_rx.try_recv().ok()
+        self.queue.try_pop()
     }
 
     /// Drain all buffered unsolicited packets.
     pub fn drain_events(&mut self) -> Vec<Event> {
-        let mut out = Vec::new();
-        while let Ok(e) = self.events_rx.try_recv() {
-            out.push(e);
-        }
-        out
+        self.queue.drain()
     }
 
     /// Push an event into the queue (used to inject handshake-era events).
     ///
-    /// Returns `false` if the channel is dead or full — the caller should
-    /// decide whether dropping is acceptable (it is for reconnect).
+    /// Uses the same drop-oldest policy as the reader's pushes. Returns
+    /// `false` if the queue is closed (reader/owner gone) — the caller
+    /// should decide whether dropping is acceptable (it is for reconnect).
     pub fn try_send_event(&self, event: Event) -> bool {
-        // Upgrade the weak sender: if the reader is gone, the channel is
-        // closed and upgrade fails.
-        match self.events_tx.upgrade() {
-            Some(tx) => tx.try_send(event).is_ok(),
-            None => false,
-        }
+        self.queue.push(event)
     }
 
     /// Abort the reader task, shut the write half down, and clear
@@ -395,7 +507,7 @@ impl Connection {
             let mut w = self.write.lock().await;
             let _ = w.shutdown().await;
         }
-        self.events_rx.close();
+        self.queue.close();
         self.table.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
@@ -409,33 +521,37 @@ fn dead_reader_error() -> Error {
 
 /// The reader task loop: frame packets, route replies, buffer events.
 ///
-/// Exits on EOF, a malformed frame, or when the event channel is closed
-/// (the owner is gone). Framing waits are **unbounded** — there is no
-/// socket-level idle timer; the per-request reply deadline in
-/// [`request`](Connection::request) is the only timeout in the read path.
+/// Exits on EOF, a malformed frame, or when the event queue is closed
+/// (the owner is gone). On exit it marks the queue `closed` so a parked
+/// [`recv`](Connection::recv) wakes up and returns `None` after draining.
+/// Framing waits are **unbounded** — there is no socket-level idle timer;
+/// the per-request reply deadline in [`request`](Connection::request) is
+/// the only timeout in the read path.
 async fn reader_loop(
     mut read: OwnedReadHalf,
     write: Arc<Mutex<OwnedWriteHalf>>,
     table: Table,
-    events_tx: mpsc::Sender<Event>,
+    queue: Arc<EventQueue>,
 ) {
     let mut buf = Vec::new();
     loop {
         let frame = match read_frame(&mut read, &mut buf).await {
             Ok(frame) => frame,
-            Err(()) => return, // EOF or malformed frame — reader is done.
+            Err(()) => break, // EOF or malformed frame — reader is done.
         };
 
         let header = match Header::parse(&frame[..HEADER_SIZE]) {
             Ok(h) => h,
-            Err(_) => return, // Malformed header — bail out.
+            Err(_) => break, // Malformed header — bail out.
         };
         let payload = frame[HEADER_SIZE..].to_vec();
 
-        if !dispatch(header, payload, &table, &write, &events_tx).await {
-            return; // Event channel closed — owner is gone.
+        if !dispatch(header, payload, &table, &write, &queue).await {
+            break; // Event queue closed — owner is gone.
         }
     }
+    // Reader is done: close the queue so consumers see the death.
+    queue.close();
 }
 
 /// Read one full frame (header + payload) from `buf`/socket.
@@ -470,14 +586,14 @@ async fn read_frame(read: &mut OwnedReadHalf, buf: &mut Vec<u8>) -> Result<Vec<u
 /// Route one framed packet: reply to an in-flight request, auto-ACK, or
 /// buffer as an event.
 ///
-/// Returns `false` if the event channel was closed (the owner is gone),
+/// Returns `false` if the event queue was closed (the owner is gone),
 /// signalling the reader loop to exit.
 async fn dispatch(
     header: Header,
     payload: Vec<u8>,
     table: &Table,
     write: &Arc<Mutex<OwnedWriteHalf>>,
-    events_tx: &mpsc::Sender<Event>,
+    queue: &Arc<EventQueue>,
 ) -> bool {
     let key = (header.packet_id, header.device_id);
 
@@ -566,17 +682,11 @@ async fn dispatch(
             }
         }
     };
-    // Backpressure policy: never block the reader. If the queue is
-    // full, drop the newest event (the queue keeps the oldest). A closed
-    // channel means the owner is gone: tell the reader loop to exit.
-    match events_tx.try_send(event) {
-        Ok(()) => true,
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            log::warn!("event channel full; dropping newest event (queue keeps oldest)");
-            true
-        }
-        Err(mpsc::error::TrySendError::Closed(_)) => false,
-    }
+    // Backpressure policy: never block the reader. The queue uses a
+    // drop-oldest policy (the newest state always wins) and surfaces an
+    // Event::Lagged marker after each overflow burst. A closed queue means
+    // the owner is gone: tell the reader loop to exit.
+    queue.push(event)
 }
 
 #[cfg(test)]
@@ -630,6 +740,75 @@ mod tests {
     // (which Drop takes) or observing socket EOF (which is eventual).
     // The Drop impl correctly calls handle.abort(); the guarantee is
     // "no task leak", verified by code review and the shutdown() path.
+
+    /// A1 regression: the event queue must use a drop-*oldest* policy and
+    /// surface an `Event::Lagged` marker after an overflow burst, so the
+    /// consumer knows its view may be incomplete.
+    #[tokio::test]
+    async fn event_queue_drops_oldest_and_marks_lagged() {
+        let queue = EventQueue::new();
+
+        // Fill the queue to capacity.
+        for i in 0..EVENT_QUEUE_CAP {
+            assert!(queue.push(Event::UnknownResponse {
+                device_id: DeviceId(i as u32),
+                packet_id: 1,
+                payload: vec![i as u8],
+            }));
+        }
+        assert_eq!(queue.len(), EVENT_QUEUE_CAP);
+
+        // One more push: the oldest event (device 0) must be evicted and a
+        // Lagged marker appended immediately (queue temporarily CAP+1).
+        assert!(queue.push(Event::UnknownResponse {
+            device_id: DeviceId(999),
+            packet_id: 1,
+            payload: vec![99],
+        }));
+        assert_eq!(
+            queue.len(),
+            EVENT_QUEUE_CAP + 1,
+            "evicted slot taken by Lagged marker"
+        );
+
+        // The first event is now device 1 (device 0 was evicted).
+        let first = queue.try_pop().unwrap();
+        match first {
+            Event::UnknownResponse { device_id, .. } => {
+                assert_eq!(
+                    device_id,
+                    DeviceId(1),
+                    "oldest event (device 0) should be evicted"
+                );
+            }
+            other => panic!("expected UnknownResponse, got {other:?}"),
+        }
+
+        // Drain the rest and find the Lagged marker.
+        let mut found_lagged = false;
+        while let Some(ev) = queue.try_pop() {
+            if let Event::Lagged { count } = ev {
+                assert_eq!(count, 1, "exactly one event was dropped");
+                found_lagged = true;
+                break;
+            }
+        }
+        assert!(
+            found_lagged,
+            "expected an Event::Lagged marker after overflow"
+        );
+    }
+
+    /// A1 regression: pushing to a closed queue returns false (the reader
+    /// loop uses this to detect the owner is gone).
+    #[tokio::test]
+    async fn push_to_closed_queue_returns_false() {
+        let queue = EventQueue::new();
+        queue.close();
+        assert!(!queue.push(Event::DeviceListUpdated));
+        // pop drains nothing and returns None immediately.
+        assert!(queue.pop().await.is_none());
+    }
 
     /// C2 regression: when the reader task dies (EOF), the event channel
     /// must close so `recv()` returns `None` and consumers see the death

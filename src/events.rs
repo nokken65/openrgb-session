@@ -184,6 +184,22 @@ pub enum Event {
         /// Raw payload bytes.
         payload: Vec<u8>,
     },
+
+    /// The connection's event queue overflowed and `count` events were
+    /// dropped to make room for newer ones.
+    ///
+    /// The queue uses a drop-*oldest* policy (the newest state always wins,
+    /// which matters for animation frames and `DeviceListUpdated`), so the
+    /// dropped events are the *oldest* ones. A `Lagged` marker is queued
+    /// after each overflow burst so consumers know their view may be
+    /// incomplete and should re-sync (e.g. call [`refresh_device_ids`] or
+    /// re-fetch controller data).
+    ///
+    /// [`refresh_device_ids`]: crate::Client::refresh_device_ids
+    Lagged {
+        /// How many events were dropped since the last `Lagged` marker.
+        count: u64,
+    },
 }
 
 impl Event {
