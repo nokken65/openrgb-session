@@ -343,23 +343,30 @@ impl Client {
                 // Only clear cache for packets that actually mutate device state.
                 // An error Ack for fire-and-forget packets (UpdateLeds, SetCustomMode)
                 // doesn't change the descriptor — just keep the cached data.
-                let cache_mutating = matches!(
-                    *acked_packet_id,
-                    1000 // ResizeZone
-                    | 1001 // ClearSegments
-                    | 1002 // AddSegment
-                    | 1003 // ConfigureZone
-                    | 1004 // ConfigureDevice
-                    | 1005 // SetHidden
-                    | 1130 // SetDeviceSpecificConfiguration
-                    | 1131 // SetDeviceSpecificZoneConfiguration
-                );
+                // L-9: derive from PacketId enum instead of magic literals.
+                let cache_mutating = [
+                    crate::protocol::PacketId::ResizeZone,
+                    crate::protocol::PacketId::ClearSegments,
+                    crate::protocol::PacketId::AddSegment,
+                    crate::protocol::PacketId::ConfigureZone,
+                    crate::protocol::PacketId::ConfigureDevice,
+                    crate::protocol::PacketId::SetHidden,
+                    crate::protocol::PacketId::SetDeviceSpecificConfiguration,
+                    crate::protocol::PacketId::SetDeviceSpecificZoneConfiguration,
+                ]
+                .iter()
+                .any(|id| id.as_raw() == *acked_packet_id);
                 if cache_mutating {
                     log::warn!(
                         "server rejected cache-mutating packet {acked_packet_id:#x} for {device_id:?}: {status:?}; dropping optimistic cache entry"
                     );
                     self.drop_cache_entry(*device_id);
                 }
+            }
+            // L-9: keep client.server_flags in sync if the server pushes
+            // an update after the handshake (capability gates rely on it).
+            Event::ServerFlags(flags) => {
+                self.server_flags = *flags;
             }
             _ => {}
         }
