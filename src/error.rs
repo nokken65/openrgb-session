@@ -28,9 +28,17 @@ pub enum Error {
     ///
     /// Raised immediately when the server answers an error ACK (e.g.
     /// `ErrorInvalidId`) instead of the expected response — no need to
-    /// wait for the read timeout.
-    #[error("server rejected the request: {0:?}")]
-    ServerRejected(AckStatus),
+    /// wait for the read timeout. Carries the packet ID and device ID of
+    /// the rejected request so the caller knows *what* was rejected (L-8).
+    #[error("server rejected packet {} for device {device_id:?}: {status:?}", packet_id.as_raw())]
+    ServerRejected {
+        /// Packet ID of the rejected request.
+        packet_id: crate::protocol::PacketId,
+        /// Device the request targeted.
+        device_id: crate::protocol::DeviceId,
+        /// The rejection status the server sent.
+        status: AckStatus,
+    },
 
     /// Client-side condition detected before any packet was sent.
     #[error(transparent)]
@@ -94,6 +102,17 @@ pub enum ProtocolError {
     /// Server does not support protocol v6.
     #[error("server protocol version {0} is not supported (need 6+)")]
     UnsupportedProtocolVersion(u32),
+
+    /// A reply arrived with an unexpected length — neither too short
+    /// (that's [`UnexpectedEof`](Self::UnexpectedEof)) nor matching the
+    /// exact size the protocol mandates.
+    #[error("invalid reply length: expected {expected} bytes, got {got}")]
+    InvalidLength {
+        /// Exact byte count the protocol requires.
+        expected: usize,
+        /// Byte count actually received.
+        got: usize,
+    },
 
     /// `data_size` field does not match actual payload size.
     #[error("data_size mismatch: declared {declared}, but {actual} bytes follow the field")]
@@ -179,16 +198,14 @@ pub enum ProtocolError {
     #[error("invalid zone index {0}: must be >= 0 for this packet")]
     InvalidZoneIndex(i32),
 
-    /// Value is too large for a signed wire field.
+    /// A value that must be non-negative on the wire is negative.
     ///
-    /// Guards against silent wraparound: e.g. `u32::MAX` cast to `i32`
-    /// would travel the wire as `-1`.
-    #[error(
-        "{field} value {value} is out of range for a signed 32-bit wire field (max {})",
-        i32::MAX
-    )]
+    /// Guards against silent sign flip: negative `zone_idx`/`new_size`
+    /// values travel the wire as unsigned-looking fields and would be
+    /// misinterpreted by the server.
+    #[error("{field} value {value} is negative (must be >= 0 for this packet)")]
     NegativeValue {
-        /// Name of the field that couldn't be represented.
+        /// Name of the offending field (e.g. `"zone_idx"`).
         field: &'static str,
         /// The offending value.
         value: i64,

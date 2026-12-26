@@ -536,8 +536,10 @@ async fn negotiate_protocol(conn: &mut Connection) -> Result<u32, Error> {
         .request(PacketId::RequestProtocolVersion, DeviceId(0), &payload)
         .await?;
     if version_payload.len() != 4 {
-        return Err(Error::Protocol(ProtocolError::UnexpectedEof {
-            needed: 4,
+        // L-6: precise diagnostics — UnexpectedEof would be misleading
+        // when the reply is too LONG, not too short.
+        return Err(Error::Protocol(ProtocolError::InvalidLength {
+            expected: 4,
             got: version_payload.len(),
         }));
     }

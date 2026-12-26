@@ -752,7 +752,11 @@ async fn dispatch(
                         AckStatus::Ok => {
                             Err(Error::Protocol(ProtocolError::EmptyAckForDataRequest))
                         }
-                        other => Err(Error::ServerRejected(other)),
+                        other => Err(Error::ServerRejected {
+                            packet_id: acked_id,
+                            device_id: header.device_id,
+                            status: other,
+                        }),
                     };
                     if tx.send(result).is_ok() {
                         return true;
