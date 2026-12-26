@@ -7,6 +7,10 @@ use crate::protocol::DeviceId;
 use thiserror::Error;
 
 /// Top-level error type used throughout the crate.
+///
+/// `#[non_exhaustive]` (R-14): new variants may be added in any release,
+/// so external matches must include a wildcard arm.
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum Error {
     /// Underlying I/O failure (socket closed, connection reset, etc.).
@@ -57,6 +61,10 @@ pub enum Error {
 }
 
 /// Errors that occur while parsing or serializing wire-level messages.
+///
+/// `#[non_exhaustive]` (R-14): new variants may be added in any release,
+/// so external matches must include a wildcard arm.
+#[non_exhaustive]
 #[derive(Debug, Clone, Error)]
 pub enum ProtocolError {
     /// Buffer ended before we could read the requested number of bytes.
@@ -248,6 +256,10 @@ pub enum ProtocolError {
 }
 
 /// Errors for client-side operations that never reach the server.
+///
+/// `#[non_exhaustive]` (R-14): new variants may be added in any release,
+/// so external matches must include a wildcard arm.
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum ClientError {
     /// The operation requires local client status, which this client
