@@ -7,8 +7,17 @@ use crate::protocol::ByteReader;
 /// after the count. `count` entries in the raw blob.
 pub fn parse_i2c_bus_info(payload: &[u8]) -> Result<(u16, Vec<u8>), ProtocolError> {
     let mut r = ByteReader::new(payload);
-    let _data_size = r.read_u32()?;
+    let data_size = r.read_u32()?;
     let count = r.read_u16()?;
+    // L-13: data_size is self-inclusive; a mismatch means the payload was
+    // truncated or extended in transit. Log (not fatal) — the raw blob is
+    // still surfaced — matching the policy in events.rs.
+    if data_size as usize != payload.len() {
+        log::warn!(
+            "I2cBusInfo: data_size mismatch (declared {data_size}, got {})",
+            payload.len()
+        );
+    }
     Ok((count, payload[6..].to_vec()))
 }
 
@@ -41,7 +50,14 @@ pub struct HidDeviceInfo {
 /// Parse a `GetHidDeviceInfo` response payload.
 pub fn parse_hid_device_info(payload: &[u8]) -> Result<Vec<HidDeviceInfo>, ProtocolError> {
     let mut r = ByteReader::new(payload);
-    let _data_size = r.read_u32()?;
+    let data_size = r.read_u32()?;
+    // L-13: warn on self-inclusive data_size mismatch (non-fatal).
+    if data_size as usize != payload.len() {
+        log::warn!(
+            "HidDeviceInfo: data_size mismatch (declared {data_size}, got {})",
+            payload.len()
+        );
+    }
     let count = r.read_u16()? as usize;
     // Cap the pre-allocation by the remaining buffer: every entry needs
     // at least 10 bytes of fixed fields, so a lying count can't force a
@@ -83,7 +99,14 @@ pub struct UsbDeviceInfo {
 /// Parse a `GetUsbDeviceInfo` response payload.
 pub fn parse_usb_device_info(payload: &[u8]) -> Result<Vec<UsbDeviceInfo>, ProtocolError> {
     let mut r = ByteReader::new(payload);
-    let _data_size = r.read_u32()?;
+    let data_size = r.read_u32()?;
+    // L-13: warn on self-inclusive data_size mismatch (non-fatal).
+    if data_size as usize != payload.len() {
+        log::warn!(
+            "UsbDeviceInfo: data_size mismatch (declared {data_size}, got {})",
+            payload.len()
+        );
+    }
     let count = r.read_u16()? as usize;
     // Cap by remaining buffer: each entry needs >= 4 bytes of fixed fields.
     let mut devices = Vec::with_capacity(count.min(r.remaining() / 4));
@@ -102,7 +125,14 @@ pub fn parse_usb_device_info(payload: &[u8]) -> Result<Vec<UsbDeviceInfo>, Proto
 /// Parse a `GetSerialPorts` response payload.
 pub fn parse_serial_ports(payload: &[u8]) -> Result<Vec<String>, ProtocolError> {
     let mut r = ByteReader::new(payload);
-    let _data_size = r.read_u32()?;
+    let data_size = r.read_u32()?;
+    // L-13: warn on self-inclusive data_size mismatch (non-fatal).
+    if data_size as usize != payload.len() {
+        log::warn!(
+            "SerialPorts: data_size mismatch (declared {data_size}, got {})",
+            payload.len()
+        );
+    }
     let count = r.read_u16()? as usize;
     // Cap by remaining buffer: each string needs >= 1 byte (just the NUL).
     let mut ports = Vec::with_capacity(count.min(r.remaining()));
@@ -129,7 +159,14 @@ pub struct UsbSerialPort {
 /// Parse a `GetUsbSerialPorts` response payload.
 pub fn parse_usb_serial_ports(payload: &[u8]) -> Result<Vec<UsbSerialPort>, ProtocolError> {
     let mut r = ByteReader::new(payload);
-    let _data_size = r.read_u32()?;
+    let data_size = r.read_u32()?;
+    // L-13: warn on self-inclusive data_size mismatch (non-fatal).
+    if data_size as usize != payload.len() {
+        log::warn!(
+            "UsbSerialPorts: data_size mismatch (declared {data_size}, got {})",
+            payload.len()
+        );
+    }
     let count = r.read_u16()? as usize;
     // Cap by remaining buffer: each entry needs >= 4 bytes of fixed fields.
     let mut ports = Vec::with_capacity(count.min(r.remaining() / 4));

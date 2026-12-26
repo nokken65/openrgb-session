@@ -22,7 +22,15 @@ pub struct PluginInfo {
 /// Parse a `GetPluginList` response payload.
 pub fn parse_plugin_list(payload: &[u8]) -> Result<Vec<PluginInfo>, ProtocolError> {
     let mut r = ByteReader::new(payload);
-    let _data_size = r.read_u32()?;
+    let data_size = r.read_u32()?;
+    // L-13: warn on self-inclusive data_size mismatch (non-fatal),
+    // matching the policy in events.rs and device_info.rs.
+    if data_size as usize != payload.len() {
+        log::warn!(
+            "PluginList: data_size mismatch (declared {data_size}, got {})",
+            payload.len()
+        );
+    }
     let count = r.read_u16()? as usize;
     // Cap by remaining buffer: each entry needs >= 8 bytes of fixed fields.
     let mut plugins = Vec::with_capacity(count.min(r.remaining() / 8));
