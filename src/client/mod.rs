@@ -553,3 +553,15 @@ async fn negotiate_protocol(conn: &mut Connection) -> Result<u32, Error> {
     let mut r = ByteReader::new(&version_payload);
     Ok(r.read_u32()?)
 }
+
+// Audit 06 recommendation: lock the Send+Sync guarantees of the main
+// public types at compile time. `Client` shares state through Arc/Mutex
+// internally (write half, in-flight table, event queue), so it must stay
+// Send+Sync for `Arc<Client>` sharing; a future field holding a
+// !Send/!Sync type must fail the build, not docs.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Client>();
+    assert_send_sync::<super::Command>();
+    assert_send_sync::<crate::events::Event>();
+};
