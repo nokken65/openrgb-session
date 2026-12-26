@@ -43,7 +43,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -193,7 +192,8 @@ impl EventQueue {
         self.wake.notify_waiters();
     }
 
-    /// Non-blocking pop.
+    /// Non-blocking pop (used by [`EventQueue::drain`] callers and tests).
+    #[cfg(test)]
     fn try_pop(&self) -> Option<Event> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.events.pop_front()
@@ -219,8 +219,12 @@ impl EventQueue {
 }
 
 /// A split connection: background reader task + mutex-guarded write half.
+///
+/// Internal plumbing of [`Client`](super::Client) — not part of the
+/// public API. Constructed only via [`spawn`](Self::spawn), which is
+/// `pub(crate)`; external code has no way to build one.
 #[derive(Debug)]
-pub struct Connection {
+pub(crate) struct Connection {
     write: Arc<Mutex<OwnedWriteHalf>>,
     /// Shared bounded event queue (drop-oldest on overflow). The reader
     /// task holds an `Arc` clone and marks it `closed` when it dies, so
@@ -234,7 +238,6 @@ pub struct Connection {
     pub(crate) reader: Option<tokio::task::JoinHandle<()>>,
     /// Per-request reply deadline applied by [`request`](Self::request).
     timeout: Duration,
-    peer: SocketAddr,
 }
 
 impl Drop for Connection {
@@ -260,22 +263,11 @@ impl Connection {
     /// Split a connected stream and spawn the reader task.
     pub(crate) fn spawn(stream: super::stream::ProtocolStream) -> Self {
         let timeout = stream.timeout();
-        let peer = stream.peer_addr().unwrap_or_else(|_| {
-            // Should never happen for a live TcpStream; log so a silent
-            // 0.0.0.0:0 in diagnostics is traceable.
-            log::debug!("peer_addr unavailable on fresh stream; using 0.0.0.0:0");
-            SocketAddr::from(([0, 0, 0, 0], 0))
-        });
         let (read, write) = stream.into_split();
-        Self::from_halves(read, write, timeout, peer)
+        Self::from_halves(read, write, timeout)
     }
 
-    fn from_halves(
-        read: OwnedReadHalf,
-        write: OwnedWriteHalf,
-        timeout: Duration,
-        peer: SocketAddr,
-    ) -> Self {
+    fn from_halves(read: OwnedReadHalf, write: OwnedWriteHalf, timeout: Duration) -> Self {
         let queue = EventQueue::new();
         let write = Arc::new(Mutex::new(write));
         let table: Table = Arc::new(StdMutex::new(HashMap::new()));
@@ -296,27 +288,17 @@ impl Connection {
             table,
             reader: Some(reader),
             timeout,
-            peer,
         }
-    }
-
-    /// The remote address this connection is talking to.
-    pub fn peer_addr(&self) -> SocketAddr {
-        self.peer
-    }
-
-    /// Per-request reply deadline used by [`request`](Self::request).
-    pub fn timeout(&self) -> Duration {
-        self.timeout
     }
 
     /// Override the per-request reply deadline.
     ///
     /// The reader task no longer applies a socket-level timeout (framing
-    /// waits are unbounded; the reply deadline above is the only timer),
+    /// waits are unbounded; the per-request deadline is the only timer),
     /// so this affects *all subsequent* [`request`](Self::request) calls —
-    /// intended for tests and diagnostics, not routine use.
-    pub fn set_timeout(&mut self, timeout: Duration) {
+    /// used by tests to shorten the deadline, not for routine use.
+    #[cfg(test)]
+    pub(crate) fn set_timeout(&mut self, timeout: Duration) {
         self.timeout = timeout;
     }
 
@@ -363,7 +345,7 @@ impl Connection {
     /// `timeout` for the reader task to deliver one. Returns `Ok(None)`
     /// on timeout, or `Err` if the reader task died while waiting (the
     /// queue closed and drained — see the module docs on lifetime).
-    pub async fn recv_timeout(&mut self, timeout: Duration) -> Result<Option<Event>, Error> {
+    pub(crate) async fn recv_timeout(&mut self, timeout: Duration) -> Result<Option<Event>, Error> {
         match tokio::time::timeout(timeout, self.queue.pop()).await {
             Ok(Some(e)) => Ok(Some(e)),
             Ok(None) => Err(dead_reader_error()),
@@ -469,17 +451,12 @@ impl Connection {
     ///
     /// Blocks until one arrives; returns `None` once the reader task has
     /// ended and the queue is drained.
-    pub async fn recv(&mut self) -> Option<Event> {
+    pub(crate) async fn recv(&mut self) -> Option<Event> {
         self.queue.pop().await
     }
 
-    /// Try to receive one unsolicited packet without blocking.
-    pub fn try_recv(&mut self) -> Option<Event> {
-        self.queue.try_pop()
-    }
-
     /// Drain all buffered unsolicited packets.
-    pub fn drain_events(&mut self) -> Vec<Event> {
+    pub(crate) fn drain_events(&mut self) -> Vec<Event> {
         self.queue.drain()
     }
 
@@ -488,7 +465,7 @@ impl Connection {
     /// Uses the same drop-oldest policy as the reader's pushes. Returns
     /// `false` if the queue is closed (reader/owner gone) — the caller
     /// should decide whether dropping is acceptable (it is for reconnect).
-    pub fn try_send_event(&self, event: Event) -> bool {
+    pub(crate) fn try_send_event(&self, event: Event) -> bool {
         self.queue.push(event)
     }
 
@@ -497,7 +474,7 @@ impl Connection {
     ///
     /// Used by `reconnect` to release the old connection before opening
     /// a new one. Idempotent, and also runs implicitly on `Drop`.
-    pub async fn shutdown(&mut self) {
+    pub(crate) async fn shutdown(&mut self) {
         // JoinHandle::await consumes the handle — take it out so
         // repeated shutdown calls stay idempotent.
         if let Some(handle) = self.reader.take() {
@@ -873,12 +850,7 @@ mod tests {
                 .unwrap();
             stream.into_split()
         };
-        let mut conn = Connection::from_halves(
-            read,
-            write,
-            Duration::from_secs(5),
-            SocketAddr::from(([127, 0, 0, 1], 1234)),
-        );
+        let mut conn = Connection::from_halves(read, write, Duration::from_secs(5));
 
         // Server accepts then immediately drops the socket → reader sees EOF.
         let server = tokio::spawn(async move {

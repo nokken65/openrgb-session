@@ -100,8 +100,9 @@ use crate::fingerprint::DeviceFingerprint;
 use crate::protocol::packets::ControllerData;
 use crate::protocol::{ByteReader, ByteWriter, DeviceId, Header, PacketId};
 
+use connection::Connection;
+
 pub use command::Command;
-pub use connection::Connection;
 pub use stream::ProtocolStream;
 
 /// Async OpenRGB v6 client.

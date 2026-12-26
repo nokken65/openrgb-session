@@ -75,9 +75,9 @@ impl ProtocolStream {
 
     /// Override the timeout applied to each [`read`](Self::read) call.
     ///
-    /// **Note:** once the stream is handed to
-    /// [`Connection::spawn`](crate::client::Connection), the reader task
-    /// snapshots the timeout a single time — later calls here do **not**
+    /// **Note:** once the stream is handed to the connection layer
+    /// (`Connection::spawn`), the reader task snapshots the timeout a
+    /// single time — later calls here do **not**
     /// affect the client's request/event path. Use this only while
     /// driving a [`ProtocolStream`] directly.
     pub fn set_timeout(&mut self, timeout: Duration) {
