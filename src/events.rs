@@ -289,7 +289,10 @@ impl Event {
             let mut r = ByteReader::new(payload);
             let Ok(count) = r.read_u16() else {
                 return Some(SignalUpdatePayload::ParseErr(
-                    ProtocolError::UnexpectedEof { needed: 2, got: 0 },
+                    ProtocolError::UnexpectedEof {
+                        needed: 2,
+                        got: payload.len(),
+                    },
                 ));
             };
             let count = count as usize;

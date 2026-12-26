@@ -50,6 +50,12 @@ impl Color {
     /// - `h` — hue in degrees `[0, 360)` (wraps on overflow)
     /// - `s` — saturation in `[0, 1]`
     /// - `v` — value (brightness) in `[0, 1]`
+    ///
+    /// # Precision note
+    ///
+    /// Very large hue values (e.g. `1e10`) may produce unexpected results
+    /// due to `f32` precision limits when computing `rem_euclid(360.0)`.
+    /// For practical use, keep `h` within a reasonable range (e.g. `[-720, 720]`).
     pub fn from_hsv(h: f32, s: f32, v: f32) -> Self {
         let h = h.rem_euclid(360.0);
         let s = s.clamp(0.0, 1.0);

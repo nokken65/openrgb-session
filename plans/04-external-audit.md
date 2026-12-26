@@ -1,8 +1,10 @@
 # External Audit Follow-Up (Plans/04)
 
-**Status:** Active  
-**Source:** Qwen_text_20261226_5e4uvnvwx.txt (external audit report)  
-**Scope:** Critical and medium-severity findings from external reviewer  
+**Status: COMPLETE.** All actionable items executed (C1, C2, M1, M4, L3, L4, L5, L8);
+M2 (payload clone optimization) deferred with rationale; L1/L2/L6/L7 verified as
+already fixed or not applicable; M3 (O(n) device lookup) deferred as architectural change.
+**Source:** Qwen_text_20261226_5e4uvnvwx.txt (external audit report)
+**Scope:** Critical and medium-severity findings from external reviewer
 **Priority:** High (items #1-#2), Medium (#3-#6), Low (#7-#14)
 
 ## Overview

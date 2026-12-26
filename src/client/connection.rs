@@ -157,8 +157,13 @@ impl EventQueue {
             } else {
                 inner.dropped += 1;
             }
-            if inner.dropped == 1 {
-                log::warn!("event queue full; dropping oldest event (newest kept)");
+            // Log periodically under sustained overflow (every 100 drops)
+            // so the consumer understands the scale of the problem.
+            if inner.dropped % 100 == 0 {
+                log::warn!(
+                    "event queue overflow: {} events dropped so far (newest kept)",
+                    inner.dropped
+                );
             }
             // Surface the drop counter as a Lagged marker immediately.
             let count = std::mem::take(&mut inner.dropped);
@@ -705,9 +710,23 @@ async fn dispatch(
     // 4. Otherwise: a known event, or an opaque stray response.
     let event = match parse_event(header.packet_id, header.device_id, &payload) {
         Some(Ok(event)) => event,
-        // A malformed event or an unknown packet: surface it opaquely
-        // instead of killing the reader task.
-        _ => {
+        Some(Err(e)) => {
+            // A malformed event: log the parse error at warn level so the
+            // cause is traceable, then surface opaquely instead of killing
+            // the reader task.
+            log::warn!(
+                "failed to parse event for packet {} (dev {:?}): {e}",
+                header.packet_id.as_raw(),
+                header.device_id
+            );
+            Event::UnknownResponse {
+                device_id: header.device_id,
+                packet_id: header.packet_id.as_raw(),
+                payload,
+            }
+        }
+        // An unknown packet: surface it opaquely.
+        None => {
             log::debug!(
                 "unhandled packet id {} for device {:?} ({} payload bytes)",
                 header.packet_id.as_raw(),
