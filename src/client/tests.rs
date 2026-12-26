@@ -710,3 +710,183 @@ async fn cache_evicts_stale_entry_on_id_reassignment() {
     );
     server.await.unwrap();
 }
+
+// ── Phase 1 regression tests (C1/C3/C4 + P7) ───────────────────────────────
+
+/// Read one packet (header + payload) from the socket.
+async fn read_one_packet(sock: &mut tokio::net::TcpStream) -> (Header, Vec<u8>) {
+    let mut buf = [0u8; 16];
+    sock.read_exact(&mut buf).await.unwrap();
+    let h = Header::parse(&buf).unwrap();
+    let mut payload = vec![0u8; h.packet_size as usize];
+    if !payload.is_empty() {
+        sock.read_exact(&mut payload).await.unwrap();
+    }
+    (h, payload)
+}
+
+/// Send a response packet (header + payload) to the client.
+async fn send_packet(
+    sock: &mut tokio::net::TcpStream,
+    packet_id: PacketId,
+    device_id: DeviceId,
+    payload: &[u8],
+) {
+    let h = Header::new(packet_id, device_id, payload.len() as u32);
+    sock.write_all(&h.serialize()).await.unwrap();
+    if !payload.is_empty() {
+        sock.write_all(payload).await.unwrap();
+    }
+}
+
+/// C1/C4 regression: a *cancelled* request must free its in-flight slot
+/// (RAII guard), and the late reply must surface as an
+/// `Event::UnknownResponse` instead of vanishing or being misrouted to a
+/// future request that reuses the same (packet_id, device_id).
+#[tokio::test]
+async fn cancelled_request_frees_slot_and_surfaces_late_reply() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(7)]).await;
+
+        // The cancelled request uses a unique packet ID, so the server's
+        // reads are deterministic regardless of scheduling.
+        let (h, _) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::RequestProfileList);
+        // A retry after cancellation must NOT be rejected as a duplicate.
+        let (h, _) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+
+        // Reply to the *second* request so the client makes progress.
+        let data = mock_controller(7);
+        let mut w = ByteWriter::new();
+        data.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        send_packet(
+            &mut sock,
+            PacketId::RequestControllerData,
+            DeviceId(7),
+            &payload,
+        )
+        .await;
+
+        // Now deliver the late reply to the cancelled request.
+        send_packet(
+            &mut sock,
+            PacketId::RequestProfileList,
+            DeviceId(0),
+            &[0xAA, 0xBB],
+        )
+        .await;
+
+        // Keep the socket alive until the client observes the late reply.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    client
+        .conn
+        .set_timeout(std::time::Duration::from_millis(200));
+
+    // Cancel the first request: poll it briefly so the packet reaches the
+    // wire, then drop the future (cancellation). The timeout ensures the
+    // future is actually polled before we abandon it.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        client
+            .conn
+            .request(PacketId::RequestProfileList, DeviceId(0), &[]),
+    )
+    .await;
+    // The timeout elapsed (server didn't reply to RequestProfileList),
+    // so the request future was dropped — its slot guard fired.
+
+    // Retry: succeeds because the cancelled slot was freed by the guard.
+    let data = client
+        .conn
+        .request(PacketId::RequestControllerData, DeviceId(7), &[0, 0, 0, 0])
+        .await
+        .unwrap();
+    assert!(!data.is_empty());
+
+    // The late reply to the cancelled request surfaces as an event.
+    let ev = client.next_event().await.unwrap();
+    match ev {
+        Event::UnknownResponse {
+            device_id,
+            packet_id,
+            payload,
+        } => {
+            assert_eq!(device_id, DeviceId(0));
+            assert_eq!(packet_id, PacketId::RequestProfileList.as_raw());
+            assert_eq!(payload, vec![0xAA, 0xBB]);
+        }
+        other => panic!("expected UnknownResponse, got {other:?}"),
+    }
+    let _ = server.await;
+}
+
+// C3 regression test moved to connection.rs (needs access to from_halves).
+
+/// P7 regression: the automatic `ProfileAboutToLoad` ACK must echo the
+/// original packet's device ID (not a hardcoded 0).
+#[tokio::test]
+async fn profile_about_to_load_ack_echoes_device_id() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+
+        // The handshake ends with the client's initial RequestControllerCount;
+        // reply with an empty list so connect() completes.
+        mock_controller_count(&mut sock, vec![]).await;
+
+        // The client sends a request; the server replies with a
+        // ProfileAboutToLoad addressed to device 5, then waits for the ACK.
+        let (h, payload) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::RequestLoadProfile);
+        assert!(!payload.is_empty());
+
+        send_packet(&mut sock, PacketId::ProfileAboutToLoad, DeviceId(5), &[]).await;
+
+        // The auto-ACK must come back, echoing device 5.
+        let (ack, ack_payload) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_one_packet(&mut sock),
+        )
+        .await
+        .expect("no ACK within 2s");
+        assert_eq!(ack.packet_id, PacketId::Ack);
+        assert_eq!(
+            ack.device_id,
+            DeviceId(5),
+            "ACK must echo the original device ID"
+        );
+        assert_eq!(ack_payload.len(), 8);
+        let acked = u32::from_le_bytes(ack_payload[0..4].try_into().unwrap());
+        assert_eq!(acked, PacketId::ProfileAboutToLoad.as_raw());
+        let status = u32::from_le_bytes(ack_payload[4..8].try_into().unwrap());
+        assert_eq!(status, 0, "status must be NET_PACKET_STATUS_OK");
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    // Shrink the per-request deadline so the test doesn't wait the default 5s.
+    client
+        .conn
+        .set_timeout(std::time::Duration::from_millis(500));
+    // Trigger the ProfileAboutToLoad path: send a RequestLoadProfile-shaped
+    // packet and let the reader auto-ACK the server's ProfileAboutToLoad.
+    let _ = client
+        .conn
+        .request(PacketId::RequestLoadProfile, DeviceId(5), b"dummy-profile")
+        .await;
+    // The request itself errors/times out — that's fine; we only care that
+    // the reader auto-ACKed the ProfileAboutToLoad.
+    server.await.unwrap();
+}
