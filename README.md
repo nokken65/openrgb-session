@@ -128,6 +128,26 @@ cargo run --example basic 192.168.1.5:6742
   serial/location/name) as a stable key across rescans. `resync_devices()`
   atomically re-fetches all devices and returns a diff keyed by fingerprint.
 
+## Connection semantics
+
+- **Request timeouts.** Every request is bounded by a deadline (default 5s,
+  override with `set_request_timeout`). `reconnect()` preserves the custom
+  timeout.
+- **Connection poisoning.** A write failure, write-deadline expiry, or a
+  cancelled write future can leave a partial frame on the wire, so the
+  connection is **poisoned**: subsequent operations fail with
+  `Error::ConnectionPoisoned` until `reconnect()` (or a new client) rebuilds
+  it. This trades availability for wire safety — arbitrary hardware commands
+  must never be sent on a desynchronized stream.
+- **Cancelled requests are safe.** Dropping a request future mid-wait removes
+  its slot; a late server reply is surfaced as `Event::UnknownResponse`
+  instead of being misrouted to a future request. For a *timed-out* request,
+  the slot is kept as a tombstone and the first late reply is likewise
+  absorbed.
+- **Event overflow.** The internal event queue is bounded; on overflow the
+  oldest events are dropped and an `Event::Lagged { count }` marker reports
+  how many were lost. Buffered + lagged counts are conserved.
+
 ## Protocol notes
 
 - **Device IDs** are stable 32-bit `DeviceId(u32)` in protocol v6, not array
