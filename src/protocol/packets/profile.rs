@@ -12,7 +12,15 @@ use crate::protocol::{ByteReader, ByteWriter};
 /// `ProfileListUpdated` (event).
 pub fn parse_profile_list(payload: &[u8]) -> Result<Vec<String>, ProtocolError> {
     let mut r = ByteReader::new(payload);
-    let _data_size = r.read_u32()?;
+    // R-9 (audit 07): the leading data_size must not claim more bytes
+    // than the payload actually carries — a lying counter previously
+    // went unchecked (L-13 class: silent data_size ignore).
+    let data_size = r.read_u32()?;
+    let declared =
+        usize::try_from(data_size).map_err(|_| ProtocolError::InvalidDataSize(data_size))?;
+    if declared > payload.len() {
+        return Err(ProtocolError::InvalidDataSize(data_size));
+    }
     let count = r.read_u16()? as usize;
     // Cap by remaining buffer: each entry needs >= 1 byte (just the NUL).
     let mut names = Vec::with_capacity(count.min(r.remaining()));
@@ -99,5 +107,22 @@ mod tests {
         serialize_profile_name("My Profile", &mut w);
         let bytes = w.into_bytes();
         assert_eq!(parse_null_terminated(&bytes).unwrap(), "My Profile");
+    }
+
+    /// Audit R-9 regression: a data_size counter claiming more bytes
+    /// than the payload carries must be rejected, not silently ignored.
+    #[test]
+    fn profile_list_rejects_lying_data_size() {
+        let names = vec!["Default".to_string()];
+        let mut w = ByteWriter::new();
+        serialize_profile_list(&names, &mut w).unwrap();
+        let mut bytes = w.into_bytes();
+        // Corrupt the leading data_size to claim 1 MiB.
+        bytes[0..4].copy_from_slice(&(1024 * 1024u32).to_le_bytes());
+        let err = parse_profile_list(&bytes).unwrap_err();
+        assert!(
+            matches!(err, ProtocolError::InvalidDataSize(_)),
+            "lying data_size must be rejected, got {err:?}"
+        );
     }
 }
