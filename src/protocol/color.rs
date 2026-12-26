@@ -64,6 +64,13 @@ impl Color {
     /// components are computed through this path, so `from_hsv(NaN, ..)`
     /// always yields `Color::BLACK` rather than panicking or wrapping.
     pub fn from_hsv(h: f32, s: f32, v: f32) -> Self {
+        // R-7 (audit 07): sanitize non-finite inputs explicitly. Without
+        // this, a NaN hue propagated through rem_euclid/clamp and the
+        // saturating `hp as u32` cast landed in sector 0 with c = NaN →
+        // RED-ish output, contradicting the documented BLACK behavior.
+        if !(h.is_finite() && s.is_finite() && v.is_finite()) {
+            return Color::BLACK;
+        }
         let h = h.rem_euclid(360.0);
         let s = s.clamp(0.0, 1.0);
         let v = v.clamp(0.0, 1.0);
@@ -116,9 +123,14 @@ impl Color {
 
     /// Linear interpolation: `self` at `t = 0`, `other` at `t = 1`.
     ///
-    /// `t` is clamped to `[0, 1]`. A NaN `t` clamps to 0, so the result
-    /// is `self` (never panics; saturating float casts handle the rest).
+    /// `t` is clamped to `[0, 1]`. A NaN `t` yields `self` (R-7, audit
+    /// 07: sanitized explicitly — `f32::clamp` returns NaN for NaN,
+    /// which previously flowed into the saturating casts and produced
+    /// BLACK instead of the documented `self`).
     pub fn lerp(self, other: Color, t: f32) -> Color {
+        if !t.is_finite() {
+            return self;
+        }
         let t = t.clamp(0.0, 1.0);
         let l = |a: u8, b: u8| -> u8 {
             (a as f32 + (b as f32 - a as f32) * t)
@@ -270,6 +282,28 @@ mod tests {
         let b = Color::new(200, 0, 0);
         assert_eq!(a.lerp(b, -1.0), a);
         assert_eq!(a.lerp(b, 2.0), b);
+    }
+
+    /// Audit R-7 regression: NaN/inf inputs must produce the documented
+    /// results — from_hsv yields BLACK for any non-finite component,
+    /// lerp with a non-finite t yields `self`. Before the fix, a NaN hue
+    /// flowed through the saturating casts into sector 0 (RED-ish output)
+    /// and a NaN t produced BLACK instead of `self`.
+    #[test]
+    fn non_finite_inputs_sanitized() {
+        let nan = f32::NAN;
+        let inf = f32::INFINITY;
+        assert_eq!(Color::from_hsv(nan, 1.0, 1.0), Color::BLACK);
+        assert_eq!(Color::from_hsv(0.0, nan, 1.0), Color::BLACK);
+        assert_eq!(Color::from_hsv(0.0, 1.0, nan), Color::BLACK);
+        assert_eq!(Color::from_hsv(inf, 1.0, 1.0), Color::BLACK);
+        assert_eq!(Color::from_hsv(0.0, 1.0, -inf), Color::BLACK);
+
+        let a = Color::new(10, 20, 30);
+        let b = Color::new(200, 100, 50);
+        assert_eq!(a.lerp(b, nan), a);
+        assert_eq!(a.lerp(b, inf), a);
+        assert_eq!(a.lerp(b, -inf), a);
     }
 
     #[test]
