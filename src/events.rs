@@ -692,4 +692,77 @@ mod tests {
         let event = Event::DeviceListUpdated;
         assert!(event.signal_update_payload().is_none());
     }
+
+    // ===== Golden-vector byte lock-down tests (audit rec 2) =====
+    // These tests pin the exact wire byte layout for SignalUpdate and Ack,
+    // asserting that data_size is self-inclusive (total payload length),
+    // field order, and little-endian encoding match the OpenRGB v6 protocol.
+
+    #[test]
+    fn golden_signal_update_byte_layout() {
+        // Scenario: UPDATELEDS signal with 2 colors (red, green).
+        // Expected wire: data_size(u32 LE) | reason(u32 LE) | count(u16 LE) | color1(4B) | color2(4B)
+        // data_size includes itself = 4 + 4 + 2 + 8 = 18
+        let payload = {
+            let mut w = ByteWriter::new();
+            w.write_u32(0); // placeholder for data_size
+            w.write_u32(signal_reason::UPDATELEDS); // 0 = UpdateLeds
+            w.write_u16(2); // 2 colors
+            w.write_colors(&[Color::new(255, 0, 0), Color::new(0, 255, 0)]);
+            let mut bytes = w.into_bytes();
+            let total = bytes.len() as u32;
+            bytes[..4].copy_from_slice(&total.to_le_bytes()); // patch data_size
+            bytes
+        };
+
+        // Golden bytes: ORGB expects 18 bytes total.
+        assert_eq!(payload.len(), 18, "SignalUpdate must be exactly 18 bytes");
+        assert_eq!(payload[0..4], [18, 0, 0, 0], "data_size=18 LE");
+        assert_eq!(payload[4..8], [0, 0, 0, 0], "reason=UPDATELEDS(0) LE");
+        assert_eq!(payload[8..10], [2, 0], "count=2 LE");
+        assert_eq!(payload[10..14], [255, 0, 0, 0], "color1=(255,0,0)");
+        assert_eq!(payload[14..18], [0, 255, 0, 0], "color2=(0,255,0)");
+
+        let event = parse_event(PacketId::SignalUpdate, DeviceId(1), &payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            event,
+            Event::SignalUpdate {
+                device_id: DeviceId(1),
+                reason: signal_reason::UPDATELEDS,
+                payload: payload[8..].to_vec(), // data after data_size+reason
+            }
+        );
+    }
+
+    #[test]
+    fn golden_ack_byte_layout() {
+        // Scenario: Ack for packet_id=1050, status=Ok(0).
+        // Expected wire: acked_packet_id(u32 LE) | status(u32 LE)
+        // Note: Ack has NO data_size field per the protocol spec.
+        let payload = {
+            let mut w = ByteWriter::new();
+            w.write_u32(1050);
+            w.write_u32(0); // AckStatus::Ok
+            w.into_bytes()
+        };
+
+        assert_eq!(payload.len(), 8, "Ack must be exactly 8 bytes");
+        // 1050 = 0x41A, little-endian: [0x1A, 0x04, 0x00, 0x00]
+        assert_eq!(payload[0..4], [0x1A, 0x04, 0x00, 0x00], "acked_packet_id=1050 LE");
+        assert_eq!(payload[4..8], [0, 0, 0, 0], "status=Ok(0) LE");
+
+        let event = parse_event(PacketId::Ack, DeviceId(2), &payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            event,
+            Event::Ack {
+                device_id: DeviceId(2),
+                acked_packet_id: 1050,
+                status: AckStatus::Ok,
+            }
+        );
+    }
 }
