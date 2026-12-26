@@ -359,9 +359,10 @@ impl Connection {
     /// equal those of the request. An error `Ack` for this exact request
     /// resolves with [`Error::ServerRejected`] immediately. If the future
     /// is cancelled, an RAII guard removes the slot, so a late reply is
-    /// routed to [`recv`](Self::recv) as [`Event::UnknownResponse`].
+    /// routed to the event queue as [`Event::UnknownResponse`] (surfaced
+    /// via `Client::next_event`).
     ///
-    /// The wait is bounded by [`timeout`](Self::timeout): a server that
+    /// The wait is bounded by the per-request deadline: a server that
     /// never replies surfaces [`Error::Timeout`] instead of hanging the
     /// caller forever.
     ///

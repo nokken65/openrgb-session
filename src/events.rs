@@ -454,20 +454,36 @@ fn parse_ack(device_id: DeviceId, payload: &[u8]) -> Result<Event, ProtocolError
 fn parse_detection_progress(payload: &[u8]) -> Result<Event, ProtocolError> {
     // Format: u32 data_size, u32 percent, u16 len, char[len] (null-terminated)
     let mut r = ByteReader::new(payload);
-    let _data_size = r.read_u32()?;
+    let declared = r.read_u32()?;
     let percent = r.read_u32()?;
     let message = r.read_string()?;
+    // `data_size` includes itself; a mismatch means the payload was
+    // truncated or extended in transit. Not fatal — surface the event
+    // anyway — but logged so the desync is traceable (same policy as
+    // SignalUpdate).
+    if declared as usize != payload.len() {
+        log::warn!(
+            "DetectionProgress: data_size mismatch (declared {declared}, got {})",
+            payload.len()
+        );
+    }
     Ok(Event::DetectionProgress { percent, message })
 }
 
 fn parse_logged_entry(payload: &[u8]) -> Result<Event, ProtocolError> {
     let mut r = ByteReader::new(payload);
-    let _data_size = r.read_u32()?;
+    let declared = r.read_u32()?;
     let log_level = r.read_u32()?;
     let line = r.read_u32()?;
     let timestamp = r.read_u32()?;
     let filename = r.read_string()?;
     let text = r.read_string()?;
+    if declared as usize != payload.len() {
+        log::warn!(
+            "LoggedEntry: data_size mismatch (declared {declared}, got {})",
+            payload.len()
+        );
+    }
     Ok(Event::LoggedEntry {
         log_level,
         line,

@@ -35,8 +35,7 @@ pub fn serialize_configure_device(
     w.write_u32(data_size as u32);
     w.write_u32(flags);
     w.write_u16(name_len_u16);
-    w.write_bytes(name.as_bytes());
-    w.write_u8(0);
+    w.write_null_terminated(name);
     Ok(())
 }
 
@@ -45,8 +44,7 @@ pub fn serialize_configure_device(
 /// Bare null-terminated JSON string — payload length goes in the header's
 /// `packet_size` field.
 pub fn serialize_device_specific_configuration(json: &str, w: &mut ByteWriter) {
-    w.write_bytes(json.as_bytes());
-    w.write_u8(0);
+    w.write_null_terminated(json);
 }
 
 /// Payload of `NET_PACKET_ID_RGBCONTROLLER_SETDEVICESPECIFICZONECONFIGURATION` (1131).
@@ -63,8 +61,7 @@ pub fn serialize_device_specific_zone_configuration(
     })?;
     w.write_i32(zone_idx);
     w.write_u32(size_u32);
-    w.write_bytes(json.as_bytes());
-    w.write_u8(0);
+    w.write_null_terminated(json);
     Ok(())
 }
 

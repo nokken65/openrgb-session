@@ -4,8 +4,7 @@ use crate::protocol::ByteWriter;
 
 /// Serialize a key for `GetSettings` / `GetSettingsSchema` (null-terminated).
 pub fn serialize_settings_key(key: &str, w: &mut ByteWriter) {
-    w.write_bytes(key.as_bytes());
-    w.write_u8(0);
+    w.write_null_terminated(key);
 }
 
 /// Serialize a JSON value for `SetSettings` / `ModifySettings` (null-terminated).
@@ -13,8 +12,7 @@ pub fn serialize_settings_key(key: &str, w: &mut ByteWriter) {
 /// The exact JSON structure is server-defined — see OpenRGB's
 /// `SettingsManager` for the expected key/value layout.
 pub fn serialize_settings_json(json: &str, w: &mut ByteWriter) {
-    w.write_bytes(json.as_bytes());
-    w.write_u8(0);
+    w.write_null_terminated(json);
 }
 
 #[cfg(test)]

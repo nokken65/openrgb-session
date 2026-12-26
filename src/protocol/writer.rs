@@ -117,6 +117,15 @@ impl ByteWriter {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
+    /// Write a null-terminated string: raw bytes followed by a `0x00` byte.
+    ///
+    /// This is the wire format for settings keys, profile names, client
+    /// names, and JSON blobs — strings without a length prefix.
+    pub fn write_null_terminated(&mut self, s: &str) {
+        self.write_bytes(s.as_bytes());
+        self.write_u8(0);
+    }
+
     /// Append an item count as a `u16` wire counter.
     ///
     /// Returns [`ProtocolError::TooManyItems`] instead of silently

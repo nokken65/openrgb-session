@@ -29,5 +29,10 @@ serde_json = "1"
 
 [features]
 default = []
+# Adds serde derives to protocol types and enables `Client::get_settings_typed`
+# (pulls in serde_json).
 serde = ["dep:serde", "dep:serde_json"]
+# Exposes `MockServer` and mock-data helpers (`ControllerData::mock_simple`,
+# ...) for building fake OpenRGB servers in integration tests of downstream
+# crates. Pulls in tokio (already a hard dependency).
 test-utils = []

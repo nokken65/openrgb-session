@@ -38,8 +38,7 @@ pub fn serialize_profile_list(names: &[String], w: &mut ByteWriter) -> Result<()
 /// Serialize a profile name for `SaveProfile`, `LoadProfile`, `DeleteProfile`,
 /// `DownloadProfile` — a bare null-terminated string (no length prefix).
 pub fn serialize_profile_name(name: &str, w: &mut ByteWriter) {
-    w.write_bytes(name.as_bytes());
-    w.write_u8(0);
+    w.write_null_terminated(name);
 }
 
 /// Parse a bare null-terminated string (server response for `DownloadProfile`,
@@ -53,9 +52,14 @@ pub fn parse_null_terminated(payload: &[u8]) -> Result<String, ProtocolError> {
     Ok(s.to_owned())
 }
 
-/// Serialize JSON payload for `UploadProfile` — null-terminated.
+/// Serialize JSON payload for `UploadProfile`.
+///
+/// The profile is a bare null-terminated JSON string on the wire — no
+/// length prefix, no special encoding. This exists only as a named alias
+/// for `UploadProfile` call sites; it is identical to
+/// [`serialize_profile_name`].
 pub fn serialize_json(json: &str, w: &mut ByteWriter) {
-    serialize_profile_name(json, w);
+    w.write_null_terminated(json);
 }
 
 #[cfg(test)]
