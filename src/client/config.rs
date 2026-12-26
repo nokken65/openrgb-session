@@ -207,14 +207,20 @@ impl Client {
                     zone.flags |= zone_flag::MANUALLY_CONFIGURED_SIZE;
                 }
             }
-            // The controller-level `leds`/`colors` vectors are a flat layout
-            // spanning all zones; the wire protocol gives no way to know how
-            // the resize redistributes LEDs across zones, so they can't be
-            // updated accurately here. Drop them and mark the cache stale —
-            // the next access re-fetches authoritative data. This keeps
+            // The controller-level `leds`/`colors`/`led_display_names`
+            // vectors are a flat layout spanning all zones; the wire
+            // protocol gives no way to know how the resize redistributes
+            // LEDs across zones, so they can't be updated accurately here.
+            // Drop them and mark the descriptor stale — layout-dependent
+            // methods (e.g. `set_all_leds`) refuse to act until a fresh
+            // fetch repopulates the cache. The server's `SignalUpdate`
+            // (applied automatically by event polling) or an explicit
+            // `get_controller_data` clears the marker. This keeps
             // `total_leds()` consistent with the zone descriptors.
             cached.leds.clear();
             cached.colors.clear();
+            cached.led_display_names.clear();
+            self.mark_stale(id);
         }
         Ok(())
     }

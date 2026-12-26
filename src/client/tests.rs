@@ -477,11 +477,39 @@ async fn resize_zone_sends_packet() {
         sock.read_exact(&mut payload).await.unwrap();
         assert_eq!(i32::from_le_bytes(payload[0..4].try_into().unwrap()), 0);
         assert_eq!(i32::from_le_bytes(payload[4..8].try_into().unwrap()), 47);
+
+        // A3: after the resize the cached layout is stale, so the zone
+        // descriptor in the cache is later reconciled by a fresh fetch.
+        // Serve that refetch with the resized geometry.
+        let (h, _) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        let mut resized = mock_controller(7);
+        resized.zones[0].flags = crate::consts::zone_flag::MANUALLY_CONFIGURABLE_SIZE;
+        resized.zones[0].leds_count = 47;
+        resized.leds = vec![LedData { name: "L".into() }; 47];
+        let mut w = ByteWriter::new();
+        resized.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        send_packet(
+            &mut sock,
+            PacketId::RequestControllerData,
+            DeviceId(7),
+            &payload,
+        )
+        .await;
     });
 
     let mut client = Client::connect(addr).await.unwrap();
     client.resize_zone(DeviceId(7), 0, 47).await.unwrap();
     assert_eq!(client.cached(DeviceId(7)).unwrap().zones[0].leds_count, 47);
+    // A3: the resize marked the cached layout stale...
+    assert!(client.is_stale(DeviceId(7)));
+    // ...and the next layout-dependent access re-fetches authoritative data.
+    client
+        .set_all_leds(DeviceId(7), Color::new(1, 2, 3))
+        .await
+        .unwrap();
+    assert!(!client.is_stale(DeviceId(7)));
     server.await.unwrap();
 }
 
@@ -1062,5 +1090,140 @@ async fn error_ack_rolls_back_cache() {
         client.cached(DeviceId(7)).is_none(),
         "error Ack must drop the unconfirmed optimistic cache entry"
     );
+    let _ = server.await;
+}
+
+// ── Phase 2 regression tests (A3: stale-layout handling) ───────────────────
+
+/// A3: after `resize_zone` the cached LED layout is marked stale, and
+/// `set_all_leds` must re-fetch authoritative geometry before serializing
+/// instead of silently sending a packet sized against the stale layout.
+#[tokio::test]
+async fn set_all_leds_after_resize_refetches() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(7)]).await;
+
+        // Auto-fetch by resize_zone: serve the resizable controller.
+        let (h, _) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        let mut data = mock_controller(7);
+        data.zones[0].flags = crate::consts::zone_flag::MANUALLY_CONFIGURABLE_SIZE;
+        let mut w = ByteWriter::new();
+        data.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        send_packet(
+            &mut sock,
+            PacketId::RequestControllerData,
+            DeviceId(7),
+            &payload,
+        )
+        .await;
+
+        // ResizeZone(0, 5).
+        let (h, _) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::ResizeZone);
+
+        // set_all_leds re-fetches because the layout is stale. Serve the
+        // post-resize geometry (5 LEDs).
+        let (h, _) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        let mut resized = mock_controller(7);
+        resized.zones[0].flags = crate::consts::zone_flag::MANUALLY_CONFIGURABLE_SIZE;
+        resized.zones[0].leds_count = 5;
+        resized.leds = vec![LedData { name: "L".into() }; 5];
+        let mut w = ByteWriter::new();
+        resized.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        send_packet(
+            &mut sock,
+            PacketId::RequestControllerData,
+            DeviceId(7),
+            &payload,
+        )
+        .await;
+
+        // UpdateLeds must now carry exactly 5 colors (2 + 5*4 = 22 bytes),
+        // not the stale 3-LED layout's 14.
+        let (h, payload) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::UpdateLeds);
+        assert_eq!(payload.len(), 22, "stale LED count was used");
+        let count = u16::from_le_bytes(payload[0..2].try_into().unwrap());
+        assert_eq!(count, 5);
+
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    client.resize_zone(DeviceId(7), 0, 5).await.unwrap();
+    assert!(client.is_stale(DeviceId(7)));
+    client
+        .set_all_leds(DeviceId(7), Color::new(9, 8, 7))
+        .await
+        .unwrap();
+    assert!(!client.is_stale(DeviceId(7)));
+    let _ = server.await;
+}
+
+/// A3: a `SignalUpdate` carrying a fresh descriptor clears the stale mark
+/// automatically — the server's confirmation repopulates the layout.
+#[tokio::test]
+async fn signal_update_clears_stale_mark() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(7)]).await;
+
+        // Serve the client's RequestControllerData(7) first (pushes sent
+        // before any request existed would otherwise arrive with no reader
+        // ordering guarantee against the handshake).
+        let (h, _) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        let data = mock_controller(7);
+        let mut w = ByteWriter::new();
+        data.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        send_packet(
+            &mut sock,
+            PacketId::RequestControllerData,
+            DeviceId(7),
+            &payload,
+        )
+        .await;
+
+        // Push a fresh descriptor for device 7 with the post-resize geometry.
+        let mut fresh = mock_controller(7);
+        fresh.zones[0].leds_count = 5;
+        fresh.leds = vec![LedData { name: "L".into() }; 5];
+        let mut w = ByteWriter::new();
+        fresh.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        let mut su = Vec::with_capacity(4 + payload.len());
+        su.extend_from_slice(&crate::events::signal_reason::CONFIGUREZONE.to_le_bytes());
+        su.extend_from_slice(&payload);
+        send_packet(&mut sock, PacketId::SignalUpdate, DeviceId(7), &su).await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    client.get_controller_data(DeviceId(7)).await.unwrap();
+    client.mark_stale(DeviceId(7));
+    assert!(client.is_stale(DeviceId(7)));
+
+    let ev = client.next_event().await.unwrap();
+    assert!(matches!(ev, Event::SignalUpdate { .. }));
+    assert!(
+        !client.is_stale(DeviceId(7)),
+        "SignalUpdate with fresh data must clear the stale mark"
+    );
+    assert_eq!(client.cached(DeviceId(7)).unwrap().leds.len(), 5);
     let _ = server.await;
 }

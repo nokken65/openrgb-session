@@ -57,12 +57,28 @@ impl Client {
 
     /// Set every LED on a controller to the same color.
     ///
-    /// Uses the cache to determine the LED count; fetches if not cached.
+    /// Uses the cache to determine the LED count; fetches if not cached or
+    /// if the cached descriptor's layout is stale (e.g. after a zone resize)
+    /// — sending a packet sized against a stale layout would silently
+    /// write the wrong number of colors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::StaleCache`](crate::error::ClientError::StaleCache)
+    /// if the cached layout is stale and the re-fetch fails, so a wrong-sized
+    /// packet is never sent.
     pub async fn set_all_leds(&mut self, id: DeviceId, color: Color) -> Result<(), Error> {
-        if !self.cache.contains_key(&id) {
+        if !self.cache.contains_key(&id) || self.is_stale(id) {
             self.get_controller_data(id).await?;
         }
         let count = self.cache[&id].leds.len();
+        if count == 0 {
+            // A descriptor with zero LEDs means the cache doesn't reflect
+            // the device (e.g. a layout-invalidated entry whose re-fetch
+            // hasn't landed yet). Serialize nothing rather than silently
+            // sending an empty color list the server may misinterpret.
+            return Err(Error::Client(crate::error::ClientError::StaleCache(id)));
+        }
         // Serialize the repeated color directly instead of materializing a
         // `vec![color; count]` per call — hot loops call this every frame.
         let mut w = ByteWriter::new();

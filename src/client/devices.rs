@@ -38,6 +38,7 @@ impl Client {
             // entries behind when IDs were reused across the rescan.
             self.cache.clear();
             self.fingerprint_index.clear();
+            self.stale.clear();
         }
         Ok(())
     }
@@ -94,6 +95,24 @@ impl Client {
         }
         self.fingerprint_index.insert(fp, id);
         self.cache.insert(id, data);
+        // A freshly fetched descriptor is authoritative — the layout can no
+        // longer be stale.
+        self.stale.remove(&id);
+    }
+
+    /// Mark a controller's cached LED layout as stale.
+    ///
+    /// Used after a geometry change ([`resize_zone`](Self::resize_zone))
+    /// invalidates the flat `leds`/`colors` vectors: methods that build
+    /// packets from the layout refuse to act until a fresh fetch repopulates
+    /// the cache.
+    pub(crate) fn mark_stale(&mut self, id: DeviceId) {
+        self.stale.insert(id);
+    }
+
+    /// Whether the cached descriptor for `id` has a stale LED layout.
+    pub(crate) fn is_stale(&self, id: DeviceId) -> bool {
+        self.stale.contains(&id)
     }
 
     /// Remove a controller's cache and fingerprint entries.

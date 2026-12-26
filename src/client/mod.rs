@@ -138,6 +138,14 @@ pub struct Client {
     device_ids: Vec<DeviceId>,
     cache: HashMap<DeviceId, ControllerData>,
     fingerprint_index: HashMap<DeviceFingerprint, DeviceId>,
+    /// Controllers whose cached descriptor's LED *layout* is known to be
+    /// stale (e.g. after [`resize_zone`](Client::resize_zone) changed the
+    /// zone geometry). The flat `leds`/`colors`/`led_display_names` vectors
+    /// were invalidated; methods that build packets from them
+    /// (`set_all_leds`, …) refuse to act until a fresh fetch repopulates
+    /// the cache. A new `SignalUpdate` or `get_controller_data` clears the
+    /// marker.
+    stale: std::collections::HashSet<DeviceId>,
     server_flags: u32,
 }
 
@@ -212,6 +220,7 @@ impl Client {
             device_ids: Vec::new(),
             cache: HashMap::new(),
             fingerprint_index: HashMap::new(),
+            stale: std::collections::HashSet::new(),
             server_flags: 0,
         };
         client.send_client_flags().await?;
@@ -364,6 +373,7 @@ impl Client {
         self.conn = conn;
         self.cache.clear();
         self.fingerprint_index.clear();
+        self.stale.clear();
         self.server_flags = 0;
         self.send_client_flags().await?;
         self.refresh_device_ids().await?;
