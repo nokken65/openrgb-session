@@ -274,6 +274,7 @@ impl Event {
     ///     Some(SignalUpdatePayload::Colors(colors)) => { /* new LED colors */ }
     ///     Some(SignalUpdatePayload::Data(data)) => { /* new controller state */ }
     ///     Some(SignalUpdatePayload::ParseErr(err)) => eprintln!("bad payload: {err}"),
+    ///     Some(_) => {} // future variant (enum is non_exhaustive)
     ///     None => {} // not a SignalUpdate
     /// }
     /// # }
