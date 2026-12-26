@@ -271,7 +271,7 @@ pub(crate) struct Connection {
     /// cleanup stays idempotent. `pub(crate)` for regression tests.
     pub(crate) reader: Option<tokio::task::JoinHandle<()>>,
     /// Per-request reply deadline applied by [`request`](Self::request).
-    timeout: Duration,
+    pub(crate) timeout: Duration,
 }
 
 impl Drop for Connection {

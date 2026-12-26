@@ -240,6 +240,15 @@ impl Client {
         Ok(client)
     }
 
+    /// Set the per-request deadline (default: 5s).
+    ///
+    /// Applies to all subsequent [`request`](Connection::request) calls and
+    /// write operations (send/write_raw). Useful for WAN servers or slow
+    /// plugins where the default is too tight.
+    pub fn set_request_timeout(&mut self, timeout: Duration) {
+        self.conn.timeout = timeout;
+    }
+
     // ── Events ──────────────────────────────────────────────────────────
 
     /// Return all events buffered since the last poll.
