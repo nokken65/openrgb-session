@@ -331,10 +331,26 @@ impl Client {
                 acked_packet_id,
                 status,
             } if *status != crate::events::AckStatus::Ok => {
-                log::warn!(
-                    "server rejected packet {acked_packet_id:#x} for {device_id:?}: {status:?}; dropping optimistic cache entry"
+                // Only clear cache for packets that actually mutate device state.
+                // An error Ack for fire-and-forget packets (UpdateLeds, SetCustomMode)
+                // doesn't change the descriptor — just keep the cached data.
+                let cache_mutating = matches!(
+                    *acked_packet_id,
+                    1000 // ResizeZone
+                    | 1001 // ClearSegments
+                    | 1002 // AddSegment
+                    | 1003 // ConfigureZone
+                    | 1004 // ConfigureDevice
+                    | 1005 // SetHidden
+                    | 1130 // SetDeviceSpecificConfiguration
+                    | 1131 // SetDeviceSpecificZoneConfiguration
                 );
-                self.drop_cache_entry(*device_id);
+                if cache_mutating {
+                    log::warn!(
+                        "server rejected cache-mutating packet {acked_packet_id:#x} for {device_id:?}: {status:?}; dropping optimistic cache entry"
+                    );
+                    self.drop_cache_entry(*device_id);
+                }
             }
             _ => {}
         }

@@ -149,8 +149,14 @@ impl EventQueue {
         }
         if inner.events.len() >= EVENT_QUEUE_CAP {
             // Drop-oldest: evict the oldest event to make room.
-            inner.events.pop_front();
-            inner.dropped += 1;
+            if let Some(Event::Lagged { count }) = inner.events.pop_front() {
+                // If the evicted item was itself a Lagged marker, add its
+                // count to our dropped total — this preserves the cumulative
+                // drop count under sustained overflow.
+                inner.dropped += count;
+            } else {
+                inner.dropped += 1;
+            }
             if inner.dropped == 1 {
                 log::warn!("event queue full; dropping oldest event (newest kept)");
             }
@@ -248,6 +254,11 @@ impl Drop for Connection {
         if let Some(handle) = self.reader.take() {
             handle.abort();
         }
+        // Close the event queue so any parked recv() wakes up and returns None.
+        // Without this, a consumer blocked on next_event() would hang forever
+        // after the connection is dropped — the reader task is gone, but the
+        // queue remains "open" from the consumer's perspective.
+        self.queue.close();
         // The write half is behind an Arc<Mutex<...>>. When this Connection
         // is dropped, the Arc refcount decrements. The reader task (which
         // holds a clone) has been aborted; its resources (including the Arc
@@ -600,6 +611,10 @@ async fn dispatch(
         if let Some(slot) = table.get_mut(&key) {
             if let Some(tx) = slot.tx.take() {
                 table.remove(&key);
+                // A failed send means the waiting caller is gone
+                // (cancelled after the deadline, say). Fall through to
+                // the event queue so the payload surfaces as an
+                // UnknownResponse instead of vanishing.
                 // A failed send means the waiting caller is gone
                 // (cancelled after the deadline, say). Fall through to
                 // the event queue so the payload surfaces as an
