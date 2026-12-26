@@ -401,7 +401,7 @@ pub(crate) fn parse_event(
 }
 
 fn parse_server_name(payload: &[u8]) -> Result<Event, ProtocolError> {
-    // Null-terminated string, no length prefix. L-16: delegate to the
+    // Null-terminated string, no length prefix. Delegate to the
     // shared parser instead of duplicating the NUL-scanning logic.
     Ok(Event::ServerName(
         crate::protocol::packets::parse_null_terminated(payload)?,
@@ -520,7 +520,7 @@ mod tests {
 
     #[test]
     fn parse_signal_update_with_colors() {
-        // Audit M-4: data_size is self-inclusive (declared value == total
+        // data_size is self-inclusive (declared value == total
         // payload length), matching emit_signal_update_colors and the crate
         // convention documented in the README.
         // UPDATELEDS signal: data_size, reason=0, u16 count, 2 colors
@@ -693,7 +693,7 @@ mod tests {
         assert!(event.signal_update_payload().is_none());
     }
 
-    // ===== Golden-vector byte lock-down tests (audit rec 2) =====
+    // ===== Golden-vector byte lock-down tests =====
     // These tests pin the exact wire byte layout for SignalUpdate and Ack,
     // asserting that data_size is self-inclusive (total payload length),
     // field order, and little-endian encoding match the OpenRGB v6 protocol.

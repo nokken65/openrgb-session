@@ -12,9 +12,9 @@ use crate::protocol::{ByteReader, ByteWriter};
 /// `ProfileListUpdated` (event).
 pub fn parse_profile_list(payload: &[u8]) -> Result<Vec<String>, ProtocolError> {
     let mut r = ByteReader::new(payload);
-    // R-9 (audit 07): the leading data_size must not claim more bytes
+    // The leading data_size must not claim more bytes
     // than the payload actually carries — a lying counter previously
-    // went unchecked (L-13 class: silent data_size ignore).
+    // went unchecked.
     let data_size = r.read_u32()?;
     let declared =
         usize::try_from(data_size).map_err(|_| ProtocolError::InvalidDataSize(data_size))?;
@@ -32,7 +32,7 @@ pub fn parse_profile_list(payload: &[u8]) -> Result<Vec<String>, ProtocolError> 
 
 /// Serialize a profile list (mostly for tests/mocks).
 pub fn serialize_profile_list(names: &[String], w: &mut ByteWriter) -> Result<(), ProtocolError> {
-    // L-1: check u16 range before casting (public API — reachable).
+    // Check u16 range before casting (public API — reachable).
     let count = u16::try_from(names.len()).map_err(|_| ProtocolError::TooManyItems {
         count: names.len(),
         max: u32::from(u16::MAX),
@@ -109,7 +109,7 @@ mod tests {
         assert_eq!(parse_null_terminated(&bytes).unwrap(), "My Profile");
     }
 
-    /// Audit R-9 regression: a data_size counter claiming more bytes
+    /// A data_size counter claiming more bytes
     /// than the payload carries must be rejected, not silently ignored.
     #[test]
     fn profile_list_rejects_lying_data_size() {

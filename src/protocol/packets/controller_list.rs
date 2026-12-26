@@ -31,8 +31,8 @@ impl ControllerList {
 
     /// Serialize into a writer, matching the wire field order.
     pub fn serialize(&self, w: &mut ByteWriter) -> Result<(), ProtocolError> {
-        // R-9 (audit 07): checked conversion — the bare `as u32` cast
-        // would silently truncate a >u32::MAX list (L-1 class).
+        // Checked conversion — the bare `as u32` cast
+        // would silently truncate a >u32::MAX list.
         let count =
             u32::try_from(self.device_ids.len()).map_err(|_| ProtocolError::TooManyItems {
                 count: self.device_ids.len(),
@@ -69,7 +69,7 @@ mod tests {
         assert!(parsed.device_ids.is_empty());
     }
 
-    /// Audit R-9 regression: serializing a list whose length exceeds
+    /// Serializing a list whose length exceeds
     /// u32::MAX must fail with TooManyItems instead of silently
     /// truncating the count via `as u32`. (Allocating >4G DeviceIds is
     /// impractical in a test, so the conversion is exercised through a

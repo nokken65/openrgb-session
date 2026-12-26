@@ -121,9 +121,9 @@ impl ModeData {
         } else {
             (brightness_min, brightness_max)
         };
-        // L-3: clamp current values into the (possibly swapped) ranges so
+        // Clamp current values into the (possibly swapped) ranges so
         // serialize() of a parsed mode can never fail OutOfRange.
-        // R-13 (audit 07): the clamp is observable — warn when it actually
+        // The clamp is observable: warn when it actually
         // changes a value, mirroring the swap warnings above.
         if speed < speed_min || speed > speed_max {
             log::warn!("ModeData {name:?}: speed {speed} outside range, clamping");
@@ -162,7 +162,7 @@ impl ModeData {
     ///
     /// Returns `Ok(())` when all values are within their ranges.
     pub fn validate_ranges(&self) -> Result<(), ProtocolError> {
-        // L-2: check range sanity (min <= max) FIRST, so the diagnostics
+        // Check range sanity (min <= max) FIRST, so the diagnostics
         // for inverted ranges are unambiguous instead of being masked by
         // the value-membership checks below (which can never fire on an
         // inverted range).
@@ -271,7 +271,7 @@ mod tests {
         }
     }
 
-    /// Audit L-2/L-3 regression: a malformed descriptor with inverted
+    /// A malformed descriptor with inverted
     /// min/max ranges and out-of-range current values must be normalized
     /// at parse time (swap + clamp) so serialize() of the parsed mode
     /// cannot fail. Also verifies validate_ranges reports inverted ranges
@@ -320,7 +320,7 @@ mod tests {
         assert_eq!(parsed.speed_max, 100);
         assert_eq!(parsed.brightness_min, 0);
         assert_eq!(parsed.brightness_max, 200);
-        // L-3: clamped into the swapped ranges.
+        // Clamped into the swapped ranges.
         assert!(parsed.speed <= 100);
         assert!(parsed.brightness <= 200);
         // Round-trip must now succeed.
@@ -328,7 +328,7 @@ mod tests {
         parsed.serialize(&mut w).unwrap();
     }
 
-    /// Audit L-2 regression: validate_ranges on an inverted range must
+    /// validate_ranges on an inverted range must
     /// report the range problem, not a misleading value message.
     #[test]
     fn validate_ranges_reports_inverted_range_first() {

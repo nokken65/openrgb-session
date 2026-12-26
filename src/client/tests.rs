@@ -492,7 +492,7 @@ async fn resize_zone_sends_packet() {
 
         let mut data = mock_controller(7);
         data.zones[0].flags = crate::consts::zone_flag::MANUALLY_CONFIGURABLE_SIZE;
-        // M-7: widen the resizable bounds so the client-side validation
+        // Widen the resizable bounds so the client-side validation
         // accepts the resize to 47 LEDs.
         data.zones[0].leds_min = 1;
         data.zones[0].leds_max = 64;
@@ -662,7 +662,7 @@ async fn resize_zone_rejects_zone_without_flag() {
 }
 
 /// A server that accepts a request but never replies must surface
-/// `Error::Timeout` instead of hanging the caller (C2).
+/// `Error::Timeout` instead of hanging the caller.
 #[tokio::test]
 async fn request_times_out_when_server_silent() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1198,7 +1198,7 @@ async fn set_all_leds_after_resize_refetches() {
         assert_eq!(h.packet_id, PacketId::RequestControllerData);
         let mut data = mock_controller(7);
         data.zones[0].flags = crate::consts::zone_flag::MANUALLY_CONFIGURABLE_SIZE;
-        // M-7: widen the resizable bounds so the client-side validation
+        // Widen the resizable bounds so the client-side validation
         // accepts the resize to 5 LEDs.
         data.zones[0].leds_min = 1;
         data.zones[0].leds_max = 64;
@@ -1629,9 +1629,9 @@ async fn reordered_device_list_keeps_cache() {
     let _ = server.await;
 }
 
-/// Audit M-7 regression: resize_zone must reject a new_size outside the
+/// resize_zone must reject a new_size outside the
 /// zone's leds_min..=leds_max bounds client-side, before anything hits the
-/// wire. Fails without the M-7 validation (packet would be sent).
+/// wire. Fails without client-side validation (packet would be sent).
 #[tokio::test]
 async fn resize_zone_rejects_out_of_range_size() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1671,7 +1671,7 @@ async fn resize_zone_rejects_out_of_range_size() {
     let _ = server.await;
 }
 
-/// Audit R-5 regression: a *negative* new_size must be rejected with
+/// A *negative* new_size must be rejected with
 /// OutOfRange whose diagnostics do not lie — `value` must not be the
 /// unsigned_abs() of the negative input (the old code reported 1 for
 /// -1, indistinguishable from a legitimate resize to 1 LED). The
@@ -1731,7 +1731,7 @@ async fn resize_zone_rejects_negative_size_with_honest_diagnostics() {
     let _ = server.await;
 }
 
-/// Audit R-6 regression: `set_request_timeout` must survive a
+/// `set_request_timeout` must survive a
 /// `reconnect`. Before the fix, reconnect spawned a fresh Connection
 /// that snapshotted the stream's default 5s deadline, silently
 /// discarding the user's setting.
@@ -1765,13 +1765,13 @@ async fn reconnect_preserves_request_timeout() {
     client.reconnect().await.unwrap();
     assert_eq!(
         client.conn.timeout, custom,
-        "reconnect must restore the user-configured request timeout (R-6)"
+        "reconnect must restore the user-configured request timeout"
     );
 
     server.abort();
 }
 
-/// Audit M-7 regression: set_led must reject an out-of-range LED index
+/// set_led must reject an out-of-range LED index
 /// client-side. The mock controller has 3 LEDs; index 42 must fail with
 /// OutOfRange without touching the wire.
 #[tokio::test]

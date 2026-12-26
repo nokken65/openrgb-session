@@ -50,7 +50,7 @@ impl Client {
     ///
     /// # Validation
     ///
-    /// M-7: validates `led_idx` against the cached LED count before sending.
+    /// Validates `led_idx` against the cached LED count before sending.
     /// If the cache is missing or stale, fetches first. Out-of-range indices
     /// are rejected with [`ProtocolError::OutOfRange`] rather than sent to
     /// the server, which may misinterpret or crash on invalid indices.
@@ -94,7 +94,7 @@ impl Client {
         }
         let count = self.cache[&id].leds.len();
         if count == 0 {
-            // L-10: an authoritative descriptor with zero LEDs is an
+            // An authoritative descriptor with zero LEDs is an
             // empty controller, not a stale cache — give it its own
             // error instead of the misleading StaleCache.
             return Err(Error::Client(crate::error::ClientError::NoLeds(id)));

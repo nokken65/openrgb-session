@@ -23,7 +23,7 @@ pub struct PluginInfo {
 pub fn parse_plugin_list(payload: &[u8]) -> Result<Vec<PluginInfo>, ProtocolError> {
     let mut r = ByteReader::new(payload);
     let data_size = r.read_u32()?;
-    // L-13: warn on self-inclusive data_size mismatch (non-fatal),
+    // Warn on self-inclusive data_size mismatch (non-fatal),
     // matching the policy in events.rs and device_info.rs.
     if data_size as usize != payload.len() {
         log::warn!(

@@ -76,7 +76,7 @@ impl Client {
     pub async fn execute(&mut self, command: Command) -> Result<(), Error> {
         let mut buf = std::mem::take(&mut self.cmd_scratch);
         buf.clear();
-        // L-11: restore the scratch buffer on serialization error too —
+        // Restore the scratch buffer on serialization error too —
         // the `?` operator would otherwise drop the taken buffer.
         if let Err(e) = command.write_into(&mut buf) {
             self.cmd_scratch = buf;

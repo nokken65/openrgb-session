@@ -345,8 +345,8 @@ proptest! {
         let _ = LedData::parse(&mut r);
     }
 
-    // ===== Extended generators (audit rec 3) =====
-    // Property-based coverage for edge cases identified in audit:
+    // ===== Extended generators =====
+    // Property-based coverage for edge cases:
     // - Strings with internal NUL bytes (should fail at parse or serialize)
     // - Inverted min/max ranges with out-of-range current values
     // - MatrixMap at wire_size boundary 16381/16382
@@ -370,10 +370,10 @@ proptest! {
 
     #[test]
     fn string_with_internal_nul_rejected(s in "[a-z]{1,10}", pos in 0usize..10) {
-        // R-12 (audit 07): the previous version wrote with write_string
+        // The previous version wrote with write_string
         // (u16 length prefix) but read with read_string_u32 (u32 prefix)
         // and discarded the result — it verified nothing. Now the test
-        // checks the real invariant (L-4): a string containing an
+        // checks the real invariant: a string containing an
         // internal NUL must be *rejected* by both string writers, so the
         // parse/serialize asymmetry can never put an internal NUL on the
         // wire.
@@ -410,7 +410,7 @@ proptest! {
     ) {
         use openrgb_rs_helper::ProtocolError;
         // When min > max (inverted range), validate_ranges must report the
-        // inversion error *before* checking if cur is in range (L-2 fix).
+        // inversion error *before* checking if cur is in range.
         let mode = ModeData {
             name: "test".into(),
             flags: 0,

@@ -98,7 +98,7 @@ impl ProtocolStream {
     /// concatenation buffer** (matters for large `UpdateLeds` payloads:
     /// ~2 KB per frame at 500 LEDs).
     ///
-    /// # Write semantics (R-8)
+    /// # Write semantics
     /// This method has **no deadline and no poisoning**: a stalled peer
     /// can block it indefinitely, and a partial write left by a failure
     /// or a cancelled future desynchronizes the wire. All timeout,
@@ -200,7 +200,7 @@ impl ProtocolStream {
     /// Used by the `Command` batch API to send multiple concatenated
     /// packets in a single TCP write.
     ///
-    /// # Write semantics (R-8)
+    /// # Write semantics
     /// No deadline, no poisoning — see [`send`](Self::send). Only the
     /// connection layer (`Connection::write_raw`) provides bounded,
     /// cancel-safe writes; hence `pub(crate)`.
@@ -431,11 +431,11 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// Audit 06 regression: a peer that dies *mid-frame* (partial bytes
+    /// A peer that dies *mid-frame* (partial bytes
     /// already on the wire, then RST/FIN) must surface an I/O error —
     /// never a panic, never a silently-truncated "successful" read. The
     /// buffered partial bytes are irrelevant at that point: the stream
-    /// is dead and the caller must reconnect (Connection poisoning, H-2,
+    /// is dead and the caller must reconnect (Connection poisoning,
     /// covers the write side of the same hazard).
     #[tokio::test]
     async fn abrupt_close_mid_frame_returns_io_error() {

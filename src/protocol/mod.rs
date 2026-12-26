@@ -79,7 +79,8 @@ impl core::fmt::Display for PluginIndex {
 /// partial writes so a short write can never desync the stream.
 ///
 /// Shared by `ProtocolStream::send` (crate-internal) and the connection's
-/// write path so the two can't drift apart (audit #24 duplication). `write_vectored` may stop part-way; per-slice offsets
+/// write path so the two can't drift apart. `write_vectored` may stop part-way;
+/// per-slice offsets
 /// track progress and the loop resumes from there.
 pub async fn write_packet_vectored<W>(
     w: &mut W,

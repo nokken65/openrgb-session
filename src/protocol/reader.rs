@@ -82,7 +82,7 @@ impl<'a> ByteReader<'a> {
             _ => bytes,
         };
         let s = std::str::from_utf8(bytes)?;
-        // L-4: reject strings with INTERNAL NUL bytes. The wire format is
+        // Reject strings with INTERNAL NUL bytes. The wire format is
         // null-terminated, so an embedded NUL would truncate the string
         // server-side (or desync framing) when the value is sent back —
         // writer.rs::write_string already rejects such strings, so
@@ -132,7 +132,7 @@ impl<'a> ByteReader<'a> {
             _ => bytes,
         };
         let s = std::str::from_utf8(bytes)?;
-        // L-4: same internal-NUL policy as read_string.
+        // Same internal-NUL policy as read_string.
         if s.contains('\0') {
             return Err(ProtocolError::StringContainsNul);
         }
@@ -218,7 +218,7 @@ mod tests {
         assert_eq!(r.read_u32_color().unwrap(), Color::new(0x40, 0x80, 0xFF));
     }
 
-    /// Audit L-4 regression: strings with INTERNAL NUL bytes must be
+    /// Strings with INTERNAL NUL bytes must be
     /// rejected at parse time (asymmetry: writer rejects them, so parsing
     /// them would create data that can never be sent back).
     #[test]
@@ -234,7 +234,7 @@ mod tests {
         ));
     }
 
-    /// Audit L-4 regression: same policy for the u32-prefixed variant.
+    /// Same internal-NUL policy for the u32-prefixed variant.
     #[test]
     fn read_string_u32_rejects_internal_nul() {
         let mut data = vec![0x06, 0x00, 0x00, 0x00]; // u32 length = 6

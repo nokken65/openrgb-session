@@ -80,7 +80,7 @@ impl MatrixMap {
     /// 16381 entries (`(u16::MAX - 8) / 4`) are rejected with
     /// [`ProtocolError::TooManyItems`] instead of wrapping around.
     pub fn wire_size(&self) -> Result<u16, ProtocolError> {
-        // L-5: checked_mul keeps the multiplier's overflow local instead
+        // checked_mul keeps the multiplier's overflow local instead
         // of relying on the allocation-bound to make it unreachable.
         let size = 4usize
             .checked_mul(self.positions.len())

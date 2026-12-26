@@ -59,7 +59,7 @@ impl Header {
             });
         }
 
-        // L-17 / R-11 (audits 06, 07): no unwrap/try_into/expect in the
+        // No unwrap/try_into/expect in the
         // production parse path — explicit byte indexing builds the
         // diagnostic array, so a future refactor of the length guard
         // above can never turn this into a reachable panic.
@@ -164,7 +164,7 @@ mod tests {
         assert!(matches!(err, ProtocolError::PacketTooLarge { .. }));
     }
 
-    /// L-17 (audit 06) regression: the production parse path must not
+    /// The production parse path must not
     /// contain any fallible conversion — hostile or degenerate frames
     /// (all lengths, corrupted fields) are rejected with an error, never
     /// panic. The old `try_into().unwrap()` chain was safe only because

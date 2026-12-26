@@ -129,7 +129,7 @@ impl MockServer {
         device_id: DeviceId,
         colors: &[Color],
     ) -> Result<(), Error> {
-        // L-1: checked cast instead of silent truncation (published
+        // Checked cast instead of silent truncation (published
         // downstream under the test-utils feature).
         let count = u16::try_from(colors.len()).map_err(|_| {
             Error::Protocol(ProtocolError::TooManyItems {

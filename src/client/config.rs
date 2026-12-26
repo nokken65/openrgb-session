@@ -179,7 +179,7 @@ impl Client {
     ///
     /// # Validation
     ///
-    /// M-7: validates `new_size` against the zone's `leds_min..=leds_max`
+    /// Validates `new_size` against the zone's `leds_min..=leds_max`
     /// bounds from the cached descriptor before serializing. If the cache is
     /// missing or stale, fetches first. Out-of-range sizes are rejected with
     /// [`ProtocolError::OutOfRange`] rather than sent to the server.
@@ -201,7 +201,7 @@ impl Client {
             )));
         }
 
-        // M-7 / R-5: bounds-check against cached geometry in the u32
+        // Bounds-check against cached geometry in the u32
         // domain. A negative `new_size` is rejected *before* any cast
         // (unsigned_abs() would misreport it in the diagnostics), and
         // the comparison uses the zones' native u32 bounds — no

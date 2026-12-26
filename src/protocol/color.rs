@@ -64,7 +64,7 @@ impl Color {
     /// components are computed through this path, so `from_hsv(NaN, ..)`
     /// always yields `Color::BLACK` rather than panicking or wrapping.
     pub fn from_hsv(h: f32, s: f32, v: f32) -> Self {
-        // R-7 (audit 07): sanitize non-finite inputs explicitly. Without
+        // Sanitize non-finite inputs explicitly. Without
         // this, a NaN hue propagated through rem_euclid/clamp and the
         // saturating `hp as u32` cast landed in sector 0 with c = NaN →
         // RED-ish output, contradicting the documented BLACK behavior.
@@ -123,8 +123,8 @@ impl Color {
 
     /// Linear interpolation: `self` at `t = 0`, `other` at `t = 1`.
     ///
-    /// `t` is clamped to `[0, 1]`. A NaN `t` yields `self` (R-7, audit
-    /// 07: sanitized explicitly — `f32::clamp` returns NaN for NaN,
+    /// `t` is clamped to `[0, 1]`. A NaN `t` yields `self` (sanitized
+    /// explicitly — `f32::clamp` returns NaN for NaN,
     /// which previously flowed into the saturating casts and produced
     /// BLACK instead of the documented `self`).
     pub fn lerp(self, other: Color, t: f32) -> Color {
@@ -284,7 +284,7 @@ mod tests {
         assert_eq!(a.lerp(b, 2.0), b);
     }
 
-    /// Audit R-7 regression: NaN/inf inputs must produce the documented
+    /// NaN/inf inputs must produce the documented
     /// results — from_hsv yields BLACK for any non-finite component,
     /// lerp with a non-finite t yields `self`. Before the fix, a NaN hue
     /// flowed through the saturating casts into sector 0 (RED-ish output)

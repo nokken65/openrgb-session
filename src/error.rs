@@ -8,7 +8,7 @@ use thiserror::Error;
 
 /// Top-level error type used throughout the crate.
 ///
-/// `#[non_exhaustive]` (R-14): new variants may be added in any release,
+/// `#[non_exhaustive]`: new variants may be added in any release,
 /// so external matches must include a wildcard arm.
 #[non_exhaustive]
 #[derive(Debug, Error)]
@@ -33,7 +33,7 @@ pub enum Error {
     /// Raised immediately when the server answers an error ACK (e.g.
     /// `ErrorInvalidId`) instead of the expected response — no need to
     /// wait for the read timeout. Carries the packet ID and device ID of
-    /// the rejected request so the caller knows *what* was rejected (L-8).
+    /// the rejected request so the caller knows *what* was rejected.
     #[error("server rejected packet {} for device {device_id:?}: {status:?}", packet_id.as_raw())]
     ServerRejected {
         /// Packet ID of the rejected request.
@@ -53,7 +53,7 @@ pub enum Error {
     ///
     /// Any write error (or write-deadline expiry) can leave a partial
     /// frame on the wire; continuing to write would desynchronize framing
-    /// and risk arbitrary hardware commands (audit H-2). All subsequent
+    /// and risk arbitrary hardware commands. All subsequent
     /// operations fail with this error until the caller calls
     /// [`reconnect`](crate::Client::reconnect) or creates a new client.
     #[error("connection is poisoned after a write failure — reconnect before using it again")]
@@ -62,7 +62,7 @@ pub enum Error {
 
 /// Errors that occur while parsing or serializing wire-level messages.
 ///
-/// `#[non_exhaustive]` (R-14): new variants may be added in any release,
+/// `#[non_exhaustive]`: new variants may be added in any release,
 /// so external matches must include a wildcard arm.
 #[non_exhaustive]
 #[derive(Debug, Clone, Error)]
@@ -257,7 +257,7 @@ pub enum ProtocolError {
 
 /// Errors for client-side operations that never reach the server.
 ///
-/// `#[non_exhaustive]` (R-14): new variants may be added in any release,
+/// `#[non_exhaustive]`: new variants may be added in any release,
 /// so external matches must include a wildcard arm.
 #[non_exhaustive]
 #[derive(Debug, Error)]

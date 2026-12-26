@@ -9,7 +9,7 @@ pub fn parse_i2c_bus_info(payload: &[u8]) -> Result<(u16, Vec<u8>), ProtocolErro
     let mut r = ByteReader::new(payload);
     let data_size = r.read_u32()?;
     let count = r.read_u16()?;
-    // L-13: data_size is self-inclusive; a mismatch means the payload was
+    // data_size is self-inclusive; a mismatch means the payload was
     // truncated or extended in transit. Log (not fatal) — the raw blob is
     // still surfaced — matching the policy in events.rs.
     if data_size as usize != payload.len() {
@@ -51,7 +51,7 @@ pub struct HidDeviceInfo {
 pub fn parse_hid_device_info(payload: &[u8]) -> Result<Vec<HidDeviceInfo>, ProtocolError> {
     let mut r = ByteReader::new(payload);
     let data_size = r.read_u32()?;
-    // L-13: warn on self-inclusive data_size mismatch (non-fatal).
+    // Warn on self-inclusive data_size mismatch (non-fatal).
     if data_size as usize != payload.len() {
         log::warn!(
             "HidDeviceInfo: data_size mismatch (declared {data_size}, got {})",
@@ -100,7 +100,7 @@ pub struct UsbDeviceInfo {
 pub fn parse_usb_device_info(payload: &[u8]) -> Result<Vec<UsbDeviceInfo>, ProtocolError> {
     let mut r = ByteReader::new(payload);
     let data_size = r.read_u32()?;
-    // L-13: warn on self-inclusive data_size mismatch (non-fatal).
+    // Warn on self-inclusive data_size mismatch (non-fatal).
     if data_size as usize != payload.len() {
         log::warn!(
             "UsbDeviceInfo: data_size mismatch (declared {data_size}, got {})",
@@ -126,7 +126,7 @@ pub fn parse_usb_device_info(payload: &[u8]) -> Result<Vec<UsbDeviceInfo>, Proto
 pub fn parse_serial_ports(payload: &[u8]) -> Result<Vec<String>, ProtocolError> {
     let mut r = ByteReader::new(payload);
     let data_size = r.read_u32()?;
-    // L-13: warn on self-inclusive data_size mismatch (non-fatal).
+    // Warn on self-inclusive data_size mismatch (non-fatal).
     if data_size as usize != payload.len() {
         log::warn!(
             "SerialPorts: data_size mismatch (declared {data_size}, got {})",
@@ -160,7 +160,7 @@ pub struct UsbSerialPort {
 pub fn parse_usb_serial_ports(payload: &[u8]) -> Result<Vec<UsbSerialPort>, ProtocolError> {
     let mut r = ByteReader::new(payload);
     let data_size = r.read_u32()?;
-    // L-13: warn on self-inclusive data_size mismatch (non-fatal).
+    // Warn on self-inclusive data_size mismatch (non-fatal).
     if data_size as usize != payload.len() {
         log::warn!(
             "UsbSerialPorts: data_size mismatch (declared {data_size}, got {})",

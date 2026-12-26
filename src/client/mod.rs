@@ -160,7 +160,7 @@ pub struct Client {
     cmd_scratch: Vec<u8>,
     /// User-configured per-request deadline, kept so
     /// [`reconnect`](Self::reconnect) can restore it on the new
-    /// connection (R-6, audit 07). Mirrors `conn.timeout`.
+    /// connection. Mirrors `conn.timeout`.
     request_timeout: Duration,
 }
 
@@ -252,7 +252,7 @@ impl Client {
     /// write operations (send/write_raw). Useful for WAN servers or slow
     /// plugins where the default is too tight.
     ///
-    /// R-6 (audit 07): the deadline is also restored on
+    /// The deadline is also restored on
     /// [`reconnect`](Self::reconnect) — previously the new connection
     /// silently reverted to the 5s default.
     pub fn set_request_timeout(&mut self, timeout: Duration) {
@@ -354,7 +354,7 @@ impl Client {
                 // Only clear cache for packets that actually mutate device state.
                 // An error Ack for fire-and-forget packets (UpdateLeds, SetCustomMode)
                 // doesn't change the descriptor — just keep the cached data.
-                // L-9: derive from PacketId enum instead of magic literals.
+                // Derive from PacketId enum instead of magic literals.
                 let cache_mutating = [
                     crate::protocol::PacketId::ResizeZone,
                     crate::protocol::PacketId::ClearSegments,
@@ -374,7 +374,7 @@ impl Client {
                     self.drop_cache_entry(*device_id);
                 }
             }
-            // L-9: keep client.server_flags in sync if the server pushes
+            // Keep client.server_flags in sync if the server pushes
             // an update after the handshake (capability gates rely on it).
             Event::ServerFlags(flags) => {
                 self.server_flags = *flags;
@@ -444,7 +444,7 @@ impl Client {
         let stream = ProtocolStream::connect(self.addr.as_str()).await?;
         self.peer = stream.peer_addr()?;
         let mut conn = Connection::spawn(stream);
-        // R-6 (audit 07): restore the user-configured request deadline —
+        // Restore the user-configured request deadline —
         // Connection::spawn snapshots the stream's default (5s), which
         // would silently discard set_request_timeout.
         conn.timeout = self.request_timeout;
@@ -558,7 +558,7 @@ async fn negotiate_protocol(conn: &mut Connection) -> Result<u32, Error> {
         .request(PacketId::RequestProtocolVersion, DeviceId(0), &payload)
         .await?;
     if version_payload.len() != 4 {
-        // L-6: precise diagnostics — UnexpectedEof would be misleading
+        // Precise diagnostics — UnexpectedEof would be misleading
         // when the reply is too LONG, not too short.
         return Err(Error::Protocol(ProtocolError::InvalidLength {
             expected: 4,
@@ -569,7 +569,7 @@ async fn negotiate_protocol(conn: &mut Connection) -> Result<u32, Error> {
     Ok(r.read_u32()?)
 }
 
-// Audit 06 recommendation: lock the Send+Sync guarantees of the main
+// Lock the Send+Sync guarantees of the main
 // public types at compile time. `Client` shares state through Arc/Mutex
 // internally (write half, in-flight table, event queue), so it must stay
 // Send+Sync for `Arc<Client>` sharing; a future field holding a

@@ -22,7 +22,7 @@
 //! - Writes go through a `Mutex<OwnedWriteHalf>`; [`send`](Self::send) and
 //!   [`write_raw`](Self::write_raw) keep [`ProtocolStream`]'s framing
 //!   semantics (packet-size rebuild, vectored write) but add deadlines and
-//!   poisoning. Per audit R-8, `ProtocolStream::send`/`write_raw` are
+//!   poisoning. `ProtocolStream::send`/`write_raw` are
 //!   crate-internal precisely because they lack those guarantees — this
 //!   layer is the only supported write path.
 //!
@@ -33,13 +33,13 @@
 //! to [`recv`](Self::recv) as [`Event::UnknownResponse`] instead of being
 //! misrouted to a future request with the same packet ID. The guard runs
 //! on every exit path except the request *timeout*: there the slot is kept
-//! as a poisoned tombstone (audit R-2), and the first late reply for that
+//! as a poisoned tombstone, and the first late reply for that
 //! key is absorbed and routed to the event queue instead of being delivered
 //! to a future request registered under the same key.
 //!
 //! Dropping a [`send`](Self::send) or [`write_raw`](Self::write_raw) future
 //! after the write lock has been taken poisons the connection via an RAII
-//! guard (audit R-1): the write lock is released with unknown wire
+//! guard: the write lock is released with unknown wire
 //! progress, so no further write is attempted until the connection is
 //! rebuilt.
 //!
@@ -78,8 +78,8 @@ struct InFlight {
     /// reply for the *previous* attempt, which must not be routed to a new
     /// request registered under the same (packet_id, device_id) key.
     ///
-    /// R-2 (audit 07): a *tombstone* slot (poisoned with `tx: None`)
-    /// stays in the table until the late reply arrives; once absorbed,
+    /// A *tombstone* slot (poisoned with `tx: None`) stays in the table
+    /// until the late reply arrives; once absorbed,
     /// the slot is removed and the key becomes reusable again. A second
     /// late packet after that is indistinguishable from a reply to a new
     /// request under the same key — an inherent v6 wire-format limit,
@@ -100,7 +100,7 @@ type Table = Arc<StdMutex<HashMap<(PacketId, DeviceId), InFlight>>>;
 /// requests with the same (packet_id, device_id) would be rejected as
 /// duplicates and the caller's late reply would be swallowed.
 ///
-/// Audit R-2: the guard deliberately does **not** fire on the request
+/// The guard deliberately does **not** fire on the request
 /// timeout path — there the slot is kept as a *tombstone* (poisoned,
 /// `tx: None`) so a late reply for the timed-out attempt is absorbed
 /// instead of being delivered to a future request under the same key.
@@ -171,7 +171,7 @@ impl EventQueue {
     /// `false` if the queue is closed (reader/owner gone) — the reader loop
     /// treats that as "the owner left" and exits.
     ///
-    /// # Invariant (audit H-1)
+    /// # Invariant
     ///
     /// The queue length never exceeds `EVENT_QUEUE_CAP + 1`, even under
     /// sustained overflow. Overflow is handled by evicting the oldest event
@@ -185,11 +185,11 @@ impl EventQueue {
         if inner.closed {
             return false;
         }
-        // Audit H-1: ensure room for the new event. If the queue is at
+        // Ensure room for the new event. If the queue is at
         // capacity, evict the oldest until there's room. Merging any
         // evicted Lagged marker's count into the accumulator.
         //
-        // R-3 (audit 07): the drop-oldest step must run until there is
+        // The drop-oldest step must run until there is
         // room for the event *and* the trailing Lagged marker — that is,
         // at most CAP-1 real events plus one marker (CAP elements total).
         // Otherwise, under sustained overflow the pending `dropped`
@@ -246,7 +246,7 @@ impl EventQueue {
 
     /// Mark the queue closed (reader died) and wake any parked consumer.
     ///
-    /// Uses `notify_one` rather than `notify_waiters` (audit M-3):
+    /// Uses `notify_one` rather than `notify_waiters`:
     /// `notify_waiters` does not store a permit, so a consumer that has
     /// already checked the queue under the lock (empty, not closed) but has
     /// not yet registered as a waiter would miss the wake-up and park
@@ -285,7 +285,7 @@ impl EventQueue {
     }
 }
 
-/// R-1 (audit 07): poison-on-drop guard for the write path.
+/// Poison-on-drop guard for the write path.
 ///
 /// Armed with the connection's poison flag, it poisons the connection on
 /// drop unless explicitly disarmed — which only happens after the write
@@ -325,7 +325,7 @@ impl Drop for PoisonGuard<'_> {
 #[derive(Debug)]
 pub(crate) struct Connection {
     write: Arc<Mutex<OwnedWriteHalf>>,
-    /// H-2: set when a write failed or timed out — a partial frame may be
+    /// Set when a write failed or timed out — a partial frame may be
     /// on the wire, so every subsequent write is refused with
     /// [`Error::ConnectionPoisoned`] until the connection is rebuilt
     /// (reconnect). Cleared only by constructing a new Connection.
@@ -384,7 +384,7 @@ impl Connection {
 
         // The reader task holds an Arc clone of the queue and marks it
         // closed when it exits, so recv() returns None after draining.
-        // It also holds the poison flag (R-4): a failed auto-ACK write
+        // It also holds the poison flag: a failed auto-ACK write
         // poisons the connection, same as a failed send().
         let reader_queue = Arc::clone(&queue);
         let reader = tokio::spawn(reader_loop(
@@ -419,9 +419,9 @@ impl Connection {
 
     /// Send one full packet (header + payload), mirroring the framing
     /// semantics of the crate-internal `ProtocolStream::send` (packet-size
-    /// rebuild, vectored write) with added deadlines and poisoning (R-8).
+    /// rebuild, vectored write) with added deadlines and poisoning.
     ///
-    /// # Deadlines and poisoning (H-2, R-1)
+    /// # Deadlines and poisoning
     /// This operation is bounded by `self.timeout` (default 5s). Any
     /// failure — I/O error or deadline expiry — can leave a partial frame
     /// on the wire, so the connection is **poisoned**: subsequent sends
@@ -456,12 +456,12 @@ impl Connection {
 
         let mut header = *header;
         header.packet_size = packet_size;
-        // H-2: hold the write lock across the *entire* operation so a
+        // Hold the write lock across the *entire* operation so a
         // cancelled future cannot interleave a half-written frame with the
         // next write — the mutex serializes; on cancel the lock is released
         // with unknown wire progress, which is exactly why we poison.
         //
-        // R-1: the deadline covers lock acquisition *and* the write, and
+        // The deadline covers lock acquisition *and* the write, and
         // the poison guard is armed *before* the first await — so both a
         // timeout and a cancellation of this future poison the
         // connection instead of leaving unknown wire progress behind.
@@ -491,7 +491,7 @@ impl Connection {
     /// Used by the `Command` batch API to send multiple concatenated
     /// packets in a single TCP write.
     ///
-    /// # Deadlines and poisoning (H-2, R-1)
+    /// # Deadlines and poisoning
     /// Bounded by `self.timeout`; on expiry or I/O error the connection is
     /// poisoned with [`Error::ConnectionPoisoned`] — a partially-written
     /// batch desynchronizes framing, so no further write is attempted.
@@ -504,7 +504,7 @@ impl Connection {
         if self.is_poisoned() {
             return Err(Error::ConnectionPoisoned);
         }
-        // R-1: arm before the first await (lock acquisition included),
+        // Arm before the first await (lock acquisition included),
         // disarm only on full success; the deadline covers both.
         let mut guard = PoisonGuard::armed(&self.poisoned);
         let result = tokio::time::timeout(self.timeout, async {
@@ -521,7 +521,7 @@ impl Connection {
         }
     }
 
-    /// Whether a prior write failure has poisoned this connection (H-2).
+    /// Whether a prior write failure has poisoned this connection.
     pub(crate) fn is_poisoned(&self) -> bool {
         self.poisoned.load(core::sync::atomic::Ordering::Acquire)
     }
@@ -632,7 +632,7 @@ impl Connection {
         let result = match tokio::time::timeout(self.timeout, rx).await {
             Ok(Ok(result)) => result,
             // Deadline fired: the server accepted the packet but never
-            // answered. Keep the slot as a *tombstone* (R-2): mark it
+            // answered. Keep the slot as a *tombstone*: mark it
             // poisoned and detach the sender, then disarm the guard so
             // the slot survives. A late reply for the timed-out attempt
             // is then absorbed by dispatch (poisoned branch) instead of
@@ -747,7 +747,7 @@ async fn reader_loop(
     }
     // Reader is done: close the queue so consumers see the death, and
     // clear the in-flight table so pending requests fail immediately
-    // instead of hanging until their deadline (audit M-2).
+    // instead of hanging until their deadline.
     queue.close();
     table.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
@@ -814,7 +814,7 @@ async fn dispatch(
     {
         let mut table = table.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = table.get_mut(&key) {
-            // R-2 (audit 07): a poisoned slot is a *tombstone* left behind
+            // A poisoned slot is a *tombstone* left behind
             // by a timed-out request (tx already detached). Absorb the
             // late reply, remove the tombstone, and route the packet to
             // the event queue instead of delivering it to any future
@@ -850,7 +850,7 @@ async fn dispatch(
             let ack_key = (acked_id, header.device_id);
             let mut table = table.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(slot) = table.get_mut(&ack_key) {
-                // R-2 (audit 07): a poisoned slot is a tombstone left by
+                // A poisoned slot is a tombstone left by
                 // a timed-out request — absorb the late Ack, remove the
                 // tombstone, route the Ack to events (same protocol as
                 // for data replies above).
@@ -916,8 +916,8 @@ async fn dispatch(
     // 3. ProfileAboutToLoad — the server blocks until we ACK it. Do it
     //    here so a slow consumer never stalls the server. Echo the
     //    original packet's device ID (safer than hardcoding 0).
-    //    M-5/R-4 (audit 07): bounded by self.timeout; on failure or
-    //    expiry the connection is *poisoned* — a half-written ACK
+    //    Bounded by self.timeout; on failure or expiry the connection is
+    //    *poisoned* — a half-written ACK
     //    desynchronizes framing just like a half-written request, so no
     //    further write may go out on this connection.
     if header.packet_id == PacketId::ProfileAboutToLoad {
@@ -1102,7 +1102,7 @@ mod tests {
         );
     }
 
-    /// Audit H-1 regression: sustained overflow must NOT grow the queue
+    /// Sustained overflow must NOT grow the queue
     /// beyond CAP+1. The old implementation appended a Lagged marker in
     /// addition to every pushed event once past capacity (+1 per push,
     /// unbounded). Push CAP+N events without draining; the queue length
@@ -1131,7 +1131,7 @@ mod tests {
             "queue must stay bounded under sustained overflow"
         );
 
-        // Drain everything. R-3: marker counts must be conserved — the
+        // Drain everything. Marker counts must be conserved — the
         // old implementation was allowed to lose them under pressure;
         // the fixed one accounts for every evicted event, so exactly
         // one Lagged marker survives at the tail with the full total.
@@ -1147,11 +1147,11 @@ mod tests {
         }
         assert!(
             events <= EVENT_QUEUE_CAP,
-            "at most CAP events remain buffered (R-3 bound)"
+            "at most CAP events remain buffered"
         );
         assert!(
             lagged_count > 0,
-            "the dropped count must survive sustained overflow (R-3)"
+            "the dropped count must survive sustained overflow"
         );
         assert_eq!(
             lagged_count as usize + events,
@@ -1200,7 +1200,7 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// Audit M-2 regression: when the reader task dies (EOF), in-flight
+    /// When the reader task dies (EOF), in-flight
     /// requests must fail immediately with NotConnected instead of hanging
     /// until their deadline.
     #[tokio::test]
@@ -1247,7 +1247,7 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// Audit H-2 regression: a write failure must poison the connection —
+    /// A write failure must poison the connection —
     /// every subsequent write is refused with `ConnectionPoisoned` instead
     /// of writing over a possibly-partial frame.
     #[tokio::test]
@@ -1277,7 +1277,7 @@ mod tests {
         // Long per-write deadline: the failure under test must be the
         // RST-induced I/O error, not the write deadline (the deadline
         // path is covered by write_timeout_poisons_connection and the
-        // dedicated R-1 cancel test).
+        // dedicated cancel test).
         conn.set_timeout(std::time::Duration::from_secs(5));
 
         let mut w = ByteWriter::new();
@@ -1297,7 +1297,7 @@ mod tests {
         assert!(failed, "a write must eventually fail on the reset socket");
         assert!(
             conn.is_poisoned(),
-            "connection must be poisoned after a failed write (R-1)"
+            "connection must be poisoned after a failed write"
         );
 
         // Subsequent writes: refused *before touching the wire* with the
@@ -1316,7 +1316,7 @@ mod tests {
         let _ = server.await;
     }
 
-    /// Audit H-2 regression: cancelling a write future mid-flight must not
+    /// Cancelling a write future mid-flight must not
     /// corrupt the framing — the next write is refused instead of appending
     /// over unknown wire progress. (Simulated with a short timeout that
     /// fires mid-write against a stalled peer.)
@@ -1364,7 +1364,7 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// Audit R-1 regression: dropping a `send` future mid-write must
+    /// Dropping a `send` future mid-write must
     /// poison the connection. The post-await `is_err` check never runs on
     /// cancellation, so before the fix the connection stayed usable and
     /// the next write appended over unknown wire progress.
@@ -1421,14 +1421,14 @@ mod tests {
 
         assert!(
             conn.is_poisoned(),
-            "cancelling a write future mid-write must poison the connection (R-1)"
+            "cancelling a write future mid-write must poison the connection"
         );
 
         drop(conn);
         server.await.ok();
     }
 
-    /// Audit R-2 regression: after a request times out, its slot must
+    /// After a request times out, its slot must
     /// survive as a tombstone so a late reply is absorbed and surfaced
     /// as an event — it must NOT be delivered as the result of a later
     /// request. Before the fix the guard removed the slot (with the
@@ -1530,7 +1530,7 @@ mod tests {
         server.await.ok();
     }
 
-    /// Audit R-3 regression: under sustained overflow the accumulated
+    /// Under sustained overflow the accumulated
     /// dropped count must NOT be silently lost. Before the fix, when the
     /// queue tail was not a Lagged marker and the queue was at CAP+1, the
     /// pending count was discarded entirely and the consumer never saw
@@ -1561,7 +1561,7 @@ mod tests {
         }
         assert!(
             lagged_count > 0,
-            "sustained overflow must surface a nonzero Lagged count (R-3)"
+            "sustained overflow must surface a nonzero Lagged count"
         );
         assert_eq!(
             lagged_count as usize + events,
