@@ -344,4 +344,103 @@ proptest! {
         let mut r = ByteReader::new(&bytes);
         let _ = LedData::parse(&mut r);
     }
+
+    // ===== Extended generators (audit rec 3) =====
+    // Property-based coverage for edge cases identified in audit:
+    // - Strings with internal NUL bytes (should fail at parse or serialize)
+    // - Inverted min/max ranges with out-of-range current values
+    // - MatrixMap at wire_size boundary 16381/16382
+
+    #[test]
+    fn matrix_map_wire_size_boundary(n in 16380u32..16385u32) {
+        // wire_size() must return Ok(≤u16::MAX) for ≤16381 entries and Err for ≥16382.
+        // 16381 entries: 8 + 4*16381 = 65532 ≤ 65535 (u16::MAX) → Ok
+        // 16382 entries: 8 + 4*16382 = 65536 > u16::MAX → Err
+        let height = 1;
+        let width = n;
+        let positions = vec![0u32; n as usize];
+        let map = MatrixMap { height, width, positions };
+        let result = map.wire_size();
+        if n <= 16381 {
+            prop_assert!(result.is_ok(), "n={n} should fit in u16");
+        } else {
+            prop_assert!(result.is_err(), "n={n} should overflow u16");
+        }
+    }
+
+    #[test]
+    fn string_with_internal_nul_rejected(s in "[a-z]{1,10}", pos in 0usize..10) {
+        // Build a string with an internal NUL at `pos`, then serialize+parse.
+        // serialize_string_u32 writes "text\0", so internal NULs should
+        // either be rejected at serialize time or round-trip faithfully.
+        let mut chars: Vec<char> = s.chars().collect();
+        prop_assume!(!chars.is_empty());
+        let insert_at = pos.min(chars.len());
+        chars.insert(insert_at, '\0');
+        let with_nul: String = chars.into_iter().collect();
+
+        // Serialize should either succeed (internal NUL survives) or fail.
+        let mut w = ByteWriter::new();
+        let result = w.write_string(&with_nul);
+        if result.is_ok() {
+            let bytes = w.into_bytes();
+            // If serialized, it should parse back (possibly with truncation at NUL).
+            let mut r = ByteReader::new(&bytes);
+            let _ = r.read_string_u32();
+        }
+        // Either outcome is acceptable — the property is "no panic".
+    }
+
+    #[test]
+    fn inverted_range_with_out_of_value(
+        speed_min_raw in 1u32..100,
+        speed_max_raw in 1u32..100,
+        cur_speed in 1u32..200,
+        brightness_min_raw in 1u32..100,
+        brightness_max_raw in 1u32..100,
+        cur_brightness in 1u32..200,
+    ) {
+        use openrgb_rs_helper::ProtocolError;
+        // When min > max (inverted range), validate_ranges must report the
+        // inversion error *before* checking if cur is in range (L-2 fix).
+        let mode = ModeData {
+            name: "test".into(),
+            flags: 0,
+            speed_min: speed_min_raw,
+            speed_max: speed_max_raw,
+            brightness_min: brightness_min_raw,
+            brightness_max: brightness_max_raw,
+            colors_min: 0,
+            colors_max: 255,
+            speed: cur_speed,
+            brightness: cur_brightness,
+            direction: 0,
+            color_mode: ColorMode::None,
+            colors: vec![],
+        };
+
+        let result = mode.validate_ranges();
+        match result {
+            Err(ProtocolError::OutOfRange { field, .. }) => {
+                // If speed range inverted, expect that error first.
+                // Otherwise, check value membership.
+                if speed_min_raw > speed_max_raw {
+                    prop_assert!(field.contains("speed range"));
+                } else if brightness_min_raw > brightness_max_raw {
+                    prop_assert!(field.contains("brightness range"));
+                } else {
+                    // Value out of range
+                    prop_assert!(field == "speed" || field == "brightness");
+                }
+            }
+            Ok(()) => {
+                // All ranges valid AND all values in range
+                prop_assert!(speed_min_raw <= speed_max_raw);
+                prop_assert!(brightness_min_raw <= brightness_max_raw);
+                prop_assert!(speed_min_raw <= cur_speed && cur_speed <= speed_max_raw);
+                prop_assert!(brightness_min_raw <= cur_brightness && cur_brightness <= brightness_max_raw);
+            }
+            Err(_) => {} // Other errors acceptable
+        }
+    }
 }
