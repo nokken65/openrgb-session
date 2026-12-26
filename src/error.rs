@@ -43,6 +43,17 @@ pub enum Error {
     /// Client-side condition detected before any packet was sent.
     #[error(transparent)]
     Client(#[from] ClientError),
+
+    /// The connection was poisoned by a previous write failure and can no
+    /// longer be trusted.
+    ///
+    /// Any write error (or write-deadline expiry) can leave a partial
+    /// frame on the wire; continuing to write would desynchronize framing
+    /// and risk arbitrary hardware commands (audit H-2). All subsequent
+    /// operations fail with this error until the caller calls
+    /// [`reconnect`](crate::Client::reconnect) or creates a new client.
+    #[error("connection is poisoned after a write failure — reconnect before using it again")]
+    ConnectionPoisoned,
 }
 
 /// Errors that occur while parsing or serializing wire-level messages.
