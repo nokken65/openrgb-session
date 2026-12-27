@@ -255,6 +255,10 @@ impl Client {
     /// The deadline is also restored on
     /// [`reconnect`](Self::reconnect) — previously the new connection
     /// silently reverted to the 5s default.
+    ///
+    /// This does *not* change the reader task's auto-ACK deadline for
+    /// `ProfileAboutToLoad` packets — that deadline is fixed at connection
+    /// spawn time.
     pub fn set_request_timeout(&mut self, timeout: Duration) {
         self.request_timeout = timeout;
         self.conn.timeout = timeout;

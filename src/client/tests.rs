@@ -1707,24 +1707,14 @@ async fn resize_zone_rejects_negative_size_with_honest_diagnostics() {
     let mut client = Client::connect(addr).await.unwrap();
     let err = client.resize_zone(DeviceId(7), 0, -1).await.unwrap_err();
     match err {
-        Error::Protocol(ProtocolError::OutOfRange {
-            field,
-            value,
-            min,
-            max,
-        }) => {
-            assert_eq!(field, "zone size");
-            // The old code produced value == 1 (unsigned_abs of -1),
-            // which is a *valid* zone size — the diagnostics lied.
-            assert_ne!(
-                value, 1,
-                "negative size must not be reported as its absolute value"
-            );
-            // The negative-size branch reports the full u32 domain.
-            assert_eq!(min, 0, "negative-size rejection spans 0..=u32::MAX");
-            assert_eq!(max, u32::MAX, "negative-size rejection spans 0..=u32::MAX");
+        Error::Protocol(ProtocolError::NegativeValue { field, value }) => {
+            assert_eq!(field, "new_size");
+            // The diagnostic must carry the actual signed input, not a
+            // sanitized stand-in (the old code reported either the
+            // absolute value or a self-contradictory OutOfRange { 0 }).
+            assert_eq!(value, -1, "the negative value must be reported verbatim");
         }
-        other => panic!("expected OutOfRange, got {other:?}"),
+        other => panic!("expected NegativeValue, got {other:?}"),
     }
     let _ = server.await;
 }

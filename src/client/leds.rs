@@ -84,9 +84,8 @@ impl Client {
     /// # Errors
     ///
     /// Returns [`ClientError::NoLeds`](crate::error::ClientError::NoLeds)
-    /// for a legitimately empty controller, or
-    /// [`ClientError::StaleCache`](crate::error::ClientError::StaleCache)
-    /// if the cached layout is stale and the re-fetch fails, so a
+    /// for a legitimately empty controller, or any error from the
+    /// automatic re-fetch when the cached layout is stale — a
     /// wrong-sized packet is never sent.
     pub async fn set_all_leds(&mut self, id: DeviceId, color: Color) -> Result<(), Error> {
         if !self.cache.contains_key(&id) || self.is_stale(id) {
@@ -94,9 +93,8 @@ impl Client {
         }
         let count = self.cache[&id].leds.len();
         if count == 0 {
-            // An authoritative descriptor with zero LEDs is an
-            // empty controller, not a stale cache — give it its own
-            // error instead of the misleading StaleCache.
+            // An authoritative (freshly fetched) descriptor with zero
+            // LEDs is an empty controller — nothing to send.
             return Err(Error::Client(crate::error::ClientError::NoLeds(id)));
         }
         // Serialize the repeated color directly instead of materializing a

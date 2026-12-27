@@ -271,22 +271,12 @@ pub enum ClientError {
     #[error("operation requires local client status (server did not grant {LOCAL_CLIENT})", LOCAL_CLIENT = crate::consts::server_flag::LOCAL_CLIENT)]
     NotLocalClient,
 
-    /// The cached controller descriptor is stale and can't be trusted for
-    /// this operation (e.g. its LED layout was invalidated by a geometry
-    /// change such as [`resize_zone`](crate::Client::resize_zone)).
-    ///
-    /// Raised client-side instead of serializing a packet against a known
-    /// stale layout. Re-fetch with `get_controller_data` and retry.
-    #[error(
-        "controller {0:?} has stale cached geometry — re-fetch with get_controller_data and retry"
-    )]
-    StaleCache(crate::protocol::DeviceId),
-
     /// The controller's authoritative descriptor has zero LEDs.
     ///
-    /// Distinct from [`StaleCache`](Self::StaleCache): the cache *is*
-    /// fresh — the device genuinely has no LEDs, so layout-dependent
-    /// operations like `set_all_leds` have nothing to send.
+    /// A stale cached layout never produces this error: stale entries are
+    /// re-fetched automatically before layout-dependent operations run.
+    /// This variant means the *fresh* descriptor genuinely has no LEDs,
+    /// so operations like `set_all_leds` have nothing to send.
     #[error("controller {0:?} has no LEDs — nothing to update")]
     NoLeds(crate::protocol::DeviceId),
 

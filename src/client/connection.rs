@@ -200,29 +200,44 @@ impl EventQueue {
     ///
     /// # Invariant
     ///
-    /// The queue length never exceeds `EVENT_QUEUE_CAP + 1`, even under
-    /// sustained overflow. Overflow is handled by evicting the oldest event
-    /// (merging any existing trailing [`Event::Lagged`] marker's count into
-    /// `dropped`) and keeping at most one Lagged marker at the tail, whose
-    /// count is refreshed in place. The previous implementation appended a
-    /// marker *in addition* to the pushed event on every push past capacity,
-    /// growing the queue by one element per push without bound (OOM vector).
+    /// The queue length never exceeds `EVENT_QUEUE_CAP`: under sustained
+    /// overflow it holds at most `CAP - 1` real events plus a single
+    /// trailing [`Event::Lagged`] marker. Overflow evicts the oldest
+    /// elements (merging any evicted marker's count into `dropped`); the
+    /// stale trailing marker is popped before the new event and
+    /// re-appended with the summed count, so markers never accumulate
+    /// mid-queue. Earlier implementations either appended a marker *in
+    /// addition* to every pushed event past capacity (unbounded growth,
+    /// OOM vector) or let the queue grow to `CAP + 1` — one slot too many
+    /// for the event-plus-marker pair.
     fn push(&self, event: Event) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.closed {
             return false;
         }
-        // Ensure room for the new event. If the queue is at
-        // capacity, evict the oldest until there's room. Merging any
-        // evicted Lagged marker's count into the accumulator.
+        // Ensure room for the new event *and* the trailing Lagged
+        // marker — that is, at most CAP-1 real events plus one marker
+        // (CAP elements total). Otherwise, under sustained overflow the
+        // pending `dropped` count had no room to be materialized as a
+        // marker and was silently discarded (the consumer never saw the
+        // loss).
         //
-        // The drop-oldest step must run until there is
-        // room for the event *and* the trailing Lagged marker — that is,
-        // at most CAP-1 real events plus one marker (CAP elements total).
-        // Otherwise, under sustained overflow the pending `dropped`
-        // count had no room to be materialized as a marker and was
-        // silently discarded (the consumer never saw the loss).
-        while inner.events.len() >= EVENT_QUEUE_CAP {
+        // The tail under sustained overflow is a stale marker: pop it
+        // *before* the new event and re-append it afterwards with the
+        // summed count, so markers never accumulate mid-queue (they
+        // would consume roughly half the slots). The eviction bound
+        // reserves the marker slot unconditionally: eviction can only
+        // start at capacity, which guarantees a marker will follow, so
+        // one element is evicted per overflow push and the queue stays
+        // at CAP total.
+        if let Some(Event::Lagged { count }) = inner.events.back() {
+            let taken = *count;
+            inner.events.pop_back();
+            inner.dropped += taken;
+        }
+        // Evict until at most CAP-2 elements remain, so the new event
+        // *and* the trailing marker both fit within CAP.
+        while inner.events.len() + 1 >= EVENT_QUEUE_CAP {
             if let Some(Event::Lagged { count }) = inner.events.pop_front() {
                 inner.dropped += count;
             } else {
@@ -230,22 +245,13 @@ impl EventQueue {
             }
         }
         inner.events.push_back(event);
-        // Keep at most a single trailing Lagged marker: if the back of
-        // the queue is one, refresh its count in place instead of
-        // appending a second marker. With the eviction bound above there
-        // is always room for the marker after a push (len <= CAP).
+        // Re-materialize the pending dropped count as a single trailing
+        // marker; with the bound above it always fits (CAP total).
         if inner.dropped > 0 {
             let taken = std::mem::take(&mut inner.dropped);
-            let is_marker = matches!(inner.events.back(), Some(Event::Lagged { .. }));
-            if is_marker {
-                if let Some(Event::Lagged { count }) = inner.events.back_mut() {
-                    *count += taken;
-                }
-            } else {
-                inner.events.push_back(Event::Lagged { count: taken });
-            }
+            inner.events.push_back(Event::Lagged { count: taken });
         }
-        debug_assert!(inner.events.len() <= EVENT_QUEUE_CAP + 1);
+        debug_assert!(inner.events.len() <= EVENT_QUEUE_CAP);
         drop(inner);
         self.wake.notify_one();
         true
@@ -439,6 +445,11 @@ impl Connection {
     /// waits are unbounded; the per-request deadline is the only timer),
     /// so this affects *all subsequent* [`request`](Self::request) calls —
     /// used by tests to shorten the deadline, not for routine use.
+    ///
+    /// Note: the reader task's auto-ACK deadline for
+    /// `ProfileAboutToLoad` is snapshotted at spawn time and is *not*
+    /// affected by later calls to this method (the reader holds its own
+    /// copy of the initial timeout).
     #[cfg(test)]
     pub(crate) fn set_timeout(&mut self, timeout: Duration) {
         self.timeout = timeout;
@@ -495,6 +506,12 @@ impl Connection {
         let mut guard = PoisonGuard::armed(&self.poisoned);
         let result = tokio::time::timeout(self.timeout, async {
             let mut w = self.write.lock().await;
+            // Re-check *after* acquiring the write lock: the connection may
+            // have been poisoned while this future waited for the lock, and
+            // writing then would violate the poisoning contract anyway.
+            if self.is_poisoned() {
+                return Err(Error::ConnectionPoisoned);
+            }
             write_packet_vectored(&mut *w, &header, payload).await
         })
         .await;
@@ -536,6 +553,10 @@ impl Connection {
         let mut guard = PoisonGuard::armed(&self.poisoned);
         let result = tokio::time::timeout(self.timeout, async {
             let mut w = self.write.lock().await;
+            // Re-check *after* acquiring the write lock (see `send`).
+            if self.is_poisoned() {
+                return Err(Error::ConnectionPoisoned);
+            }
             w.write_all(bytes).await.map_err(Error::Io)
         })
         .await;
@@ -1125,8 +1146,9 @@ mod tests {
         }
         assert_eq!(queue.len(), EVENT_QUEUE_CAP);
 
-        // One more push: the oldest event (device 0) must be evicted and a
-        // Lagged marker appended immediately (queue temporarily CAP+1).
+        // One more push: the oldest event (device 0) is evicted to make
+        // room for the new event *and* the Lagged marker — the queue ends
+        // up with CAP-1 events + 1 marker = CAP elements.
         assert!(queue.push(Event::UnknownResponse {
             device_id: DeviceId(999),
             packet_id: 1,
@@ -1134,18 +1156,19 @@ mod tests {
         }));
         assert_eq!(
             queue.len(),
-            EVENT_QUEUE_CAP + 1,
-            "evicted slot taken by Lagged marker"
+            EVENT_QUEUE_CAP,
+            "queue stays bounded: CAP-1 events plus one Lagged marker"
         );
 
-        // The first event is now device 1 (device 0 was evicted).
+        // The first event is now device 2 (devices 0 and 1 were evicted
+        // to make room for the new event plus the Lagged marker).
         let first = queue.try_pop().unwrap();
         match first {
             Event::UnknownResponse { device_id, .. } => {
                 assert_eq!(
                     device_id,
-                    DeviceId(1),
-                    "oldest event (device 0) should be evicted"
+                    DeviceId(2),
+                    "oldest events (devices 0-1) should be evicted"
                 );
             }
             other => panic!("expected UnknownResponse, got {other:?}"),
@@ -1155,7 +1178,9 @@ mod tests {
         let mut found_lagged = false;
         while let Some(ev) = queue.try_pop() {
             if let Event::Lagged { count } = ev {
-                assert_eq!(count, 1, "exactly one event was dropped");
+                // Two events were dropped (devices 0-1) to make room
+                // for the pushed event plus the Lagged marker itself.
+                assert_eq!(count, 2, "two events were dropped");
                 found_lagged = true;
                 break;
             }
@@ -1166,11 +1191,11 @@ mod tests {
         );
     }
 
-    /// Sustained overflow must NOT grow the queue
-    /// beyond CAP+1. The old implementation appended a Lagged marker in
-    /// addition to every pushed event once past capacity (+1 per push,
-    /// unbounded). Push CAP+N events without draining; the queue length
-    /// must stay <= CAP+1 at all times.
+    /// Sustained overflow must NOT grow the queue beyond CAP.
+    /// An earlier implementation appended a Lagged marker in addition to
+    /// every pushed event once past capacity (+1 per push, unbounded).
+    /// Push CAP+N events without draining; the queue length must stay
+    /// <= CAP at all times.
     #[tokio::test]
     async fn sustained_overflow_bounded_queue_length() {
         let queue = EventQueue::new();
@@ -1185,13 +1210,13 @@ mod tests {
             }));
             // Invariant must hold after *every* push, not just at the end.
             assert!(
-                queue.len() <= EVENT_QUEUE_CAP + 1,
-                "queue grew beyond CAP+1 at push {i}: len={}",
+                queue.len() <= EVENT_QUEUE_CAP,
+                "queue grew beyond CAP at push {i}: len={}",
                 queue.len()
             );
         }
         assert!(
-            queue.len() <= EVENT_QUEUE_CAP + 1,
+            queue.len() <= EVENT_QUEUE_CAP,
             "queue must stay bounded under sustained overflow"
         );
 
@@ -1699,7 +1724,7 @@ mod tests {
 
     /// Under sustained overflow the accumulated
     /// dropped count must NOT be silently lost. Before the fix, when the
-    /// queue tail was not a Lagged marker and the queue was at CAP+1, the
+    /// queue tail was not a Lagged marker and the queue was at CAP, the
     /// pending count was discarded entirely and the consumer never saw
     /// the "resync me" signal. After the fix the Lagged marker(s) at the
     /// tail account for every event that did not survive: total dropped
@@ -1736,8 +1761,8 @@ mod tests {
             "every pushed event must be either buffered or counted as dropped"
         );
         assert!(
-            events <= EVENT_QUEUE_CAP + 1,
-            "buffered events stay within the CAP+1 bound"
+            events <= EVENT_QUEUE_CAP,
+            "buffered events stay within the CAP bound"
         );
     }
 

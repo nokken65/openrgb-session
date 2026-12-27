@@ -33,17 +33,24 @@ impl ControllerList {
     pub fn serialize(&self, w: &mut ByteWriter) -> Result<(), ProtocolError> {
         // Checked conversion — the bare `as u32` cast
         // would silently truncate a >u32::MAX list.
-        let count =
-            u32::try_from(self.device_ids.len()).map_err(|_| ProtocolError::TooManyItems {
-                count: self.device_ids.len(),
-                max: u32::MAX,
-            })?;
+        let count = checked_count(self.device_ids.len())?;
         w.write_u32(count);
         for id in &self.device_ids {
             w.write_u32(id.raw());
         }
         Ok(())
     }
+}
+
+/// Convert a device-list length to the wire's u32 count field,
+/// rejecting anything that would silently truncate. Extracted so the
+/// guard is directly unit-testable (allocating a >u32::MAX `Vec` in a
+/// test is impractical).
+fn checked_count(len: usize) -> Result<u32, ProtocolError> {
+    u32::try_from(len).map_err(|_| ProtocolError::TooManyItems {
+        count: len,
+        max: u32::MAX,
+    })
 }
 
 #[cfg(test)]
@@ -69,24 +76,21 @@ mod tests {
         assert!(parsed.device_ids.is_empty());
     }
 
-    /// Serializing a list whose length exceeds
-    /// u32::MAX must fail with TooManyItems instead of silently
-    /// truncating the count via `as u32`. (Allocating >4G DeviceIds is
-    /// impractical in a test, so the conversion is exercised through a
-    /// Vec whose len is forced via a raw length trick — instead we
-    /// verify the guard exists by construction: the try_from branch is
-    /// covered by the type system and the error path is unit-checked
-    /// below with a simulated oversized length.)
+    /// The serializer's count guard itself: `checked_count` — the
+    /// exact function `serialize` runs — must reject an oversized
+    /// length with TooManyItems instead of silently truncating via
+    /// `as u32`. (Allocating a >u32::MAX `Vec` in a test is
+    /// impractical, so the shared guard is exercised directly.)
     #[test]
     fn serialize_rejects_oversized_count() {
-        // Simulate the oversized case without allocating 4G entries:
-        // a Vec with a crafted length is UB-adjacent, so instead assert
-        // the guard directly on the conversion the serializer uses.
-        let huge: usize = usize::MAX;
-        let result = u32::try_from(huge);
-        assert!(
-            result.is_err(),
-            "usize::MAX must not fit in u32 — the serializer's try_from guard rejects it"
-        );
+        match checked_count(usize::MAX) {
+            Err(ProtocolError::TooManyItems { count, max }) => {
+                assert_eq!(count, usize::MAX);
+                assert_eq!(max, u32::MAX);
+            }
+            other => panic!("expected TooManyItems, got {other:?}"),
+        }
+        // And the happy path still converts.
+        assert_eq!(checked_count(3).unwrap(), 3);
     }
 }

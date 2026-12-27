@@ -202,17 +202,17 @@ impl Client {
         }
 
         // Bounds-check against cached geometry in the u32
-        // domain. A negative `new_size` is rejected *before* any cast
-        // (unsigned_abs() would misreport it in the diagnostics), and
-        // the comparison uses the zones' native u32 bounds — no
-        // permissive i32 fallbacks that would let any non-negative
-        // size through when the bounds exceed i32::MAX.
+        // domain. A negative `new_size` is rejected *before* any cast,
+        // with a `NegativeValue` diagnostic carrying the actual signed
+        // value (an `OutOfRange { value: 0 }` would be
+        // self-contradictory for an input of -1), and the comparison
+        // uses the zones' native u32 bounds — no permissive i32
+        // fallbacks that would let any non-negative size through when
+        // the bounds exceed i32::MAX.
         if new_size < 0 {
-            return Err(Error::Protocol(ProtocolError::OutOfRange {
-                field: "zone size",
-                value: 0,
-                min: 0,
-                max: u32::MAX,
+            return Err(Error::Protocol(ProtocolError::NegativeValue {
+                field: "new_size",
+                value: i64::from(new_size),
             }));
         }
         let new_size_u32 = new_size as u32; // safe: new_size >= 0 checked above
