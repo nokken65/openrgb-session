@@ -130,7 +130,7 @@ impl Drop for SlotGuard {
                 // send-error path. Convert it to a tombstone instead of
                 // deleting it, so a late reply for the abandoned attempt is
                 // absorbed by dispatch rather than misrouted to a future
-                // request registered under the same key (N-3).
+                // request registered under the same key.
                 Some(slot) if slot.tx.is_some() => {
                     slot.tx = None;
                     slot.poisoned = true;
@@ -150,7 +150,7 @@ const EVENT_QUEUE_CAP: usize = 1024;
 
 /// How long a tombstone (a timed-out / cancelled request slot waiting for a
 /// late reply) may block its (packet_id, device_id) key before a new request
-/// is allowed to reuse it (N-4). A server that silently dropped the request
+/// is allowed to reuse it. A server that silently dropped the request
 /// would otherwise wedge the key until reconnect. The window is a deliberate
 /// trade-off: replacing a still-valid tombstone risks delivering a stale
 /// reply to the new request, so it is bounded and documented.
@@ -654,7 +654,7 @@ impl Connection {
             if let Some(existing) = table.get(&key) {
                 // A live slot means the same key is genuinely in flight —
                 // reject. An expired tombstone (no late reply ever came)
-                // is replaced instead of wedging the key forever (N-4):
+                // is replaced instead of wedging the key forever:
                 // after `TOMBSTONE_TTL` the risk of a stale late reply is
                 // accepted over an unusable key.
                 let expired =
@@ -1772,7 +1772,7 @@ mod tests {
     /// request registered under the same (packet_id, device_id). Before
     /// the fix the guard deleted the slot, the late reply surfaced as an
     /// `UnknownResponse` event, and the next request under the key
-    /// proceeded normally — a misroute window (N-3).
+    /// proceeded normally — a misroute window.
     #[tokio::test]
     async fn cancelled_request_leaves_tombstone_absorbing_late_reply() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1812,7 +1812,7 @@ mod tests {
         )
         .await;
 
-        // The slot must now be a tombstone (N-3): a retry with the same
+        // The slot must now be a tombstone: a retry with the same
         // key is rejected rather than misrouted with A's late reply.
         let dup = conn
             .request(PacketId::RequestControllerCount, DeviceId(0), &[])
@@ -1839,7 +1839,7 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// N-4 (TTL expiry path): an *expired* tombstone must not wedge its
+    /// TTL expiry path: an *expired* tombstone must not wedge its
     /// key forever. `request` is allowed to replace a tombstone older
     /// than `TOMBSTONE_TTL`, so the key becomes reusable without a
     /// reconnect.
