@@ -12,21 +12,23 @@ use crate::protocol::{ByteReader, ByteWriter};
 /// `ProfileListUpdated` (event).
 pub fn parse_profile_list(payload: &[u8]) -> Result<Vec<String>, ProtocolError> {
     let mut r = ByteReader::new(payload);
-    // The leading data_size must not claim more bytes
-    // than the payload actually carries — a lying counter previously
-    // went unchecked.
+    // The leading data_size counts the whole payload *including* the
+    // counter itself (serialize convention: size = 4 + inner.len(), and
+    // the counter is part of what it describes), so a well-formed packet
+    // has declared == payload.len(). Over-declaration is rejected;
+    // under-declaration is tolerated (entries are parsed from the payload
+    // itself) but signals a server bug in either direction — surface any
+    // skew with a warning.
     let data_size = r.read_u32()?;
     let declared =
         usize::try_from(data_size).map_err(|_| ProtocolError::InvalidDataSize(data_size))?;
     if declared > payload.len() {
         return Err(ProtocolError::InvalidDataSize(data_size));
     }
-    // An under-declared size is tolerated (the entries are parsed from
-    // the payload itself), but it signals a server bug — surface it.
-    if declared < payload.len() - 4 {
+    if declared != payload.len() {
         log::warn!(
-            "profile list data_size {declared} under-declares the payload ({} bytes after the counter)",
-            payload.len() - 4
+            "profile list data_size {declared} disagrees with payload length ({})",
+            payload.len()
         );
     }
     let count = r.read_u16()? as usize;

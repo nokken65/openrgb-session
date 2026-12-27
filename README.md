@@ -149,11 +149,25 @@ cargo run --example basic 192.168.1.5:6742
   a *tombstone*. A late server reply for the abandoned attempt is absorbed
   (dropped) instead of being misrouted to a future request with the same
   (packet id, device id) key. **Caveat:** while the tombstone is present
-  (until the late reply arrives, up to 30s, or the connection is rebuilt via
-  `reconnect()`), a new request with the same key is rejected with
-  `ClientError::DuplicateRequest` — this is deliberate: the v6 wire format
-  cannot distinguish identical requests, so blocking is the only
-  misroute-free option.
+  (until the late reply arrives, the TTL expires, or you reset it), a new
+  request with the same key is rejected with `ClientError::DuplicateRequest`
+  — this is deliberate: the v6 wire format cannot distinguish identical
+  requests, so blocking is the only misroute-free option.
+  - The TTL is derived from the request deadline: **2× the timeout, floored
+    at 10s** (so a 5s deadline gives a 10s window; the default 5s deadline
+    gives 10s, not a fixed 30s).
+  - **Reset recipe:** call `Client::reset_tombstones()` to drop all
+    tombstones immediately (e.g. after a `Timeout` when you know the server
+    will not answer late, or in a poll loop that must not lose control for
+    the full TTL). `reconnect()` also clears everything.
+  - **Residual risk after the TTL:** once a tombstone expires and a new
+    request takes its key, a *very* late reply from the abandoned attempt
+    can no longer be distinguished from the new request's reply and would
+    be delivered to it. The window is tiny in practice (the reply would
+    have to arrive after the full TTL), and the trade-off is deliberate:
+    an unusable key versus a bounded stale-reply risk. For safety-critical
+    uses, prefer `reset_tombstones()` + `reconnect()` over waiting out the
+    TTL.
 - **Event overflow.** The internal event queue is bounded; on overflow the
   oldest events are dropped and an `Event::Lagged { count }` marker reports
   how many were lost. Buffered + lagged counts are conserved.

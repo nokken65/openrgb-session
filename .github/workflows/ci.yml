@@ -57,15 +57,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
-      # Non-blocking report of usize→u32 truncation
-      # warnings. The lint is allow-by-default, so it must be re-enabled
-      # with -W explicitly — without the flag the grep always counted 0.
-      # Future work: fix each with try_from or add justified #[allow].
+      # Non-blocking report of usize→u32 truncation warnings.
+      # The lint is allow-by-default, so it must be re-enabled with -W
+      # explicitly — without the flag the grep always counted 0. Count
+      # only warning header lines (`^warning:`); each warning's note/
+      # explanation lines also mention the lint name and would inflate
+      # a raw grep -c. Future work: fix each with try_from or add a
+      # justified #[allow].
       - name: cast_possible_truncation report (non-blocking)
         run: |
           cargo clippy --all-targets --all-features \
             -- -W clippy::cast_possible_truncation 2>&1 \
-            | grep -c "cast_possible_truncation" \
+            | grep -cE '^warning: .*cast_possible_truncation' \
             | xargs -I{} echo "cast_possible_truncation warnings: {}"
         continue-on-error: true
 

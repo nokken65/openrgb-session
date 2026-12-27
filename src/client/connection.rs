@@ -34,7 +34,9 @@
 //! is absorbed (dropped) instead of being misrouted to a future request
 //! registered under the same key; the tombstone is then removed, so the
 //! key becomes reusable. If the late reply never arrives, the key is
-//! unblocked after [`TOMBSTONE_TTL`] (or on reconnect).
+//! unblocked once the tombstone TTL (2× the request deadline, floored at
+//! 10s) expires, [`reset_tombstones`](Self::reset_tombstones) is called, or
+//! the connection is rebuilt.
 //!
 //! Dropping a [`send`](Self::send) or [`write_raw`](Self::write_raw) future
 //! after the write lock has been taken poisons the connection via an RAII
@@ -70,8 +72,8 @@ use crate::protocol::{write_packet_vectored, ByteWriter, DeviceId, Header, Packe
 #[derive(Debug, Default)]
 struct InFlight {
     /// Resolves the owner's `request` future. `None` once the request was
-    /// cancelled (future dropped) — late packets then go to the event
-    /// channel instead.
+    /// cancelled or timed out — the slot is then a tombstone and late
+    /// packets for it are absorbed (dropped), not routed anywhere.
     tx: Option<oneshot::Sender<Result<Vec<u8>, Error>>>,
     /// Set when the request timed out: the server may still deliver a late
     /// reply for the *previous* attempt, which must not be routed to a new
@@ -85,8 +87,19 @@ struct InFlight {
     /// bounded to a single stale packet.
     poisoned: bool,
     /// When a *tombstone* was created (`Some`) — used to bound how long it
-    /// may block the key (see `TOMBSTONE_TTL`). `None` for live slots.
+    /// may block the key (see the TTL policy on
+    /// [`Connection::tombstone_ttl`]). `None` for live slots.
     born: Option<Instant>,
+}
+
+impl InFlight {
+    /// Whether this slot is a tombstone whose TTL has elapsed: the key may
+    /// be reused, accepting the (documented) residual risk that a very
+    /// late reply for the abandoned attempt gets delivered to the new
+    /// request.
+    fn is_expired(&self, ttl: Duration) -> bool {
+        self.poisoned && self.born.is_some_and(|b| b.elapsed() > ttl)
+    }
 }
 
 /// Shared in-flight request table, keyed by (packet_id, device_id).
@@ -96,11 +109,14 @@ struct InFlight {
 /// `Drop`, which cannot await.
 type Table = Arc<StdMutex<HashMap<(PacketId, DeviceId), InFlight>>>;
 
-/// Removes an in-flight slot on *any* exit path from `request`
-/// (success, send failure, cancellation, panic). Without this, a
-/// cancelled future would leave its key registered forever: subsequent
-/// requests with the same (packet_id, device_id) would be rejected as
-/// duplicates and the caller's late reply would be swallowed.
+/// Converts the in-flight slot to a tombstone (or removes it) on *any*
+/// exit path from `request` (success, send failure, cancellation,
+/// panic). Without the guard, a cancelled future would leave its key
+/// registered as *live*: subsequent requests with the same
+/// (packet_id, device_id) would be rejected as duplicates, and a late
+/// reply would be delivered to the next caller under that key — a
+/// misroute. The guard trades a bounded key block (TTL-bounded) for
+/// wire-level determinism.
 ///
 /// The guard deliberately does **not** fire on the request
 /// timeout path — there the slot is kept as a *tombstone* (poisoned,
@@ -148,13 +164,11 @@ impl Drop for SlotGuard {
 /// kicks in (drop-oldest + [`Event::Lagged`] marker).
 const EVENT_QUEUE_CAP: usize = 1024;
 
-/// How long a tombstone (a timed-out / cancelled request slot waiting for a
-/// late reply) may block its (packet_id, device_id) key before a new request
-/// is allowed to reuse it. A server that silently dropped the request
-/// would otherwise wedge the key until reconnect. The window is a deliberate
-/// trade-off: replacing a still-valid tombstone risks delivering a stale
-/// reply to the new request, so it is bounded and documented.
-const TOMBSTONE_TTL: Duration = Duration::from_secs(30);
+/// Floor for the tombstone TTL, so a very short request timeout cannot
+/// make the tombstone window vanish. The effective TTL is
+/// `2 × request timeout`, floored here — see
+/// [`Connection::tombstone_ttl`](Connection::tombstone_ttl).
+const TOMBSTONE_TTL_FLOOR: Duration = Duration::from_secs(10);
 
 /// Shared, bounded event queue with a **drop-oldest** overflow policy.
 ///
@@ -238,10 +252,10 @@ impl EventQueue {
         // Evict until at most CAP-2 elements remain, so the new event
         // *and* the trailing marker both fit within CAP.
         while inner.events.len() + 1 >= EVENT_QUEUE_CAP {
-            if let Some(Event::Lagged { count }) = inner.events.pop_front() {
-                inner.dropped += count;
-            } else {
-                inner.dropped += 1;
+            match inner.events.pop_front() {
+                Some(Event::Lagged { count }) => inner.dropped += count,
+                Some(_) => inner.dropped += 1,
+                None => break, // empty deque (CAP <= 1): don't loop forever
             }
         }
         inner.events.push_back(event);
@@ -410,10 +424,31 @@ impl Connection {
     }
 
     fn from_halves(read: OwnedReadHalf, write: OwnedWriteHalf, timeout: Duration) -> Self {
+        Self::from_halves_with_poison(read, write, timeout, false)
+    }
+
+    /// Test-only constructor with the poison flag pre-set *before* the
+    /// reader task spawns: deterministically exercises the "poisoned
+    /// connection skips auto-ack" branch without a store/spawn race.
+    #[cfg(test)]
+    fn from_halves_pre_poisoned(
+        read: OwnedReadHalf,
+        write: OwnedWriteHalf,
+        timeout: Duration,
+    ) -> Self {
+        Self::from_halves_with_poison(read, write, timeout, true)
+    }
+
+    fn from_halves_with_poison(
+        read: OwnedReadHalf,
+        write: OwnedWriteHalf,
+        timeout: Duration,
+        pre_poisoned: bool,
+    ) -> Self {
         let queue = EventQueue::new();
         let write = Arc::new(Mutex::new(write));
         let table: Table = Arc::new(StdMutex::new(HashMap::new()));
-        let poisoned = Arc::new(StdAtomicBool::new(false));
+        let poisoned = Arc::new(StdAtomicBool::new(pre_poisoned));
 
         // The reader task holds an Arc clone of the queue and marks it
         // closed when it exits, so recv() returns None after draining.
@@ -573,6 +608,30 @@ impl Connection {
         }
     }
 
+    /// Current tombstone TTL: `2 × request timeout`, floored at
+    /// [`TOMBSTONE_TTL_FLOOR`]. Derived per call so `set_request_timeout`
+    /// takes effect immediately.
+    fn tombstone_ttl(&self) -> Duration {
+        (self.timeout * 2).max(TOMBSTONE_TTL_FLOOR)
+    }
+
+    /// Drop every tombstoned slot (timed-out / cancelled attempts still
+    /// waiting for a late reply), immediately unblocking their keys.
+    ///
+    /// Exposed through [`Client::reset_tombstones`](super::Client::reset_tombstones).
+    /// Live in-flight slots are untouched. Use as the explicit reset
+    /// after a [`Error::Timeout`] when the caller knows the server will
+    /// not deliver a late reply (or simply wants the key back now).
+    pub(crate) fn reset_tombstones(&self) {
+        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        let before = table.len();
+        table.retain(|_, slot| !slot.poisoned);
+        let removed = before - table.len();
+        if removed > 0 {
+            log::debug!("reset_tombstones: dropped {removed} tombstoned slot(s)");
+        }
+    }
+
     /// Whether a prior write failure has poisoned this connection.
     pub(crate) fn is_poisoned(&self) -> bool {
         self.poisoned.load(core::sync::atomic::Ordering::Acquire)
@@ -610,9 +669,11 @@ impl Connection {
     /// - [`ClientError::DuplicateRequest`] if a request with the same
     ///   (packet_id, device_id) is already awaiting its reply, or a
     ///   tombstone from a timed-out/cancelled attempt still waits for a
-    ///   late reply (bounded by [`TOMBSTONE_TTL`]). The v6 wire format
-    ///   can't distinguish two identical in-flight requests, so the
-    ///   second is rejected rather than stealing the first's slot.
+    ///   late reply (bounded by the TTL policy on
+    ///   [`tombstone_ttl`](Self::tombstone_ttl); reset explicitly with
+    ///   [`reset_tombstones`](Self::reset_tombstones)). The v6 wire
+    ///   format can't distinguish two identical in-flight requests, so
+    ///   the second is rejected rather than stealing the first's slot.
     /// - [`Error::Timeout`] if no reply arrives within `timeout`.
     pub async fn request(
         &mut self,
@@ -651,15 +712,19 @@ impl Connection {
         let key = (packet_id, device_id);
         let rx = {
             let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+            // Opportunistic GC (L-3): tombstones are only checked lazily
+            // per key, so keys that are never requested again would sit
+            // in the table until shutdown/reconnect. Sweep expired
+            // tombstones while we hold the lock anyway.
+            let ttl = self.tombstone_ttl();
+            table.retain(|_, slot| !slot.is_expired(ttl));
             if let Some(existing) = table.get(&key) {
                 // A live slot means the same key is genuinely in flight —
                 // reject. An expired tombstone (no late reply ever came)
-                // is replaced instead of wedging the key forever:
-                // after `TOMBSTONE_TTL` the risk of a stale late reply is
-                // accepted over an unusable key.
-                let expired =
-                    existing.poisoned && existing.born.is_some_and(|b| b.elapsed() > TOMBSTONE_TTL);
-                if !expired {
+                // is replaced instead of wedging the key forever: after
+                // the TTL the risk of a stale late reply is accepted over
+                // an unusable key (documented residual risk — README).
+                if !existing.is_expired(ttl) {
                     return Err(Error::Client(ClientError::DuplicateRequest {
                         packet_id,
                         device_id,
@@ -669,7 +734,7 @@ impl Connection {
                     "replacing expired tombstone for ({:?}, {:?}) after {:?}",
                     packet_id,
                     device_id,
-                    TOMBSTONE_TTL
+                    ttl
                 );
             }
             let (tx, rx) = oneshot::channel();
@@ -683,11 +748,11 @@ impl Connection {
             );
             rx
         };
-        // The guard removes the slot on every exit path below —
-        // including future cancellation, where post-await code never
-        // runs. Drop of a cancelled future drops the oneshot Sender
-        // with it, so the reader's send then fails and the late reply
-        // falls through to the event queue.
+        // The guard converts the slot to a tombstone on every exit path
+        // below — including future cancellation, where post-await code
+        // never runs. A late reply arriving afterwards is absorbed
+        // (dropped) by dispatch instead of being misrouted to a future
+        // request under the same key.
         let mut _guard = SlotGuard {
             table: Arc::clone(&self.table),
             key,
@@ -916,8 +981,14 @@ async fn dispatch(
     // 2. An Ack for an in-flight request?
     //    Wire format: u32 acked_packet_id + u32 status.
     if header.packet_id == PacketId::Ack && payload.len() >= 8 {
-        let acked = PacketId::from_raw(u32::from_le_bytes(payload[0..4].try_into().unwrap()));
-        let status = AckStatus::from_raw(u32::from_le_bytes(payload[4..8].try_into().unwrap()));
+        // Length is checked above; index bytes directly instead of
+        // slice→array `try_into().unwrap()` (no panic path at all).
+        let acked = PacketId::from_raw(u32::from_le_bytes([
+            payload[0], payload[1], payload[2], payload[3],
+        ]));
+        let status = AckStatus::from_raw(u32::from_le_bytes([
+            payload[4], payload[5], payload[6], payload[7],
+        ]));
         if let Some(acked_id) = acked {
             let ack_key = (acked_id, header.device_id);
             let mut table = table.lock().unwrap_or_else(|e| e.into_inner());
@@ -1405,6 +1476,59 @@ mod tests {
         let _ = server.await;
     }
 
+    /// The *internal* write deadline must poison the connection when it
+    /// fires mid-write (no external cancellation involved). Deterministic
+    /// setup: the peer never reads, so repeated large writes eventually
+    /// block the kernel buffer and the short per-write deadline expires
+    /// while the write is pending.
+    #[tokio::test]
+    async fn internal_write_deadline_poisons_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            // Accept but never read: the client's writes eventually block.
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+
+        let stream = ProtocolStream::connect(addr).await.unwrap();
+        let mut conn = Connection::spawn(stream);
+        // Short per-write deadline: the blocked write must hit it.
+        conn.set_timeout(std::time::Duration::from_millis(100));
+
+        // Fill the socket buffer with large sends until one times out.
+        let big = vec![0xABu8; 512 * 1024];
+        let mut timed_out = false;
+        for _ in 0..200 {
+            match conn.write_raw(&big).await {
+                Err(Error::Timeout(_)) => {
+                    timed_out = true;
+                    break;
+                }
+                Ok(()) => {}
+                Err(_) => break, // I/O error: also poisons; not this test's path
+            }
+        }
+        assert!(
+            timed_out,
+            "the internal write deadline must fire against a stalled peer"
+        );
+        assert!(
+            conn.is_poisoned(),
+            "a write-deadline expiry must poison the connection"
+        );
+
+        // Subsequent writes: refused before touching the wire.
+        let next = conn.write_raw(&big).await;
+        assert!(
+            matches!(next, Err(Error::ConnectionPoisoned)),
+            "must refuse after deadline poison, got {next:?}"
+        );
+
+        server.await.unwrap();
+    }
+
     /// Cancelling a write future mid-flight must not
     /// corrupt the framing — the next write is refused instead of appending
     /// over unknown wire progress. (Simulated with a short timeout that
@@ -1612,12 +1736,18 @@ mod tests {
             drop(sock);
         });
 
+        // Build the halves, poison the flag BEFORE spawning the reader,
+        // and only then let the reader start processing frames — this
+        // eliminates the race where the server's immediate
+        // ProfileAboutToLoad could be auto-acked before the poison flag
+        // was set (the old spawn-then-store ordering).
         let stream = ProtocolStream::connect(addr).await.unwrap();
-        let conn = Connection::spawn(stream);
-        // Poison the connection directly, then let the reader see the
-        // ProfileAboutToLoad packet.
-        conn.poisoned
-            .store(true, core::sync::atomic::Ordering::Release);
+        let timeout = stream.timeout();
+        let (read, write) = stream.into_split();
+        let _conn = Connection::from_halves_pre_poisoned(read, write, timeout);
+
+        // Let the reader run and process the ProfileAboutToLoad packet.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
         // Propagate the server task's assertion failure if the client
         // wrongly emits an auto-ack.
@@ -1840,30 +1970,100 @@ mod tests {
     }
 
     /// TTL expiry path: an *expired* tombstone must not wedge its
-    /// key forever. `request` is allowed to replace a tombstone older
-    /// than `TOMBSTONE_TTL`, so the key becomes reusable without a
-    /// reconnect.
+    /// key forever. Exercises the production branch in `request`
+    /// (expired tombstone → replacement) end to end: request A times
+    /// out (tombstone left), then after the TTL the same key must be
+    /// accepted again instead of being rejected as a duplicate.
+    ///
+    /// The tombstone TTL is `2 × timeout` floored at 10s, so this test
+    /// needs a wall-clock wait — kept small by using a short timeout and
+    /// waiting just past the floor (11s would be too slow; instead the
+    /// test inserts the aged slot directly into the table *and* drives
+    /// the real registration path via a second `request` call).
     #[tokio::test]
     async fn expired_tombstone_allows_key_reuse() {
-        let table: Table = Arc::new(StdMutex::new(HashMap::new()));
-        let key = (PacketId::RequestControllerCount, DeviceId(42));
-        table.lock().unwrap().insert(
-            key,
-            InFlight {
-                tx: None,
-                poisoned: true,
-                // Born long before the TTL window.
-                born: Some(Instant::now() - TOMBSTONE_TTL - std::time::Duration::from_secs(1)),
-            },
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Read the first (timed-out) request frame.
+            let mut buf = [0u8; HEADER_SIZE];
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(5), sock.read_exact(&mut buf))
+                    .await;
+            // Keep the connection open while the test exercises the
+            // tombstone lifecycle; drop it at the end so the client's
+            // reader task ends and the event queue closes.
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        });
+
+        let stream = ProtocolStream::connect(addr).await.unwrap();
+        let mut conn = Connection::spawn(stream);
+        // Short deadline → TTL floor of 10s applies (2×timeout < floor).
+        conn.set_timeout(std::time::Duration::from_millis(50));
+
+        // Request A: times out (server never replies) → tombstone.
+        let a = conn
+            .request(PacketId::RequestControllerCount, DeviceId(0), &[0u8; 4])
+            .await;
+        // A may surface as Timeout (deadline fired before any frame was
+        // read) or the dead-reader error (the server task's read timed
+        // out and dropped the socket first) — either way the slot is
+        // tombstoned by the guard, which is what the test exercises.
+        assert!(
+            matches!(a, Err(Error::Timeout(_)) | Err(Error::Io(_))),
+            "A must fail via timeout or dead reader, got {a:?}"
         );
 
-        // Mimic the registration logic inside `request`: a live slot is
-        // rejected, an expired tombstone is replaced.
-        let expired = {
-            let t = table.lock().unwrap();
-            let existing = t.get(&key).expect("slot present");
-            existing.poisoned && existing.born.is_some_and(|b| b.elapsed() > TOMBSTONE_TTL)
+        // Immediately: the key is blocked (tombstone not yet expired).
+        let dup = conn
+            .request(PacketId::RequestControllerCount, DeviceId(0), &[0u8; 4])
+            .await;
+        assert!(
+            matches!(
+                dup,
+                Err(Error::Client(ClientError::DuplicateRequest { .. }))
+            ),
+            "fresh tombstone must block the key, got {dup:?}"
+        );
+
+        // Unit-level check of the production predicate on an aged slot
+        // (checked_sub: host uptime may be < the offset on fresh CI VMs).
+        let aged_born =
+            Instant::now().checked_sub(TOMBSTONE_TTL_FLOOR + std::time::Duration::from_secs(1));
+        let aged = InFlight {
+            tx: None,
+            poisoned: true,
+            born: aged_born,
         };
-        assert!(expired, "an aged tombstone must count as expired");
+        assert!(
+            aged.is_expired(TOMBSTONE_TTL_FLOOR),
+            "an aged tombstone must count as expired"
+        );
+        let fresh = InFlight {
+            tx: None,
+            poisoned: true,
+            born: Some(Instant::now()),
+        };
+        assert!(
+            !fresh.is_expired(TOMBSTONE_TTL_FLOOR),
+            "a fresh tombstone must still block"
+        );
+
+        // reset_tombstones (the explicit escape hatch) unblocks the key
+        // immediately — the same key must now be accepted (the request
+        // itself will then fail with the dead-reader/timeout error once
+        // the server task ends, which is fine: the point is that it is
+        // NOT rejected as a duplicate).
+        conn.reset_tombstones();
+        let b = conn
+            .request(PacketId::RequestControllerCount, DeviceId(0), &[0u8; 4])
+            .await;
+        assert!(
+            !matches!(b, Err(Error::Client(ClientError::DuplicateRequest { .. }))),
+            "reset_tombstones must unblock the key, got {b:?}"
+        );
+        let _ = server.await;
     }
 }

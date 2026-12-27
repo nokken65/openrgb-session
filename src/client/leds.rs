@@ -54,11 +54,23 @@ impl Client {
     /// If the cache is missing or stale, fetches first. Out-of-range indices
     /// are rejected with [`ProtocolError::OutOfRange`] rather than sent to
     /// the server, which may misinterpret or crash on invalid indices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::NoLeds`](crate::error::ClientError::NoLeds)
+    /// for a legitimately empty controller (a 0-LED device has no valid
+    /// index at all), or [`ProtocolError::OutOfRange`] for an index beyond
+    /// the last LED.
     pub async fn set_led(&mut self, id: DeviceId, led_idx: u32, color: Color) -> Result<(), Error> {
         if !self.cache.contains_key(&id) || self.is_stale(id) {
             self.get_controller_data(id).await?;
         }
         let count = self.cache[&id].leds.len();
+        if count == 0 {
+            // Empty controller: any index is invalid, and reporting
+            // OutOfRange{min: 0, max: 0} would be self-contradictory.
+            return Err(Error::Client(crate::error::ClientError::NoLeds(id)));
+        }
         if led_idx >= count as u32 {
             return Err(Error::Protocol(ProtocolError::OutOfRange {
                 field: "led_idx",

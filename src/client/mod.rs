@@ -259,9 +259,32 @@ impl Client {
     /// This does *not* change the reader task's auto-ACK deadline for
     /// `ProfileAboutToLoad` packets — that deadline is fixed at connection
     /// spawn time.
+    ///
+    /// A zero deadline makes every request time out immediately (and
+    /// leaves a tombstone blocking its key until the TTL — itself derived
+    /// from this deadline — expires); avoid it unless deliberately
+    /// testing failure paths.
     pub fn set_request_timeout(&mut self, timeout: Duration) {
+        debug_assert!(
+            !timeout.is_zero(),
+            "set_request_timeout(Duration::ZERO) makes every request time out immediately"
+        );
         self.request_timeout = timeout;
         self.conn.timeout = timeout;
+    }
+
+    /// Drop every tombstoned in-flight slot (timed-out or cancelled
+    /// attempts still waiting for the server's late reply), immediately
+    /// unblocking their (packet id, device id) keys.
+    ///
+    /// Use as the explicit reset after a [`Error::Timeout`](crate::Error::Timeout)
+    /// when the caller knows the server will not deliver a late reply —
+    /// or simply wants the key back now instead of waiting for the
+    /// tombstone TTL (2× the request deadline, floored at 10s) to expire.
+    /// Live in-flight requests are untouched; the next late reply for a
+    /// reset key would be delivered normally.
+    pub fn reset_tombstones(&self) {
+        self.conn.reset_tombstones();
     }
 
     // ── Events ──────────────────────────────────────────────────────────

@@ -421,6 +421,11 @@ impl ControllerData {
     /// - one `Static` mode (per-LED, brightness 100/0..100)
     /// - one linear zone (if `led_count > 0`) with `led_count` LEDs
     /// - `colors` initialized to black
+    ///
+    /// # Panics
+    ///
+    /// Panics if `led_count` exceeds `u32::MAX` (the wire format cannot
+    /// represent more LEDs than that).
     pub fn mock_simple(name: &str, led_count: usize) -> Self {
         let led_count_u32 =
             u32::try_from(led_count).expect("mock LED count must fit in u32 (wire limit)");

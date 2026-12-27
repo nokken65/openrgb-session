@@ -1,5 +1,20 @@
 //! `Color` definition and convenience methods: HSV conversion,
 //! interpolation, hex format, named constants.
+//!
+//! # Non-finite input policy
+//!
+//! Each floating-point entry point sanitizes NaN/±inf explicitly before
+//! arithmetic, so no method can panic or produce garbage from non-finite
+//! input. The policies differ per method by design (a "neutral" value per
+//! method's meaning):
+//!
+//! | Method                 | Non-finite input      | Result                     |
+//! |------------------------|-----------------------|----------------------------|
+//! | [`from_hsv`]           | any of h/s/v non-finite | [`Color::BLACK`]          |
+//! | [`lerp`]               | `t` non-finite         | `self` (t = 0 endpoint)    |
+//! | [`scale`]              | NaN / −inf             | black (factor → 0.0)       |
+//! | [`scale`]              | +inf                   | unchanged (factor → 1.0)   |
+//! | [`gradient`]           | via [`lerp`]           | endpoint interpolation     |
 
 /// An RGB color.
 ///

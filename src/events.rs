@@ -171,8 +171,12 @@ pub enum Event {
     },
 
     /// A response packet that matched no in-flight request and isn't an
-    /// event — typically a late reply to a request that already timed out.
+    /// event — e.g. a late reply to a request that already timed out
+    /// *after* its tombstone expired or was reset, or an unsolicited
+    /// server packet.
     ///
+    /// Replies arriving while a tombstone is still live (before the TTL
+    /// expires) are absorbed by the connection and never surface here.
     /// Surfaced instead of failing the request/event loop, so one stray
     /// packet can't kill a long-running consumer. Inspect `packet_id`/
     /// `payload` if you care to correlate it.
