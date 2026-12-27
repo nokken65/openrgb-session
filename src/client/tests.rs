@@ -854,12 +854,13 @@ async fn send_packet(
     }
 }
 
-/// A *cancelled* request must free its in-flight slot (RAII guard), and
-/// the late reply must surface as an `Event::UnknownResponse` instead of
-/// vanishing or being misrouted to a future request that reuses the same
-/// (packet_id, device_id).
+/// A *cancelled* request must leave its in-flight slot behind as a
+/// *tombstone* (RAII guard), so the late reply is absorbed (dropped)
+/// instead of being misrouted to a future request that reuses the same
+/// (packet_id, device_id). A retry under a *different* key must still
+/// proceed normally.
 #[tokio::test]
-async fn cancelled_request_frees_slot_and_surfaces_late_reply() {
+async fn cancelled_request_tombstones_slot_and_absorbs_late_reply() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -889,7 +890,8 @@ async fn cancelled_request_frees_slot_and_surfaces_late_reply() {
         )
         .await;
 
-        // Now deliver the late reply to the cancelled request.
+        // Now deliver the late reply to the cancelled request: it must be
+        // absorbed by the tombstone (dropped), not surfaced.
         send_packet(
             &mut sock,
             PacketId::RequestProfileList,
@@ -898,7 +900,8 @@ async fn cancelled_request_frees_slot_and_surfaces_late_reply() {
         )
         .await;
 
-        // Keep the socket alive until the client observes the late reply.
+        // Keep the socket alive until the client's reader has processed
+        // the late reply, then drop it so the queue closes.
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     });
 
@@ -928,21 +931,16 @@ async fn cancelled_request_frees_slot_and_surfaces_late_reply() {
         .unwrap();
     assert!(!data.is_empty());
 
-    // The late reply to the cancelled request surfaces as an event.
-    let ev = client.next_event().await.unwrap();
-    match ev {
-        Event::UnknownResponse {
-            device_id,
-            packet_id,
-            payload,
-        } => {
-            assert_eq!(device_id, DeviceId(0));
-            assert_eq!(packet_id, PacketId::RequestProfileList.as_raw());
-            assert_eq!(payload, vec![0xAA, 0xBB]);
-        }
-        other => panic!("expected UnknownResponse, got {other:?}"),
-    }
-    let _ = server.await;
+    // The late reply to the cancelled request was absorbed by the
+    // tombstone and dropped: nothing may surface as an event. Give the
+    // reader a moment, then drain whatever the queue holds.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let events = client.conn.drain_events();
+    assert!(
+        events.is_empty(),
+        "a late reply absorbed by a tombstone must not surface as an event, got {events:?}"
+    );
+    server.await.unwrap();
 }
 
 /// The automatic `ProfileAboutToLoad` ACK must echo the original packet's

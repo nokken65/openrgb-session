@@ -290,16 +290,19 @@ pub enum ClientError {
     #[error("controller {0:?} has no LEDs — nothing to update")]
     NoLeds(crate::protocol::DeviceId),
 
-    /// A request with the same (packet id, device id) is already awaiting
-    /// its reply.
+    /// A request with the same (packet id, device id) is already in
+    /// flight — or a tombstone left by an earlier timed-out / cancelled
+    /// attempt still waits for that attempt's late reply.
     ///
     /// The v6 protocol matches replies by (packet_id, device_id) alone,
     /// so two concurrent requests to the same target are
     /// indistinguishable on the wire. The second request is rejected
     /// client-side instead of silently stealing the first one's reply
-    /// slot.
+    /// slot. A tombstone blocks the key only until the late reply
+    /// arrives, a fixed TTL expires, or the connection is rebuilt.
     #[error(
-        "a request with packet id {packet_id:?} for device {device_id:?} is already in flight"
+        "a request with packet id {packet_id:?} for device {device_id:?} is still in flight \
+         (or its slot awaits an absorbed late reply — retry later or reconnect)"
     )]
     DuplicateRequest {
         /// Packet ID of the conflicting request.

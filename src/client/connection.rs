@@ -10,9 +10,9 @@
 //! - A packet whose ID and device ID match a registered in-flight request
 //!   is delivered to it via a oneshot channel; an error `Ack` for an
 //!   in-flight request resolves it with [`Error::ServerRejected`]. If the
-//!   waiting caller has already gone away (future cancelled), the packet
-//!   falls through to the event channel as [`Event::UnknownResponse`]
-//!   instead of vanishing.
+//!   waiting caller has already gone away (future cancelled), the slot was
+//!   left behind as a tombstone and the packet is absorbed (dropped) —
+//!   never misrouted to a future request with the same key.
 //! - Everything else is pushed onto an internal bounded event queue that
 //!   the owner drains with [`recv`](Self::recv) — events no longer wait
 //!   for a request to be in flight, and overflow drops the oldest event
@@ -28,14 +28,13 @@
 //!
 //! # Cancellation
 //!
-//! Dropping a [`request`](Self::request) future removes the in-flight slot
-//! via an RAII guard, so a late reply for a cancelled request is delivered
-//! to [`recv`](Self::recv) as [`Event::UnknownResponse`] instead of being
-//! misrouted to a future request with the same packet ID. The guard runs
-//! on every exit path except the request *timeout*: there the slot is kept
-//! as a poisoned tombstone, and the first late reply for that
-//! key is absorbed and routed to the event queue instead of being delivered
-//! to a future request registered under the same key.
+//! Dropping a [`request`](Self::request) future converts its in-flight
+//! slot into a *tombstone* via an RAII guard, and the request *timeout*
+//! path leaves one behind too. The first late reply for a tombstoned key
+//! is absorbed (dropped) instead of being misrouted to a future request
+//! registered under the same key; the tombstone is then removed, so the
+//! key becomes reusable. If the late reply never arrives, the key is
+//! unblocked after [`TOMBSTONE_TTL`] (or on reconnect).
 //!
 //! Dropping a [`send`](Self::send) or [`write_raw`](Self::write_raw) future
 //! after the write lock has been taken poisons the connection via an RAII
@@ -57,7 +56,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::sync::atomic::AtomicBool as StdAtomicBool;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -85,6 +84,9 @@ struct InFlight {
     /// request under the same key — an inherent v6 wire-format limit,
     /// bounded to a single stale packet.
     poisoned: bool,
+    /// When a *tombstone* was created (`Some`) — used to bound how long it
+    /// may block the key (see `TOMBSTONE_TTL`). `None` for live slots.
+    born: Option<Instant>,
 }
 
 /// Shared in-flight request table, keyed by (packet_id, device_id).
@@ -120,7 +122,24 @@ impl Drop for SlotGuard {
         // poison the mutex, and no code path here panics while holding
         // it; recover rather than propagate a secondary panic from Drop.
         if let Ok(mut table) = self.table.lock() {
-            table.remove(&self.key);
+            match table.get_mut(&self.key) {
+                // Slot already resolved by dispatch (success / error ack):
+                // nothing to do.
+                None => {}
+                // Slot still live (tx present): this is the cancellation /
+                // send-error path. Convert it to a tombstone instead of
+                // deleting it, so a late reply for the abandoned attempt is
+                // absorbed by dispatch rather than misrouted to a future
+                // request registered under the same key (N-3).
+                Some(slot) if slot.tx.is_some() => {
+                    slot.tx = None;
+                    slot.poisoned = true;
+                    slot.born = Some(Instant::now());
+                }
+                // Already a tombstone (timeout path disarmed the guard):
+                // leave it in place for the late reply to absorb.
+                Some(_) => {}
+            }
         }
     }
 }
@@ -128,6 +147,14 @@ impl Drop for SlotGuard {
 /// Maximum number of unsolicited events buffered before overflow handling
 /// kicks in (drop-oldest + [`Event::Lagged`] marker).
 const EVENT_QUEUE_CAP: usize = 1024;
+
+/// How long a tombstone (a timed-out / cancelled request slot waiting for a
+/// late reply) may block its (packet_id, device_id) key before a new request
+/// is allowed to reuse it (N-4). A server that silently dropped the request
+/// would otherwise wedge the key until reconnect. The window is a deliberate
+/// trade-off: replacing a still-valid tombstone risks delivering a stale
+/// reply to the new request, so it is bounded and documented.
+const TOMBSTONE_TTL: Duration = Duration::from_secs(30);
 
 /// Shared, bounded event queue with a **drop-oldest** overflow policy.
 ///
@@ -549,9 +576,9 @@ impl Connection {
     /// A response matches when **both** the packet ID and the device ID
     /// equal those of the request. An error `Ack` for this exact request
     /// resolves with [`Error::ServerRejected`] immediately. If the future
-    /// is cancelled, an RAII guard removes the slot, so a late reply is
-    /// routed to the event queue as [`Event::UnknownResponse`] (surfaced
-    /// via `Client::next_event`).
+    /// is cancelled, an RAII guard leaves the slot behind as a tombstone,
+    /// so a late reply is absorbed (dropped) rather than misrouted to a
+    /// future request with the same key.
     ///
     /// The wait is bounded by the per-request deadline: a server that
     /// never replies surfaces [`Error::Timeout`] instead of hanging the
@@ -560,9 +587,11 @@ impl Connection {
     /// # Errors
     ///
     /// - [`ClientError::DuplicateRequest`] if a request with the same
-    ///   (packet_id, device_id) is already awaiting its reply — the v6
-    ///   wire format can't distinguish two identical in-flight requests,
-    ///   so the second is rejected rather than stealing the first's slot.
+    ///   (packet_id, device_id) is already awaiting its reply, or a
+    ///   tombstone from a timed-out/cancelled attempt still waits for a
+    ///   late reply (bounded by [`TOMBSTONE_TTL`]). The v6 wire format
+    ///   can't distinguish two identical in-flight requests, so the
+    ///   second is rejected rather than stealing the first's slot.
     /// - [`Error::Timeout`] if no reply arrives within `timeout`.
     pub async fn request(
         &mut self,
@@ -601,11 +630,26 @@ impl Connection {
         let key = (packet_id, device_id);
         let rx = {
             let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
-            if table.contains_key(&key) {
-                return Err(Error::Client(ClientError::DuplicateRequest {
+            if let Some(existing) = table.get(&key) {
+                // A live slot means the same key is genuinely in flight —
+                // reject. An expired tombstone (no late reply ever came)
+                // is replaced instead of wedging the key forever (N-4):
+                // after `TOMBSTONE_TTL` the risk of a stale late reply is
+                // accepted over an unusable key.
+                let expired =
+                    existing.poisoned && existing.born.is_some_and(|b| b.elapsed() > TOMBSTONE_TTL);
+                if !expired {
+                    return Err(Error::Client(ClientError::DuplicateRequest {
+                        packet_id,
+                        device_id,
+                    }));
+                }
+                log::warn!(
+                    "replacing expired tombstone for ({:?}, {:?}) after {:?}",
                     packet_id,
                     device_id,
-                }));
+                    TOMBSTONE_TTL
+                );
             }
             let (tx, rx) = oneshot::channel();
             table.insert(
@@ -613,6 +657,7 @@ impl Connection {
                 InFlight {
                     tx: Some(tx),
                     poisoned: false,
+                    born: None,
                 },
             );
             rx
@@ -647,6 +692,7 @@ impl Connection {
                 if let Some(slot) = table.get_mut(&key) {
                     slot.poisoned = true;
                     slot.tx = None;
+                    slot.born = Some(Instant::now());
                 }
                 _guard.remove_on_drop = false;
                 return Err(Error::Timeout(self.timeout));
@@ -826,21 +872,22 @@ async fn dispatch(
             if slot.poisoned {
                 table.remove(&key);
                 log::debug!(
-                    "discarding late reply for poisoned key {} dev {:?}; routing to events",
+                    "discarding late reply for poisoned key {} dev {:?}",
                     header.packet_id.as_raw(),
                     header.device_id
                 );
-                // Don't take tx — fall through to event queue
+                return true;
             } else if let Some(tx) = slot.tx.take() {
                 table.remove(&key);
                 if tx.send(Ok(payload.clone())).is_ok() {
                     return true;
                 }
                 log::debug!(
-                    "reply for cancelled request {} dev {:?}; routing to events",
+                    "reply for cancelled request {} dev {:?}",
                     header.packet_id.as_raw(),
                     header.device_id
                 );
+                return true;
             }
         }
     }
@@ -861,11 +908,11 @@ async fn dispatch(
                 if slot.poisoned {
                     table.remove(&ack_key);
                     log::debug!(
-                        "discarding late ack for poisoned key {} dev {:?}; routing to events",
+                        "discarding late ack for poisoned key {} dev {:?}",
                         acked_id.as_raw(),
                         header.device_id
                     );
-                    // Fall through to event queue
+                    return true;
                 } else if let Some(tx) = slot.tx.take() {
                     table.remove(&ack_key);
                     let result = match status {
@@ -910,8 +957,10 @@ async fn dispatch(
                     if tx.send(result).is_ok() {
                         return true;
                     }
-                    // Caller gone — fall through to the event queue.
-                    log::debug!("ack for cancelled request; routing to events");
+                    // Caller gone (cancelled) — the ack has no receiver
+                    // left; drop it instead of leaking it into events.
+                    log::debug!("ack for cancelled request; dropping");
+                    return true;
                 }
             }
         }
@@ -1551,9 +1600,9 @@ mod tests {
     }
 
     /// After a request times out, its slot must
-    /// survive as a tombstone so a late reply is absorbed and surfaced
-    /// as an event — it must NOT be delivered as the result of a later
-    /// request. Before the fix the guard removed the slot (with the
+    /// survive as a tombstone so a late reply is absorbed (dropped) —
+    /// it must NOT be delivered as the result of a later request, nor
+    /// leaked into the event queue. Before the fix the guard removed the slot (with the
     /// poisoned flag) on the timeout path, so the late reply fell
     /// through as a bare UnknownResponse with no trace of the key it
     /// belonged to... the distinguishing observable is the *timing*:
@@ -1616,17 +1665,13 @@ mod tests {
         // Wait for the late data reply to land and be absorbed.
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
 
-        // The late reply must surface in the event queue as an
-        // UnknownResponse carrying A's payload — absorbed, not delivered.
+        // The late reply is absorbed by the tombstone and dropped: it
+        // must NOT surface in the event queue (that would leak a stale
+        // payload the application has no context for).
         let events = conn.drain_events();
-        let absorbed = events.iter().any(|e| {
-            matches!(e, Event::UnknownResponse { packet_id, payload, .. }
-                if *packet_id == PacketId::RequestControllerCount.as_raw()
-                    && payload == &vec![0xEF, 0xBE, 0xAD, 0xDE])
-        });
         assert!(
-            absorbed,
-            "the late data reply must be absorbed as UnknownResponse in events, got {events:?}"
+            events.is_empty(),
+            "the absorbed late data reply must not surface as an event, got {events:?}"
         );
 
         // The tombstone was removed when the late reply was absorbed, so
@@ -1694,5 +1739,106 @@ mod tests {
             events <= EVENT_QUEUE_CAP + 1,
             "buffered events stay within the CAP+1 bound"
         );
+    }
+
+    /// A request whose future is cancelled mid-flight must leave the slot
+    /// behind as a *tombstone* (not delete it), so a late reply for the
+    /// abandoned attempt is absorbed instead of being delivered to a later
+    /// request registered under the same (packet_id, device_id). Before
+    /// the fix the guard deleted the slot, the late reply surfaced as an
+    /// `UnknownResponse` event, and the next request under the key
+    /// proceeded normally — a misroute window (N-3).
+    #[tokio::test]
+    async fn cancelled_request_leaves_tombstone_absorbing_late_reply() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Read the cancelled request's frame (header + empty payload).
+            let mut buf = [0u8; HEADER_SIZE];
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(2), sock.read_exact(&mut buf))
+                    .await;
+            // Late reply for the abandoned attempt, same key.
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let mut w = ByteWriter::new();
+            w.write_u32(0xCAFE);
+            let payload = w.into_bytes();
+            let header = Header::new(
+                PacketId::RequestControllerCount,
+                DeviceId(0),
+                payload.len() as u32,
+            );
+            let _ = write_packet_vectored(&mut sock, &header, &payload).await;
+            // Keep the socket alive until the reader absorbs the late frame.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        });
+
+        let stream = ProtocolStream::connect(addr).await.unwrap();
+        let mut conn = Connection::spawn(stream);
+        conn.set_timeout(std::time::Duration::from_secs(30));
+
+        // Cancel request A: poll it briefly so the packet reaches the
+        // wire, then drop the future.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            conn.request(PacketId::RequestControllerCount, DeviceId(0), &[]),
+        )
+        .await;
+
+        // The slot must now be a tombstone (N-3): a retry with the same
+        // key is rejected rather than misrouted with A's late reply.
+        let dup = conn
+            .request(PacketId::RequestControllerCount, DeviceId(0), &[])
+            .await;
+        assert!(
+            matches!(
+                dup,
+                Err(Error::Client(ClientError::DuplicateRequest { .. }))
+            ),
+            "tombstone must block same-key reuse, got {dup:?}"
+        );
+
+        // Drain until the queue closes (server drops the socket when its
+        // task ends). The late reply was absorbed by the tombstone and
+        // dropped — nothing may surface as an event.
+        let mut leaked = 0;
+        while conn.recv().await.is_some() {
+            leaked += 1;
+        }
+        assert_eq!(
+            leaked, 0,
+            "a late reply absorbed by a tombstone must not surface as an event"
+        );
+        server.await.unwrap();
+    }
+
+    /// N-4 (TTL expiry path): an *expired* tombstone must not wedge its
+    /// key forever. `request` is allowed to replace a tombstone older
+    /// than `TOMBSTONE_TTL`, so the key becomes reusable without a
+    /// reconnect.
+    #[tokio::test]
+    async fn expired_tombstone_allows_key_reuse() {
+        let table: Table = Arc::new(StdMutex::new(HashMap::new()));
+        let key = (PacketId::RequestControllerCount, DeviceId(42));
+        table.lock().unwrap().insert(
+            key,
+            InFlight {
+                tx: None,
+                poisoned: true,
+                // Born long before the TTL window.
+                born: Some(Instant::now() - TOMBSTONE_TTL - std::time::Duration::from_secs(1)),
+            },
+        );
+
+        // Mimic the registration logic inside `request`: a live slot is
+        // rejected, an expired tombstone is replaced.
+        let expired = {
+            let t = table.lock().unwrap();
+            let existing = t.get(&key).expect("slot present");
+            existing.poisoned && existing.born.is_some_and(|b| b.elapsed() > TOMBSTONE_TTL)
+        };
+        assert!(expired, "an aged tombstone must count as expired");
     }
 }

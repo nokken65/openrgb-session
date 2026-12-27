@@ -139,11 +139,16 @@ cargo run --example basic 192.168.1.5:6742
   `Error::ConnectionPoisoned` until `reconnect()` (or a new client) rebuilds
   it. This trades availability for wire safety — arbitrary hardware commands
   must never be sent on a desynchronized stream.
-- **Cancelled requests are safe.** Dropping a request future mid-wait removes
-  its slot; a late server reply is surfaced as `Event::UnknownResponse`
-  instead of being misrouted to a future request. For a *timed-out* request,
-  the slot is kept as a tombstone and the first late reply is likewise
-  absorbed.
+- **Cancelled and timed-out requests are absorbed safely.** Dropping a
+  request future mid-wait, or letting it time out, leaves its slot behind as
+  a *tombstone*. A late server reply for the abandoned attempt is absorbed
+  (dropped) instead of being misrouted to a future request with the same
+  (packet id, device id) key. **Caveat:** while the tombstone is present
+  (until the late reply arrives, up to 30s, or the connection is rebuilt via
+  `reconnect()`), a new request with the same key is rejected with
+  `ClientError::DuplicateRequest` — this is deliberate: the v6 wire format
+  cannot distinguish identical requests, so blocking is the only
+  misroute-free option.
 - **Event overflow.** The internal event queue is bounded; on overflow the
   oldest events are dropped and an `Event::Lagged { count }` marker reports
   how many were lost. Buffered + lagged counts are conserved.
