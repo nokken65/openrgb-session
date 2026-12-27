@@ -6,9 +6,10 @@
 //!
 //! - **v6 only.** No v4/v5 index-based addressing. Devices have a stable
 //!   [`DeviceId`], not an array index.
-//! - **Sync protocol, async client.** Parsing/serialization are sync;
-//!   `tokio` lives only in the client layer, which runs a background
-//!   reader task.
+//! - **One session actor per connection.** A single task owns the socket and
+//!   all mutable state; [`Client`] is a cheap `Clone` handle whose methods all
+//!   take `&self`. Writes are validated against the cached geometry *inside*
+//!   the actor before any byte hits the wire.
 //! - **`Result` everywhere.** No panics on malformed server data.
 //! - **`#[non_exhaustive]`** on public enums, so we can add variants without
 //!   breaking downstream code.
@@ -18,24 +19,27 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-pub mod client;
 pub mod error;
 pub mod events;
 pub mod protocol;
+pub mod session;
 
 pub mod consts;
 
 pub mod fingerprint;
 
-pub use client::{Client, Command, ProtocolStream, PROTOCOL_VERSION};
 pub use consts::DeviceType;
-pub use error::{ClientError, Error, ProtocolError};
+pub use error::{Error, ProtocolError};
 pub use events::{signal_reason, AckStatus, Event, SignalUpdatePayload};
 pub use fingerprint::{DeviceChanges, DeviceFingerprint};
 pub use protocol::{
     Color, ColorMode, ControllerData, ControllerList, DeviceId, Header, LedData, MatrixMap,
     ModeData, PacketId, PluginIndex, SaveMode, UpdateLeds, UpdateMode, UpdateSingleLed,
     UpdateZoneLeds, UpdateZoneMode, ZoneData, ZoneSegment, ZoneType,
+};
+pub use session::{
+    Client, Freshness, LookupError, SessionConfig, SessionFault, Snapshot, StatsSnapshot,
+    ValidationError,
 };
 
 #[cfg(feature = "test-utils")]

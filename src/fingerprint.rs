@@ -9,17 +9,18 @@
 //! # Example
 //!
 //! ```no_run
-//! # use openrgb_rs_helper::*;
-//! # async fn demo(client: &mut Client) -> Result<(), Error> {
-//! client.sync_controllers().await?;
-//! for (id, data) in client.cached_all() {
-//!     println!("{:?} = {}", data.fingerprint(), data.name);
+//! # use openrgb_rs_helper::session::{Client, Error};
+//! # async fn demo(client: &Client) -> Result<(), Error> {
+//! // Descriptors are cached in the snapshot; fetch what you need:
+//! let snap = client.snapshot().await;
+//! for (id, data) in &snap.controllers {
+//!     println!("{:?} = {}", id, data.fingerprint());
 //! }
 //!
 //! // Later, after a rescan:
 //! client.rescan_devices().await?;
 //! // wait for DetectionComplete …
-//! let changes = client.resync_devices().await?;
+//! let changes = client.resync().await?;
 //! for (fp, old_id, new_id) in &changes.id_changed {
 //!     println!("{}: {:?} -> {:?}", fp, old_id, new_id);
 //! }
@@ -41,7 +42,7 @@ impl DeviceFingerprint {
     /// Build from the underlying string.
     ///
     /// Only needed to look fingerprints up in pre-built maps by their
-    /// string form (e.g. [`Client::find_by_fingerprint`](crate::Client::find_by_fingerprint));
+    /// string form (e.g. [`Client::find_by_fingerprint`](crate::session::Client::find_by_fingerprint));
     /// fingerprints normally come from [`ControllerData::fingerprint`].
     pub fn from_raw(s: impl Into<String>) -> Self {
         Self(s.into())
@@ -92,7 +93,7 @@ impl ControllerData {
     ///
     /// - Two devices with the same non-empty `serial` will collide (bad
     ///   manufacturer firmware). Both stay in the client cache, but
-    ///   `resync_devices` will then see only one of them in the diff.
+    ///   `resync` will then see only one of them in the diff.
     /// - `display_name` (user-renamed via `configure_device`) is **not**
     ///   used — only the base `name`. Renaming doesn't change the
     ///   fingerprint.
@@ -136,7 +137,7 @@ fn escape_fp(s: &str) -> String {
     out
 }
 
-/// Result of [`crate::Client::resync_devices`]: what changed
+/// Result of [`crate::session::Client::resync`]: what changed
 /// between the old and new device list, keyed by fingerprint.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

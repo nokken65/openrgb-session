@@ -1,0 +1,56 @@
+//! Session actor: one task owns the socket and all mutable session state.
+//!
+//! # Architecture
+//!
+//! ```text
+//!   ┌──────────────┐   mpsc<Command>   ┌─────────────────────────────────┐
+//!   │ Client(Arc)  │ ────────────────► │ Session actor (one task)        │
+//!   │ Clone / &self│ ◄──────────────── │  • OwnedReadHalf/WriteHalf      │
+//!   └──────────────┘   oneshot replies │  • cache / ids / fingerprints   │
+//!          │                           │  • freshness / Outbound writer  │
+//!          │ snapshot (Arc clone)      │  • single writer of state       │
+//!          ▼                           └─────────────────────────────────┘
+//!   RwLock<Arc<Snapshot>>  ◄──────────────── publish on every change
+//! ```
+//!
+//! What this gives *by construction*:
+//!
+//! 1. **Cancellation is harmless** — the caller's future only parks on a
+//!    oneshot; dropping it never cancels a network operation or mutates
+//!    session state. No poison guards, no tombstones.
+//! 2. **Single writer** — no mutexes around the cache; no guards held
+//!    across awaits.
+//! 3. **Consistency without the app reading events** — `SignalUpdate`,
+//!    `Ack`, `DeviceListUpdated` are applied to state *inside the actor*;
+//!    the broadcast stream is best-effort notification only.
+//! 4. **One validation point** — every write (single or batch) passes
+//!    [`validation::validate`] against the cached geometry before the
+//!    first byte is serialized.
+//! 5. **One in-flight request at a time** — the actor serializes requests,
+//!    so the (packet_id, device_id) ambiguity between concurrent requests
+//!    cannot arise; a request timeout invalidates the session
+//!    ([`SessionFault::RequestTimeout`]) and the actor reconnects.
+//! 6. **Resumable writes** — the outbound buffer keeps its offset across
+//!    write deadlines; only real I/O errors kill the session.
+
+pub mod errors;
+pub mod snapshot;
+pub mod validation;
+
+mod actor;
+mod handle;
+mod handle_admin;
+mod handle_config;
+mod handle_leds;
+mod handle_modes;
+mod handle_search;
+mod handshake;
+
+pub use actor::{SessionConfig, StatsSnapshot};
+pub use errors::{Error, Op, SessionFault, ValidationError};
+
+/// Type alias for backwards compatibility with old test code that imported
+/// `SessionError` from `session`.
+pub type SessionError = Error;
+pub use handle::{Client, LookupError};
+pub use snapshot::{Freshness, Snapshot};

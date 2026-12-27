@@ -1,28 +1,31 @@
 //! ProfileManager demo: list, save, load, delete, download, active profile.
 //!
 //! Requires local client status for save/delete/upload. The client requests
-//! it automatically in `connect()` via SetClientFlags.
+//! it automatically during the connect handshake.
 //!
 //! Run:
 //!   cargo run --example profiles
 
-use std::time::Duration;
-
 use openrgb_rs_helper::consts::server_flag;
-use openrgb_rs_helper::Client;
+use openrgb_rs_helper::session::{Client, Error, SessionConfig};
 
 #[tokio::main]
-async fn main() -> Result<(), openrgb_rs_helper::Error> {
+async fn main() -> Result<(), Error> {
     let addr = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:6742".to_string());
 
-    let mut client = Client::connect(&addr).await?;
+    let client = Client::connect_with(SessionConfig {
+        addr,
+        ..Default::default()
+    })
+    .await?;
 
-    println!("server_flags = {:#x}", client.server_flags());
-    println!("local_client = {}", client.is_local_client());
+    let flags = client.server_flags().await;
+    println!("server_flags = {flags:#x}");
+    println!("local_client = {}", client.is_local_client().await);
 
-    if client.server_flags() & server_flag::SUPPORTS_PROFILEMANAGER == 0 {
+    if flags & server_flag::SUPPORTS_PROFILEMANAGER == 0 {
         println!("server does not support ProfileManager — aborting");
         return Ok(());
     }
@@ -36,7 +39,7 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
         println!("  - {p}");
     }
 
-    if !client.is_local_client() {
+    if !client.is_local_client().await {
         println!("not a local client — save/delete/upload skipped");
         return Ok(());
     }
@@ -44,7 +47,7 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
     let temp_name = format!("openrgb_rs_helper_demo_{}", std::process::id());
     println!("saving profile {temp_name:?}...");
     client.save_profile(&temp_name).await?;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
     let list = client.profile_list().await?;
     if !list.iter().any(|n| n == &temp_name) {
@@ -61,11 +64,11 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
 
     println!("loading profile {temp_name:?}...");
     client.load_profile(&temp_name).await?;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
     println!("deleting profile {temp_name:?}...");
     client.delete_profile(&temp_name).await?;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
     client.clear_active_profile().await?;
 

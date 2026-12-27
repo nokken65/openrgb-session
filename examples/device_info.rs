@@ -16,54 +16,56 @@
 use std::time::Duration;
 
 use openrgb_rs_helper::consts::server_flag;
-use openrgb_rs_helper::{Client, Event};
+use openrgb_rs_helper::session::{Client, Error, SessionConfig};
+use openrgb_rs_helper::Event;
 
 #[tokio::main]
-async fn main() -> Result<(), openrgb_rs_helper::Error> {
+async fn main() -> Result<(), Error> {
     let addr = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:6742".to_string());
 
-    let mut client = Client::connect(&addr).await?;
+    let client = Client::connect_with(SessionConfig {
+        addr,
+        ..Default::default()
+    })
+    .await?;
 
-    let flags = client.server_flags();
+    let flags = client.server_flags().await;
     println!("server_flags = {flags:#x}");
-    println!("local_client = {}", client.is_local_client());
+    println!("local_client = {}", client.is_local_client().await);
 
     // ── Rescan + wait for DetectionComplete ───────────────────────────
     println!("\n[rescan] requesting device rescan...");
-    let ids_before = client.device_ids().to_vec();
+    let ids_before = client.device_ids().await.to_vec();
     client.rescan_devices().await?;
 
+    let mut rx = client.subscribe();
     let mut saw_complete = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    while tokio::time::Instant::now() < deadline {
-        match client.next_event_timeout(Duration::from_millis(500)).await {
-            Ok(Some(Event::DetectionStarted)) => println!("  detection started"),
-            Ok(Some(Event::DetectionProgress { percent, message })) => {
+    while tokio::time::Instant::now() < deadline && !saw_complete {
+        let ev = tokio::select! {
+            ev = rx.recv() => ev,
+            _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
+        };
+        match ev {
+            Ok(Event::DetectionStarted) => println!("  detection started"),
+            Ok(Event::DetectionProgress { percent, message }) => {
                 // Suppress empty progress lines to keep output readable.
                 if !message.is_empty() {
                     println!("  detection {percent}%: {message}");
                 }
             }
-            Ok(Some(Event::DetectionComplete)) => {
+            Ok(Event::DetectionComplete) => {
                 println!("  detection complete");
                 saw_complete = true;
-                break;
             }
-            Ok(Some(Event::DeviceListUpdated)) => {
+            Ok(Event::DeviceListUpdated) => {
                 println!("  device list updated (intermediate)");
             }
-            Ok(Some(Event::Lagged { count })) => {
-                // The event queue overflowed: some detection events may
-                // have been dropped. Keep waiting — DetectionComplete is
-                // still expected — but surface the loss.
-                println!("  event queue lagged ({count} events dropped)");
-            }
-            Ok(Some(_other)) => {}
-            Ok(None) => {}
-            Err(e) => {
-                println!("  event wait error: {e}");
+            Ok(_) => {}
+            Err(_) => {
+                println!("  event channel closed");
                 break;
             }
         }
@@ -73,12 +75,12 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
     }
 
     client.refresh_device_ids().await?;
-    let ids_after = client.device_ids().to_vec();
+    let ids_after = client.device_ids().await.to_vec();
     if ids_before != ids_after {
-        println!("  device IDs changed: {:?} -> {:?}", ids_before, ids_after);
+        println!("  device IDs changed: {ids_before:?} -> {ids_after:?}");
     }
-    client.sync_controllers().await?;
-    println!("  synced {} controller(s)", client.cached_all().count());
+    let snap = client.snapshot().await;
+    println!("  {} controller(s) in cache", snap.controllers.len());
 
     // ── Device info queries ──────────────────────────────────────────
     if flags & server_flag::SUPPORTS_DEVICE_INFO != 0 {
@@ -106,7 +108,7 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
         }
 
         let serial = client.serial_ports().await?;
-        println!("  serial ports: {:?}", serial);
+        println!("  serial ports: {serial:?}");
 
         let usb_serial = client.usb_serial_ports().await?;
         println!("  USB serial ports: {}", usb_serial.len());
@@ -149,24 +151,25 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
 
         let mut entries = 0;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let mut rx = client.subscribe();
         while tokio::time::Instant::now() < deadline {
-            match client.next_event_timeout(Duration::from_millis(200)).await {
-                Ok(Some(Event::LoggedEntry {
+            let ev = tokio::select! {
+                ev = rx.recv() => ev,
+                _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
+            };
+            match ev {
+                Ok(Event::LoggedEntry {
                     log_level,
                     line,
                     timestamp,
                     filename,
                     text,
-                })) => {
+                }) => {
                     println!("    [{log_level}] {filename}:{line} ({timestamp}): {text}");
                     entries += 1;
                 }
-                Ok(Some(_other)) => {}
-                Ok(None) => {}
-                Err(e) => {
-                    println!("    error: {e}");
-                    break;
-                }
+                Ok(_) => {}
+                Err(_) => break,
             }
         }
         if entries == 0 {
@@ -225,7 +228,7 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
             }
         }
 
-        if client.is_local_client() {
+        if client.is_local_client().await {
             // Safe no-op merge: empty JSON object changes nothing.
             println!("  modify_settings(\"{{}}\") (no-op merge)...");
             match client.modify_settings("{}").await {

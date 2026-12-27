@@ -29,18 +29,23 @@ Async Rust client for the [OpenRGB SDK](https://openrgb.org/), **protocol v6 onl
 ## Quick start
 
 ~~~rust
-use openrgb_rs_helper::{Client, Color};
+use openrgb_rs_helper::session::{Client, SessionConfig};
+use openrgb_rs_helper::Color;
 
 #[tokio::main]
-async fn main() -> Result<(), openrgb_rs_helper::Error> {
-    let mut client = Client::connect("127.0.0.1:6742").await?;
+async fn main() -> Result<(), openrgb_rs_helper::session::Error> {
+    let client = Client::connect_with(SessionConfig {
+        addr: "127.0.0.1:6742".to_string(),
+        ..Default::default()
+    }).await?;
 
-    for id in client.device_ids().to_vec() {
-        let data = client.get_controller_data(id).await?;
-        println!("{}: {} LEDs", data.name, data.leds.len());
-
-        client.set_custom_mode(id).await?;
-        client.set_leds(id, &vec![Color::RED; data.leds.len()]).await?;
+    let snap = client.snapshot().await;
+    for id in snap.ids.iter() {
+        if let Some(data) = snap.controller(*id) {
+            println!("{}: {} LEDs", data.name, data.leds.len());
+            client.set_custom_mode(*id).await?;
+            client.set_leds(*id, &vec![Color::RED; data.leds.len()]).await?;
+        }
     }
     Ok(())
 }
@@ -50,22 +55,23 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
 
 | Feature | Methods |
 |---|---|
-| **Connect** | `connect`, `connect_with_name`, `reconnect`, `server_flags`, `is_local_client` |
-| **Device list** | `device_ids`, `refresh_device_ids` |
-| **Controller data** | `get_controller_data`, `sync_controllers`, `cached`, `cached_all` |
-| **Fingerprints** | `ControllerData::fingerprint`, `resync_devices`, `DeviceChanges`, `find_by_fingerprint` |
+| **Connect** | `connect`, `connect_with`, `reconnect`, `server_flags`, `is_local_client`, `generation` |
+| **Snapshot** | `snapshot`, `device_ids`, `cached_controller`, `freshness` |
+| **Device list** | `refresh_device_ids`, `resync` |
+| **Controller data** | `controller_data` |
+| **Fingerprints** | `ControllerData::fingerprint`, `find_by_fingerprint`, `find_all_by_fingerprint`, `DeviceChanges` |
 | **Search** | `find_by_name`, `find_by_name_contains`, `find_by_serial`, `find_by_type` |
 | **LED updates** | `set_leds`, `set_zone_leds`, `set_led`, `set_all_leds` |
 | **Modes** | `set_custom_mode`, `set_mode`, `save_mode`, `set_zone_mode` |
-| **Profiles** | `profile_list`, `save_profile`, `load_profile`, `delete_profile`, `upload_profile`, `download_profile`, `get_active_profile`, `clear_active_profile` |
+| **Profiles** | `profile_list`, `save_profile`, `load_profile_and_refresh`, `load_profile_and_force_custom`, `delete_profile`, `upload_profile`, `download_profile`, `get_active_profile`, `clear_active_profile` |
 | **Device config** | `set_hidden`, `configure_device`, `set_device_specific_configuration`, `set_device_specific_zone_configuration` |
 | **Zone geometry** | `resize_zone`, `clear_segments`, `add_segment`, `configure_zone` |
-| **Settings** | `get_settings`, `get_settings_schema`, `set_settings`, `modify_settings`, `save_settings` |
+| **Settings** | `get_settings`, `get_settings_schema`, `get_settings_typed`, `set_settings`, `modify_settings`, `save_settings` |
 | **Plugins** | `plugin_list`, `plugin_specific` |
-| **Log manager** | `get_log_level`, `set_log_level`, `get_log_buffer`, `clear_log_buffer`, `Event::LoggedEntry` |
+| **Log manager** | `get_log_level`, `set_log_level`, `get_log_buffer`, `clear_log_buffer` |
 | **Device info** | `i2c_bus_info`, `hid_device_info`, `usb_device_info`, `serial_ports`, `usb_serial_ports`, `rescan_devices` |
-| **Batching** | `Command` builder + `execute` — N commands in one TCP write |
-| **Events** | `poll_events`, `next_event`, `next_event_timeout`, `signal_update_colors`, `signal_update_data` |
+| **Events** | `subscribe`, `next_event`, `Event::signal_update_colors`, `Event::signal_update_data` |
+| **Stats** | `stats()` → `StatsSnapshot` (counters for bytes, faults, reconnects, etc.) |
 | **Color utils** | `Color::from_hsv`, `lerp`, `gradient`, `scale`, `to_hex`, `from_hex`, `to_u32`, `from_u32`, named constants |
 | **Constants** | `device_type`, `mode_flag`, `controller_flag`, `zone_flag`, `segment_flag`, `client_flag`, `server_flag`, `signal_reason` |
 
@@ -112,78 +118,68 @@ cargo run --example basic 192.168.1.5:6742
 
 ## Design
 
-- **Cache.** `get_controller_data` populates an internal cache. Search and
-  lookup methods (`find_by_name`, `cached`, etc.) use it; if not populated
-  they fetch on demand.
-- **Events.** Server-initiated packets (`DeviceListUpdated`, `SignalUpdate`,
-  `Ack`, profile notifications, log entries, detection progress, ...) are
-  buffered internally. Drain with `poll_events()` (non-blocking) or
-  `next_event()` / `next_event_timeout()` (blocking with timeout).
-- **Batching.** `Command::new().set_custom_mode(id).set_leds(id, &colors)`
-  builds a buffer; `execute(cmd).await` sends it in **one TCP write** — one
-  syscall instead of N. Critical for high-FPS loops with multiple devices.
-- **Auto-ACK on `ProfileAboutToLoad`.** The server waits for ACKs before
-  applying a profile; the client sends them automatically so it can't hang
-  the server.
-- **Fire-and-forget writes.** `set_leds`, `set_mode`, `set_custom_mode`, etc.
-  don't wait for a server reply. Use `poll_events()` or `next_event()` to
-  catch `SignalUpdate` / `Ack` when needed.
+The client uses a **session actor** architecture: a single background task
+owns the socket and all mutable state; `Client` is a cheap-to-clone handle
+that sends commands via mpsc and receives replies via oneshot.
+
+- **Snapshot COW.** The actor publishes an immutable `Snapshot` (device IDs,
+  cached controllers, freshness, server flags, generation) on every state
+  change. Reads are O(1) `Arc` clones — no locks held across awaits.
+- **Single validation point.** Every write (LED, mode, config) passes through
+  [`validation::validate`](src/session/validation.rs) against the cached
+  geometry before serialization. Wrong color counts, out-of-range zone/mode
+  indices are caught before any bytes hit the wire.
+- **Resumable writes.** The outbound buffer keeps its offset across write
+  deadlines; only real I/O errors kill the session. High-FPS loops can queue
+  frames with latest-wins coalescing per device.
+- **One in-flight request at a time.** The actor serializes requests, so
+  concurrent requests cannot interleave. A request timeout invalidates the
+  session (`SessionFault::RequestTimeout`) and triggers auto-reconnect.
+- **Events are best-effort notifications.** Server-initiated packets
+  (`DeviceListUpdated`, `SignalUpdate`, `Ack`, profile notifications, log
+  entries, detection progress) are applied to the snapshot *inside the actor*
+  before broadcasting. A missed notification never means a missed state
+  change — only a missed heads-up. Subscribe with `client.subscribe()` or
+  wait with `client.next_event()`.
 - **Fingerprints.** `DeviceId` is a per-session handle that can change after
   `rescan_devices`. Use `ControllerData::fingerprint()` (derived from
-  serial/location/name) as a stable key across rescans. `resync_devices()`
-  atomically re-fetches all devices and returns a diff keyed by fingerprint.
+  serial/location/name) as a stable key across rescans. `resync()` atomically
+  re-fetches all devices and returns a `DeviceChanges` diff keyed by
+  fingerprint. `find_by_fingerprint` looks up one device; ambiguity (identical
+  serials) is surfaced, never resolved silently.
+- **Auto-reconnect with backoff.** On connection loss, the actor retries with
+  exponential backoff (configurable via `SessionConfig::auto_reconnect`).
+  The `generation` counter increments on every reconnect so callers can detect
+  session changes.
+- **Auto-ACK on `ProfileAboutToLoad`.** The server waits for ACKs before
+  applying a profile; the actor sends them automatically so it can't hang
+  the server.
+- **Fire-and-forget writes.** `set_leds`, `set_mode`, `set_custom_mode`, etc.
+  don't wait for a server reply. The reply resolves once the frame was
+  accepted by the kernel (or coalesced away). Use `subscribe()` to catch
+  `SignalUpdate` / `Ack` when needed.
 
 ## Connection semantics
 
 - **Request timeouts.** Every request is bounded by a deadline (default 5s,
-  override with `set_request_timeout`). `reconnect()` preserves the custom
-  timeout.
-- **Connection poisoning.** A write failure, write-deadline expiry, or a
-  cancelled write future can leave a partial frame on the wire, so the
-  connection is **poisoned**: subsequent operations fail with
-  `Error::ConnectionPoisoned` until `reconnect()` (or a new client) rebuilds
-  it. This trades availability for wire safety — arbitrary hardware commands
-  must never be sent on a desynchronized stream.
-- **Cancelled and timed-out requests are absorbed safely.** Dropping a
-  request future mid-wait, or letting it time out, leaves its slot behind as
-  a *tombstone*. A late server reply for the abandoned attempt is absorbed
-  (dropped) instead of being misrouted to a future request with the same
-  (packet id, device id) key. **Caveat:** while the tombstone is present
-  (until the late reply arrives, the TTL expires, or you reset it), a new
-  request with the same key is rejected with `ClientError::DuplicateRequest`
-  — this is deliberate: the v6 wire format cannot distinguish identical
-  requests, so blocking is the only misroute-free option.
-  - The TTL is derived from the request deadline: **2× the timeout, floored
-    at 10s** (so a 5s deadline gives a 10s window; the default 5s deadline
-    gives 10s, not a fixed 30s).
-  - **Reset recipe:** call `Client::reset_tombstones()` to drop all
-    tombstones immediately (e.g. after a `Timeout` when you know the server
-    will not answer late, or in a poll loop that must not lose control for
-    the full TTL). `reconnect()` also clears everything.
-  - **Residual risk after the TTL:** once a tombstone expires and a new
-    request takes its key, a *very* late reply from the abandoned attempt
-    can no longer be distinguished from the new request's reply and would
-    be delivered to it. The window is tiny in practice (the reply would
-    have to arrive after the full TTL), and the trade-off is deliberate:
-    an unusable key versus a bounded stale-reply risk. For safety-critical
-    uses, prefer `reset_tombstones()` + `reconnect()` over waiting out the
-    TTL.
-- **Event overflow.** The internal event queue is bounded; on overflow the
-  oldest events are dropped and an `Event::Lagged { count }` marker reports
-  how many were lost. Buffered + lagged counts are conserved. Because a
-  dropped `SignalUpdate`/error-`Ack` can leave an optimistic cache update
-  unconfirmed, receiving a `Lagged` marker marks every cached device stale —
-  layout-dependent methods then re-fetch before acting. Residual risk: the
-  mark is per-device and only forces a re-fetch lazily, on the next
-  layout-dependent call; it does not proactively re-sync the whole cache.
-- **Reader-death diagnostics.** When the reader task dies (EOF, malformed
-  header, oversized frame), the cause is logged and surfaced to callers:
-  pending requests and `next_event_timeout` fail with an `Error::Io` whose
-  message names the reason (e.g. `unexpected end of file`, `invalid header
-  magic`), instead of a generic "not connected".
-- **Shutdown is bounded.** `close()`/`reconnect()` bound the write
-  half-close with a short deadline so a wedged socket cannot hang cleanup;
-  the reader task is aborted and in-flight slots cleared regardless.
+  configurable via `SessionConfig::request_timeout`). A timeout triggers
+  `SessionFault::RequestTimeout` and auto-reconnect.
+- **Cancellation is harmless.** The caller's future only parks on a oneshot;
+  dropping it never cancels a network operation or mutates session state.
+  No poison guards, no tombstones.
+- **Auto-reconnect with backoff.** On connection loss, the actor retries with
+  exponential backoff (configurable via `SessionConfig::auto_reconnect`).
+  The `generation` counter increments on every reconnect.
+- **Resumable writes.** The outbound buffer keeps its offset across write
+  deadlines; only real I/O errors kill the session. Write deadlines return
+  `Error::Timeout` but the session stays healthy.
+- **Event overflow.** The broadcast channel is bounded (`event_capacity`,
+  default 1024); on overflow the oldest events are dropped and an
+  `Event::Lagged { count }` marker reports how many were lost. Because the
+  actor applies event *semantics* to the snapshot before broadcasting, a
+  missed notification never means a missed state change.
+- **Shutdown is bounded.** `close()` bounds the write half-close with a short
+  deadline so a wedged socket cannot hang cleanup.
 
 ## Protocol notes
 
@@ -204,15 +200,16 @@ cargo run --example basic 192.168.1.5:6742
   `LogManager`, `ProfileManager`, `Server`). Query values/schemas per section.
 - **Rescan is asynchronous.** After `rescan_devices()`, wait for
   `Event::DetectionComplete` before calling `refresh_device_ids()` /
-  `resync_devices()` — intermediate `DeviceListUpdated` events arrive before
+  `resync()` — intermediate `DeviceListUpdated` events arrive before
   detection finishes.
 
 ## Known limitations
 
-- **Single connection.** One `Client` = one TCP stream. For concurrent
-  access, wrap in `Arc<tokio::sync::Mutex<Client>>`.
-- **`next_event` is cancel-safe.** It parks on a notify-based event
-  queue; dropping the future mid-wait loses nothing, so it is safe to
+- **Single connection.** One `Client` = one TCP stream (owned by the session
+  actor). The `Client` handle is `Clone + Send + Sync`, so multiple tasks
+  can share it freely — no mutex needed.
+- **`subscribe` / `next_event` are cancel-safe.** They park on a broadcast
+  channel; dropping the future mid-wait loses nothing, so they are safe to
   use in `tokio::select!`.
 - **No v4/v5 support.** By design.
 - **`plugin_specific` returns raw bytes.** Reply format is plugin-defined;
@@ -221,26 +218,31 @@ cargo run --example basic 192.168.1.5:6742
   for partial updates. Neither is exercised by live tests — destructive.
 - **Fingerprint collisions.** Two devices with the same non-empty `serial`
   collide (bad manufacturer firmware); two devices with empty serial and
-  empty location collide by `name|vendor|device_type`. Both devices stay
-  in the cache (the fingerprint index maps to a list of IDs and logs a
-  warning), but `find_by_fingerprint` resolves to only one of them and
-  `resync_devices` sees only one in the diff.
+  empty location collide by `name|vendor|device_type`. `find_by_fingerprint`
+  returns `LookupError::Ambiguous` in this case — the caller decides, the
+  library never guesses.
 
 ## Reconnect with exponential backoff
 
-`reconnect()` invalidates all cached state up front, so a failed attempt
-never leaves the client looking connected. A typical supervision loop:
+The session actor auto-reconnects with exponential backoff on connection
+loss (configurable via `SessionConfig::auto_reconnect`). The `generation`
+counter increments on every reconnect so callers can detect session changes.
+
+For manual reconnect (e.g. after a config change), `client.reconnect()`
+invalidates all cached state and rebuilds the session. A typical supervision
+loop:
 
 ~~~rust
 use std::time::Duration;
+use openrgb_rs_helper::session::Client;
 
-async fn reconnect_with_backoff(client: &mut openrgb_rs_helper::Client) {
+async fn reconnect_with_backoff(client: &Client) {
     let mut delay = Duration::from_secs(1);
     let max_delay = Duration::from_secs(30);
     loop {
         match client.reconnect().await {
             Ok(()) => {
-                log::info!("reconnected");
+                log::info!("reconnected, generation: {}", client.generation().await);
                 delay = Duration::from_secs(1); // reset
                 return; // or continue serving
             }
@@ -254,9 +256,8 @@ async fn reconnect_with_backoff(client: &mut openrgb_rs_helper::Client) {
 }
 ~~~
 
-For a clean teardown use `client.close().await` — it shuts the reader
-task down and sends FIN deterministically (plain `Drop` can only close
-the socket eventually).
+For a clean teardown use `client.close().await` — it shuts the actor down
+and sends FIN deterministically.
 
 ## Testing
 

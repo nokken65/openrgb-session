@@ -2,32 +2,39 @@
 //!
 //! - set_custom_mode, set_mode, save_mode, set_zone_mode
 //! - set_zone_leds, set_led, set_leds
-//! - ControllerData::find_mode / find_mode_ci / total_leds
+//! - ControllerData::find_mode / find_mode_ci
 //! - Color: from_hsv, to_hsv, lerp, gradient, scale, to_hex, from_hex, to_u32
 //!
 //! Run:
 //!   cargo run --example modes
 
 use openrgb_rs_helper::consts::mode_flag;
-use openrgb_rs_helper::{Client, Color, ColorMode, DeviceId};
+use openrgb_rs_helper::session::{Client, Error, SessionConfig};
+use openrgb_rs_helper::{Color, ColorMode, DeviceId};
 
 #[tokio::main]
-async fn main() -> Result<(), openrgb_rs_helper::Error> {
+async fn main() -> Result<(), Error> {
     let addr = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:6742".to_string());
 
-    let mut client = Client::connect(&addr).await?;
-    client.sync_controllers().await?;
+    let client = Client::connect_with(SessionConfig {
+        addr,
+        ..Default::default()
+    })
+    .await?;
 
-    let devices: Vec<(DeviceId, _)> = client
-        .cached_all()
-        .map(|(id, data)| (id, data.clone()))
+    // Snapshot first; write methods fetch descriptors on demand when a
+    // device's geometry is missing or stale.
+    let snap = client.snapshot().await;
+    let devices: Vec<(DeviceId, std::sync::Arc<openrgb_rs_helper::ControllerData>)> = snap
+        .ids
+        .iter()
+        .filter_map(|id| snap.controller(*id).map(|d| (*id, d)))
         .collect();
 
     for (id, data) in &devices {
         println!("\n=== {:?}: {} ===", id, data.name);
-        println!("  total_leds() = {}", data.total_leds());
         println!("  modes ({}):", data.modes.len());
         for (mi, m) in data.modes.iter().enumerate() {
             println!(

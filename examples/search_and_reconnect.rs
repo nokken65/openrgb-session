@@ -1,9 +1,8 @@
-//! Search helpers, cache usage, reconnect loop.
+//! Search helpers, snapshot reads, reconnect loop.
 //!
 //! - find_by_name / find_by_name_contains / find_by_serial / find_by_type
-//! - cached_all / cached
-//! - reconnect (cache is cleared; example resyncs manually)
-//! - IO error retry after reconnect
+//! - snapshot reads (O(1) Arc clone, no actor round-trip)
+//! - reconnect (new session; the actor auto-resyncs by fingerprint)
 //!
 //! Run:
 //!   cargo run --example search_and_reconnect
@@ -11,25 +10,34 @@
 use std::time::Duration;
 
 use openrgb_rs_helper::consts::device_type;
-use openrgb_rs_helper::{Client, Color, Error};
+use openrgb_rs_helper::session::{Client, Error, SessionConfig};
+use openrgb_rs_helper::Color;
 
 #[tokio::main]
-async fn main() -> Result<(), openrgb_rs_helper::Error> {
+async fn main() -> Result<(), Error> {
     let addr = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:6742".to_string());
 
-    let mut client = Client::connect(&addr).await?;
-    client.sync_controllers().await?;
+    let client = Client::connect_with(SessionConfig {
+        addr,
+        ..Default::default()
+    })
+    .await?;
 
-    println!("cached controllers ({}):", client.cached_all().count());
-    for (id, data) in client.cached_all() {
-        println!("  {:?} {} ({})", id, data.name, data.vendor);
+    let snap = client.snapshot().await;
+    println!("cached controllers ({}):", snap.controllers.len());
+    for (id, data) in snap
+        .ids
+        .iter()
+        .filter_map(|id| snap.controller(*id).map(|d| (*id, d)))
+    {
+        println!("  {id:?} {} ({})", data.name, data.vendor);
     }
 
     // ── Search by name / substring / serial / type ────────────────────
-    let first = client.cached_all().next().map(|(id, d)| (id, d.clone()));
-    if let Some((_, first)) = &first {
+    let first = snap.ids.iter().filter_map(|id| snap.controller(*id)).next();
+    if let Some(first) = &first {
         let by_name = client.find_by_name(&first.name).await?;
         println!("find_by_name({:?}) -> {by_name:?}", first.name);
 
@@ -57,39 +65,32 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
 
     // ── Reconnect ─────────────────────────────────────────────────────
     println!("\nreconnecting...");
-    let ids_before = client.device_ids().to_vec();
+    let ids_before = client.device_ids().await.to_vec();
+    let gen_before = client.generation().await;
     client.reconnect().await?;
-    let ids_after = client.device_ids().to_vec();
+    let ids_after = client.device_ids().await.to_vec();
+    let gen_after = client.generation().await;
     println!(
-        "reconnected: {} device(s) (IDs before={:?}, after={:?})",
-        ids_after.len(),
-        ids_before,
-        ids_after
+        "reconnected (generation {gen_before} -> {gen_after}): {} device(s) \
+         (IDs before={ids_before:?}, after={ids_after:?})",
+        ids_after.len()
     );
 
-    // reconnect() clears the cache — resync before using cached()/set_all_leds.
-    client.sync_controllers().await?;
-    println!(
-        "resynced: {} cached controller(s)",
-        client.cached_all().count()
-    );
-
-    // ── LED write after reconnect, with one retry on IO error ─────────
-    let first = client.cached_all().next().map(|(id, d)| (id, d.clone()));
-    if let Some((id, data)) = first {
+    // ── LED write after reconnect ─────────────────────────────────────
+    // The actor resyncs by fingerprint after a reconnect, so descriptors
+    // are refetched automatically; layout-dependent writes fetch what is
+    // missing or stale on demand.
+    let snap = client.snapshot().await;
+    if let Some((id, data)) = snap
+        .ids
+        .iter()
+        .filter_map(|id| snap.controller(*id).map(|d| (*id, d)))
+        .next()
+    {
         if !data.leds.is_empty() {
             let cyan = vec![Color::CYAN; data.leds.len()];
-            match client.set_leds(id, &cyan).await {
-                Ok(()) => println!("set_leds after reconnect OK ({} LEDs)", data.leds.len()),
-                Err(Error::Io(e)) => {
-                    println!("IO error after reconnect ({e}) — reconnecting once more");
-                    client.reconnect().await?;
-                    client.sync_controllers().await?;
-                    client.set_leds(id, &cyan).await?;
-                    println!("retry OK");
-                }
-                Err(e) => return Err(e),
-            }
+            client.set_leds(id, &cyan).await?;
+            println!("set_leds after reconnect OK ({} LEDs)", data.leds.len());
 
             // Restore original colors.
             if data.colors.len() == data.leds.len() {
@@ -97,7 +98,7 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
                 println!("restored original colors");
             }
         } else {
-            println!("controller {:?} has no LEDs — set_leds skipped", id);
+            println!("controller {id:?} has no LEDs — set_leds skipped");
         }
     } else {
         println!("no controllers — LED check skipped");

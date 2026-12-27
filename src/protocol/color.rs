@@ -10,11 +10,11 @@
 //!
 //! | Method                 | Non-finite input      | Result                     |
 //! |------------------------|-----------------------|----------------------------|
-//! | [`from_hsv`]           | any of h/s/v non-finite | [`Color::BLACK`]          |
-//! | [`lerp`]               | `t` non-finite         | `self` (t = 0 endpoint)    |
-//! | [`scale`]              | NaN / −inf             | black (factor → 0.0)       |
-//! | [`scale`]              | +inf                   | unchanged (factor → 1.0)   |
-//! | [`gradient`]           | via [`lerp`]           | endpoint interpolation     |
+//! | [`Color::from_hsv`]    | any of h/s/v non-finite | [`Color::BLACK`]          |
+//! | [`Color::lerp`]        | `t` non-finite         | `self` (t = 0 endpoint)    |
+//! | [`Color::scale`]       | NaN / −inf             | black (factor → 0.0)       |
+//! | [`Color::scale`]       | +inf                   | unchanged (factor → 1.0)   |
+//! | [`Color::gradient`]    | via [`Color::lerp`]    | endpoint interpolation     |
 
 /// An RGB color.
 ///

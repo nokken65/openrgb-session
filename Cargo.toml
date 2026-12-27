@@ -16,7 +16,8 @@ categories = ["api-bindings", "hardware-support"]
 thiserror = "2"
 # `rt` backs `tokio::spawn`, which the connection reader task needs;
 # `rt-multi-thread` is only for dev-dependencies (tests/examples).
-tokio = { version = "1", features = ["net", "io-util", "sync", "time", "rt"] }
+# `macros` is needed for `tokio::select!` in the session actor.
+tokio = { version = "1", features = ["net", "io-util", "sync", "time", "rt", "macros"] }
 log = "0.4"
 socket2 = "0.6"
 serde = { version = "1", features = ["derive"], optional = true }

@@ -43,21 +43,6 @@ pub enum Error {
         /// The rejection status the server sent.
         status: AckStatus,
     },
-
-    /// Client-side condition detected before any packet was sent.
-    #[error(transparent)]
-    Client(#[from] ClientError),
-
-    /// The connection was poisoned by a previous write failure and can no
-    /// longer be trusted.
-    ///
-    /// Any write error (or write-deadline expiry) can leave a partial
-    /// frame on the wire; continuing to write would desynchronize framing
-    /// and risk arbitrary hardware commands. All subsequent
-    /// operations fail with this error until the caller calls
-    /// [`reconnect`](crate::Client::reconnect) or creates a new client.
-    #[error("connection is poisoned after a write failure — reconnect before writing to it again")]
-    ConnectionPoisoned,
 }
 
 /// Errors that occur while parsing or serializing wire-level messages.
@@ -196,9 +181,9 @@ pub enum ProtocolError {
     ///
     /// This is a client-side state problem, not a server capability
     /// problem — fetch the controller with
-    /// [`get_controller_data`](crate::Client::get_controller_data)
+    /// [`controller_data`](crate::session::Client::controller_data)
     /// first.
-    #[error("controller {0:?} is not in the cache — call get_controller_data first")]
+    #[error("controller {0:?} is not in the cache — call controller_data first")]
     NotCached(DeviceId),
 
     /// A request expected a data response, but the server answered with an
@@ -232,7 +217,7 @@ pub enum ProtocolError {
 
     /// Server-provided JSON did not deserialize into the requested type.
     ///
-    /// Produced by [`get_settings_typed`](crate::Client::get_settings_typed)
+    /// Produced by [`get_settings_typed`](crate::session::Client::get_settings_typed)
     /// when the payload for `key` doesn't match the caller's `T`.
     #[cfg(feature = "serde")]
     #[error("settings JSON for '{0}' is invalid: {1}")]
@@ -252,52 +237,5 @@ pub enum ProtocolError {
         min: u32,
         /// Highest accepted value.
         max: u32,
-    },
-}
-
-/// Errors for client-side operations that never reach the server.
-///
-/// `#[non_exhaustive]`: new variants may be added in any release,
-/// so external matches must include a wildcard arm.
-#[non_exhaustive]
-#[derive(Debug, Error)]
-pub enum ClientError {
-    /// The operation requires local client status, which this client
-    /// does not have.
-    ///
-    /// Raised client-side before sending, so the caller doesn't pay a
-    /// round-trip for a guaranteed [`AckStatus::ErrorNotAllowed`]
-    /// from the server.
-    #[error("operation requires local client status (server did not grant {LOCAL_CLIENT})", LOCAL_CLIENT = crate::consts::server_flag::LOCAL_CLIENT)]
-    NotLocalClient,
-
-    /// The controller's authoritative descriptor has zero LEDs.
-    ///
-    /// A stale cached layout never produces this error: stale entries are
-    /// re-fetched automatically before layout-dependent operations run.
-    /// This variant means the *fresh* descriptor genuinely has no LEDs,
-    /// so operations like `set_all_leds` have nothing to send.
-    #[error("controller {0:?} has no LEDs — nothing to update")]
-    NoLeds(crate::protocol::DeviceId),
-
-    /// A request with the same (packet id, device id) is already in
-    /// flight — or a tombstone left by an earlier timed-out / cancelled
-    /// attempt still waits for that attempt's late reply.
-    ///
-    /// The v6 protocol matches replies by (packet_id, device_id) alone,
-    /// so two concurrent requests to the same target are
-    /// indistinguishable on the wire. The second request is rejected
-    /// client-side instead of silently stealing the first one's reply
-    /// slot. A tombstone blocks the key only until the late reply
-    /// arrives, a fixed TTL expires, or the connection is rebuilt.
-    #[error(
-        "a request with packet id {packet_id:?} for device {device_id:?} is still in flight \
-         (or its slot awaits an absorbed late reply — retry later or reconnect)"
-    )]
-    DuplicateRequest {
-        /// Packet ID of the conflicting request.
-        packet_id: crate::protocol::PacketId,
-        /// Device ID of the conflicting request.
-        device_id: crate::protocol::DeviceId,
     },
 }

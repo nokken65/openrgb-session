@@ -78,15 +78,19 @@ impl core::fmt::Display for PluginIndex {
 /// Send one packet (header + payload) as a vectored write, resuming from
 /// partial writes so a short write can never desync the stream.
 ///
-/// Shared by `ProtocolStream::send` (crate-internal) and the connection's
-/// write path so the two can't drift apart. `write_vectored` may stop part-way;
-/// per-slice offsets
-/// track progress and the loop resumes from there.
+/// Shared by the session actor's request path and the outbound drain so the
+/// two can't drift apart. `write_vectored` may stop part-way; per-slice
+/// offsets track progress and the loop resumes from there.
+///
+/// Returns a plain [`std::io::Error`]: this function is wire-level plumbing
+/// and knows nothing about session-level fault classification (the actor
+/// maps I/O failures to [`SessionFault`](crate::session::errors::SessionFault)
+/// itself).
 pub async fn write_packet_vectored<W>(
     w: &mut W,
     header: &Header,
     payload: &[u8],
-) -> Result<(), crate::error::Error>
+) -> Result<(), std::io::Error>
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
@@ -105,10 +109,10 @@ where
             w.write_vectored(&buffers).await?
         };
         if written == 0 {
-            return Err(crate::error::Error::Io(std::io::Error::new(
+            return Err(std::io::Error::new(
                 ErrorKind::WriteZero,
                 "write zeroed while sending packet",
-            )));
+            ));
         }
         // Advance the offsets past what was written.
         let mut consumed = written;

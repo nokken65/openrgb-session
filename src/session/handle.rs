@@ -1,0 +1,324 @@
+//! The `Client` handle: cheap to clone, `&self` API, talks to the actor.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::{broadcast, oneshot};
+
+use crate::events::Event;
+use crate::fingerprint::{DeviceChanges, DeviceFingerprint};
+use crate::protocol::packets::ControllerData;
+use crate::protocol::{DeviceId, PacketId};
+use crate::session::actor::{Command, SessionConfig, SessionShared, Stats, StatsSnapshot};
+use crate::session::errors::{Error, Op, SessionFault};
+use crate::session::snapshot::{Freshness, Snapshot};
+use crate::session::validation::Target;
+
+/// Async OpenRGB v6 client handle.
+///
+/// Cloning is free (`Arc` bump) and every method takes `&self`. The heavy
+/// lifting happens in a single background *session actor* that owns the
+/// socket and all mutable state; this handle is a thin command inlet.
+#[derive(Clone)]
+pub struct Client {
+    shared: Arc<SessionShared>,
+    /// Kept for `Debug` output and potential future per-handle options.
+    _cfg: SessionConfig,
+}
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("addr", &self._cfg.addr)
+            .field("client_name", &self._cfg.client_name)
+            .finish()
+    }
+}
+
+impl Client {
+    /// Connect to an OpenRGB server with the default configuration
+    /// (address `127.0.0.1:6742`, client name `openrgb-v6`).
+    pub async fn connect() -> Result<Self, Error> {
+        Self::connect_with(SessionConfig::default()).await
+    }
+
+    /// Connect with an explicit configuration.
+    ///
+    /// Spawns the session actor and waits for the first snapshot (which
+    /// implies a successful handshake + device-list sync). Fails with
+    /// [`Error::Session`] or [`Error::Io`] if the server is unreachable.
+    pub async fn connect_with(cfg: SessionConfig) -> Result<Self, Error> {
+        let shared = crate::session::actor::spawn(cfg.clone());
+
+        // Wait for the first meaningful snapshot: either a generation bump
+        // (handshake done) or actor death (fatal). Poll in short slices to
+        // avoid holding the read guard across iterations.
+        let deadline = tokio::time::sleep(cfg.request_timeout * 4);
+        tokio::pin!(deadline);
+        loop {
+            let ready = {
+                let guard = shared.snapshot.read().await;
+                guard.generation > 0
+            };
+            if ready {
+                return Ok(Self { shared, _cfg: cfg });
+            }
+            tokio::select! {
+                _ = &mut deadline => {
+                    return Err(Error::Timeout {
+                        op: Op::Connect,
+                        after: cfg.request_timeout * 4,
+                    });
+                }
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+            if shared.dead.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Error::Session(SessionFault::Shutdown));
+            }
+        }
+    }
+
+    // ── Reads (no actor round-trip) ─────────────────────────────────────
+
+    /// Current snapshot (O(1) `Arc` clone).
+    pub async fn snapshot(&self) -> Arc<Snapshot> {
+        self.shared.snapshot.read().await.clone()
+    }
+
+    /// Known device IDs (from the latest snapshot).
+    pub async fn device_ids(&self) -> Arc<[DeviceId]> {
+        self.shared.snapshot.read().await.ids.clone()
+    }
+
+    /// Cached controller descriptor, if present.
+    pub async fn cached_controller(&self, id: DeviceId) -> Option<Arc<ControllerData>> {
+        self.shared.snapshot.read().await.controller(id)
+    }
+
+    /// Freshness of a device's cached layout.
+    pub async fn freshness(&self, id: DeviceId) -> Option<Freshness> {
+        self.shared.snapshot.read().await.freshness(id)
+    }
+
+    /// Server capability flags from the latest snapshot.
+    pub async fn server_flags(&self) -> u32 {
+        self.shared.snapshot.read().await.server_flags
+    }
+
+    /// Session generation (bumped on every reconnect).
+    pub async fn generation(&self) -> u64 {
+        self.shared.snapshot.read().await.generation
+    }
+
+    /// Operation counters.
+    pub fn stats(&self) -> StatsSnapshot {
+        self.shared.stats.snapshot()
+    }
+
+    // ── Events ──────────────────────────────────────────────────────────
+
+    /// Subscribe to event notifications.
+    ///
+    /// Best-effort: the actor has already applied event *semantics* to the
+    /// snapshot before broadcasting, so a missed notification never means
+    /// a missed state change — only a missed heads-up.
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.shared.events.subscribe()
+    }
+
+    /// Wait for the next event notification.
+    pub async fn next_event(&self) -> Result<Event, Error> {
+        let mut rx = self.subscribe();
+        rx.recv()
+            .await
+            .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))
+    }
+
+    // ── Writes (validated in the actor) ────────────────────────────────
+
+    /// Send a control packet (mode/config/profile/...), validated when a
+    /// target is provided.
+    ///
+    /// Used by the higher-level API surface (modes, config, profiles) in
+    /// subsequent phases of the migration.
+    pub async fn send_control(
+        &self,
+        packet: PacketId,
+        device: DeviceId,
+        payload: Vec<u8>,
+        target: Option<(Target, Option<usize>)>,
+    ) -> Result<(), Error> {
+        let (tx, rx) = oneshot::channel();
+        self.send_cmd(Command::SendControl {
+            packet,
+            device,
+            payload,
+            target,
+            reply: tx,
+        })?;
+        rx.await.map_err(actor_gone)?
+    }
+
+    // ── Requests ───────────────────────────────────────────────────────
+
+    /// Send a request and wait for its reply payload.
+    ///
+    /// Used by the higher-level API surface (modes, config, profiles) in
+    /// subsequent phases of the migration.
+    pub async fn request(
+        &self,
+        packet: PacketId,
+        device: DeviceId,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        let (tx, rx) = oneshot::channel();
+        self.send_cmd(Command::Request {
+            packet,
+            device,
+            payload: payload.to_vec(),
+            reply: tx,
+        })?;
+        rx.await.map_err(actor_gone)?
+    }
+
+    /// Fetch a controller descriptor (wire fetch + cache update).
+    pub async fn controller_data(&self, device: DeviceId) -> Result<Arc<ControllerData>, Error> {
+        let (tx, rx) = oneshot::channel();
+        self.send_cmd(Command::ControllerData { device, reply: tx })?;
+        rx.await.map_err(actor_gone)?
+    }
+
+    /// Refresh the device list from the server.
+    pub async fn refresh_device_ids(&self) -> Result<(), Error> {
+        let (tx, rx) = oneshot::channel();
+        self.send_cmd(Command::RefreshDeviceIds { reply: tx })?;
+        rx.await.map_err(actor_gone)?
+    }
+
+    /// Resync: refresh IDs + re-fetch descriptors; report changes.
+    pub async fn resync(&self) -> Result<DeviceChanges, Error> {
+        let (tx, rx) = oneshot::channel();
+        self.send_cmd(Command::Resync { reply: tx })?;
+        rx.await.map_err(actor_gone)?
+    }
+
+    /// Ask the server to rescan devices (fire-and-forget).
+    ///
+    /// Detection is asynchronous: results arrive as
+    /// [`Event::DetectionStarted`](crate::events::Event::DetectionStarted) /
+    /// [`Event::DetectionProgress`](crate::events::Event::DetectionProgress) /
+    /// [`Event::DetectionComplete`](crate::events::Event::DetectionComplete)
+    /// notifications; once complete, call [`resync`](Self::resync) to see
+    /// the new device set.
+    pub async fn rescan_devices(&self) -> Result<(), Error> {
+        let (tx, rx) = oneshot::channel();
+        self.send_cmd(Command::Rescan { reply: tx })?;
+        rx.await.map_err(actor_gone)?
+    }
+
+    /// Force a reconnect (new session, generation bump).
+    pub async fn reconnect(&self) -> Result<(), Error> {
+        let (tx, rx) = oneshot::channel();
+        self.send_cmd(Command::Reconnect { reply: tx })?;
+        rx.await.map_err(actor_gone)?
+    }
+
+    /// Graceful close: bounded write flush, then the actor exits.
+    pub async fn close(self) -> Result<(), Error> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.send_cmd(Command::Close { reply: tx });
+        let _ = rx.await;
+        Ok(())
+    }
+
+    // ── Identity ───────────────────────────────────────────────────────
+
+    /// All device IDs currently mapped to a fingerprint.
+    ///
+    /// Normally one, but identical serials from bad manufacturer firmware
+    /// can produce collisions — ambiguity is surfaced, never resolved
+    /// silently.
+    pub async fn find_all_by_fingerprint(&self, fp: &DeviceFingerprint) -> Vec<DeviceId> {
+        let snap = self.snapshot().await;
+        // Scan cached controllers in *ID order* so the result is stable.
+        // The exact fingerprint index lives in the actor and is rebuilt on
+        // every cache change; this snapshot scan is O(n) but n is the
+        // device count (tens), and it avoids a second lock domain.
+        snap.ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                snap.controllers
+                    .get(id)
+                    .is_some_and(|c| &c.fingerprint() == fp)
+            })
+            .collect()
+    }
+
+    /// Look up one device by fingerprint.
+    ///
+    /// Returns [`LookupError::Ambiguous`] when multiple devices share the
+    /// fingerprint (identical serials) — the caller decides, the library
+    /// never guesses.
+    pub async fn find_by_fingerprint(
+        &self,
+        fp: &DeviceFingerprint,
+    ) -> Result<DeviceId, LookupError> {
+        let all = self.find_all_by_fingerprint(fp).await;
+        match all.len() {
+            0 => Err(LookupError::NotFound),
+            1 => Ok(all[0]),
+            _ => Err(LookupError::Ambiguous(all)),
+        }
+    }
+
+    /// Send a command, mapping a dead actor to a session fault.
+    fn send_cmd(&self, cmd: Command) -> Result<(), Error> {
+        self.shared
+            .cmd_tx
+            .send(cmd)
+            .map_err(|_| Error::Session(SessionFault::Shutdown))
+    }
+}
+
+/// Crate-internal command dispatch (used by sibling `handle_*` modules).
+impl Client {
+    pub(crate) fn send_cmd_pub(&self, cmd: Command) -> Result<(), Error> {
+        self.send_cmd(cmd)
+    }
+}
+
+/// Fingerprint lookup failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LookupError {
+    /// No device matches the fingerprint.
+    NotFound,
+    /// Multiple devices share the fingerprint (identical serials from bad
+    /// firmware). The caller must disambiguate.
+    Ambiguous(Vec<DeviceId>),
+}
+
+impl std::fmt::Display for LookupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LookupError::NotFound => write!(f, "no device matches the fingerprint"),
+            LookupError::Ambiguous(ids) => {
+                write!(f, "fingerprint is ambiguous: matches {ids:?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LookupError {}
+
+/// Map a dropped oneshot receiver (actor died mid-command) to a fault.
+pub(crate) fn actor_gone(_e: tokio::sync::oneshot::error::RecvError) -> Error {
+    Error::Session(SessionFault::Shutdown)
+}
+
+// Lock the Send+Sync guarantees at compile time (invariant I10).
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Client>();
+    assert_send_sync::<Stats>();
+};

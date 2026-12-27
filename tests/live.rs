@@ -16,11 +16,12 @@
 //! in parallel; the OpenRGB server tolerates multiple clients.
 
 use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use openrgb_rs_helper::consts::server_flag;
-use openrgb_rs_helper::{Client, Color, Command, ControllerData, DeviceId, Event};
+use openrgb_rs_helper::session::{Client, SessionConfig};
+use openrgb_rs_helper::{Color, ControllerData, DeviceId, Event};
 use tokio::sync::Mutex;
 
 // ── Test harness helpers ────────────────────────────────────────────────
@@ -36,7 +37,12 @@ fn addr() -> String {
 }
 
 async fn connect() -> Client {
-    Client::connect(addr()).await.unwrap_or_else(|e| {
+    Client::connect_with(SessionConfig {
+        addr: addr(),
+        ..Default::default()
+    })
+    .await
+    .unwrap_or_else(|e| {
         panic!(
             "failed to connect to OpenRGB at {}: {e}\n\
              Is `openrgb --server` running?",
@@ -46,16 +52,20 @@ async fn connect() -> Client {
 }
 
 /// Fetch all controllers and return cloned data for convenience.
-async fn synced_devices(client: &mut Client) -> Vec<(DeviceId, ControllerData)> {
-    client.sync_controllers().await.expect("sync_controllers");
+async fn synced_devices(client: &Client) -> Vec<(DeviceId, Arc<ControllerData>)> {
     client
-        .cached_all()
-        .map(|(id, data)| (id, data.clone()))
+        .refresh_device_ids()
+        .await
+        .expect("refresh_device_ids");
+    let snap = client.snapshot().await;
+    snap.ids
+        .iter()
+        .filter_map(|id| snap.controller(*id).map(|d| (*id, d)))
         .collect()
 }
 
 /// Restore a controller to its pre-test colors and active mode (best-effort).
-async fn restore(client: &mut Client, id: DeviceId, data: &ControllerData) {
+async fn restore(client: &Client, id: DeviceId, data: &ControllerData) {
     // Colors: only if we know the exact array length.
     if data.colors.len() == data.leds.len() && !data.leds.is_empty() {
         let _ = client.set_leds(id, &data.colors).await;
@@ -76,7 +86,7 @@ async fn live_connect_and_device_ids_unique() {
     // Read-only: no lock needed.
     let client = connect().await;
 
-    let ids = client.device_ids();
+    let ids = client.device_ids().await;
     let unique: HashSet<_> = ids.iter().copied().collect();
     assert_eq!(
         unique.len(),
@@ -93,7 +103,7 @@ async fn live_server_flags_and_local_status() {
     // Read-only: no lock needed.
     let client = connect().await;
 
-    let flags = client.server_flags();
+    let flags = client.server_flags().await;
     assert!(
         flags & server_flag::SUPPORTS_RGBCONTROLLER != 0,
         "server did not advertise SUPPORTS_RGBCONTROLLER (flags = {flags:#x})"
@@ -101,7 +111,7 @@ async fn live_server_flags_and_local_status() {
 
     println!(
         "live: server_flags = {flags:#x}, local_client = {}",
-        client.is_local_client()
+        client.is_local_client().await
     );
 }
 
@@ -109,12 +119,12 @@ async fn live_server_flags_and_local_status() {
 #[ignore = "requires live OpenRGB server"]
 async fn live_sync_controllers_and_find() {
     // Read-only: no lock needed.
-    let mut client = connect().await;
-    let devices = synced_devices(&mut client).await;
+    let client = connect().await;
+    let devices = synced_devices(&client).await;
 
     assert_eq!(
         devices.len(),
-        client.device_ids().len(),
+        client.device_ids().await.len(),
         "cache size does not match device_ids()"
     );
 
@@ -138,8 +148,7 @@ async fn live_sync_controllers_and_find() {
         );
 
         println!(
-            "live: {:?} {} ({} LEDs, {} modes, {} zones, type={})",
-            id,
+            "live: {id:?} {} ({} LEDs, {} modes, {} zones, type={})",
             data.name,
             data.leds.len(),
             data.modes.len(),
@@ -155,8 +164,8 @@ async fn live_sync_controllers_and_find() {
 #[ignore = "requires live OpenRGB server"]
 async fn live_set_leds_and_restore() {
     let _g = live_lock().lock().await;
-    let mut client = connect().await;
-    let devices = synced_devices(&mut client).await;
+    let client = connect().await;
+    let devices = synced_devices(&client).await;
 
     let Some((id, data)) = devices.into_iter().find(|(_, d)| !d.leds.is_empty()) else {
         println!("live: no controller with LEDs — skipped");
@@ -169,42 +178,19 @@ async fn live_set_leds_and_restore() {
 
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    restore(&mut client, id, &data).await;
+    restore(&client, id, &data).await;
     println!(
-        "live: set_leds on {:?} ({} LEDs) + restore OK",
-        id,
+        "live: set_leds on {id:?} ({} LEDs) + restore OK",
         data.leds.len()
     );
 }
 
 #[tokio::test]
 #[ignore = "requires live OpenRGB server"]
-async fn live_command_batch_and_restore() {
-    let _g = live_lock().lock().await;
-    let mut client = connect().await;
-    let devices = synced_devices(&mut client).await;
-
-    let Some((id, data)) = devices.into_iter().find(|(_, d)| !d.leds.is_empty()) else {
-        println!("live: no controller with LEDs — skipped");
-        return;
-    };
-
-    let greens = vec![Color::GREEN; data.leds.len()];
-    let cmd = Command::new().set_custom_mode(id).set_leds(id, &greens);
-    client.execute(cmd).await.unwrap();
-
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    restore(&mut client, id, &data).await;
-    println!("live: Command batch on {:?} OK", id);
-}
-
-#[tokio::test]
-#[ignore = "requires live OpenRGB server"]
 async fn live_set_zone_leds_and_single_led() {
     let _g = live_lock().lock().await;
-    let mut client = connect().await;
-    let devices = synced_devices(&mut client).await;
+    let client = connect().await;
+    let devices = synced_devices(&client).await;
 
     // Zone update
     if let Some((id, data)) = devices
@@ -218,11 +204,8 @@ async fn live_set_zone_leds_and_single_led() {
         client.set_custom_mode(*id).await.unwrap();
         client.set_zone_leds(*id, zone_idx, &colors).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
-        restore(&mut client, *id, data).await;
-        println!(
-            "live: set_zone_leds on {:?} zone {} ({} LEDs) OK",
-            id, zone_idx, count
-        );
+        restore(&client, *id, data).await;
+        println!("live: set_zone_leds on {id:?} zone {zone_idx} ({count} LEDs) OK");
     } else {
         println!("live: no controller with non-empty zone — set_zone_leds skipped");
     }
@@ -232,8 +215,8 @@ async fn live_set_zone_leds_and_single_led() {
         client.set_custom_mode(id).await.unwrap();
         client.set_led(id, 0, Color::CYAN).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
-        restore(&mut client, id, &data).await;
-        println!("live: set_led(0) on {:?} OK", id);
+        restore(&client, id, &data).await;
+        println!("live: set_led(0) on {id:?} OK");
     }
 }
 
@@ -241,8 +224,8 @@ async fn live_set_zone_leds_and_single_led() {
 #[ignore = "requires live OpenRGB server"]
 async fn live_mode_roundtrip() {
     let _g = live_lock().lock().await;
-    let mut client = connect().await;
-    let devices = synced_devices(&mut client).await;
+    let client = connect().await;
+    let devices = synced_devices(&client).await;
 
     let Some((id, data)) = devices.into_iter().find(|(_, d)| d.modes.len() >= 2) else {
         println!("live: no controller with 2+ modes — skipped");
@@ -265,7 +248,7 @@ async fn live_mode_roundtrip() {
     let mut changed = false;
     for _ in 0..20 {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let fresh = client.get_controller_data(id).await.unwrap();
+        let fresh = client.controller_data(id).await.unwrap();
         if fresh.active_mode == target as i32 {
             changed = true;
             break;
@@ -281,23 +264,20 @@ async fn live_mode_roundtrip() {
         .set_mode(id, original as i32, &data.modes[original])
         .await
         .unwrap();
-    println!(
-        "live: mode roundtrip on {:?}: {} -> {} -> {}",
-        id, original, target, original
-    );
+    println!("live: mode roundtrip on {id:?}: {original} -> {target} -> {original}");
 }
 
 #[tokio::test]
 #[ignore = "requires live OpenRGB server"]
 async fn live_profile_roundtrip() {
     let _g = live_lock().lock().await;
-    let mut client = connect().await;
+    let client = connect().await;
 
-    if !client.is_local_client() {
+    if !client.is_local_client().await {
         println!("live: not a local client — profile test skipped");
         return;
     }
-    if client.server_flags() & server_flag::SUPPORTS_PROFILEMANAGER == 0 {
+    if client.server_flags().await & server_flag::SUPPORTS_PROFILEMANAGER == 0 {
         println!("live: server doesn't support ProfileManager — skipped");
         return;
     }
@@ -352,9 +332,9 @@ async fn live_profile_roundtrip() {
 #[ignore = "requires live OpenRGB server"]
 async fn live_log_manager_roundtrip() {
     let _g = live_lock().lock().await;
-    let mut client = connect().await;
+    let client = connect().await;
 
-    if client.server_flags() & server_flag::SUPPORTS_LOGMANAGER == 0 {
+    if client.server_flags().await & server_flag::SUPPORTS_LOGMANAGER == 0 {
         println!("live: server doesn't support LogManager — skipped");
         return;
     }
@@ -372,9 +352,9 @@ async fn live_log_manager_roundtrip() {
 #[ignore = "requires live OpenRGB server"]
 async fn live_plugin_list() {
     // Read-only: no lock needed.
-    let mut client = connect().await;
+    let client = connect().await;
 
-    if client.server_flags() & server_flag::SUPPORTS_PLUGINMANAGER == 0 {
+    if client.server_flags().await & server_flag::SUPPORTS_PLUGINMANAGER == 0 {
         println!("live: server doesn't support PluginManager — skipped");
         return;
     }
@@ -393,9 +373,9 @@ async fn live_plugin_list() {
 #[ignore = "requires live OpenRGB server"]
 async fn live_device_info_queries() {
     // Read-only: no lock needed.
-    let mut client = connect().await;
+    let client = connect().await;
 
-    if client.server_flags() & server_flag::SUPPORTS_DEVICE_INFO == 0 {
+    if client.server_flags().await & server_flag::SUPPORTS_DEVICE_INFO == 0 {
         println!("live: server doesn't support device info queries — skipped");
         return;
     }
@@ -408,8 +388,7 @@ async fn live_device_info_queries() {
     let usb_serial = client.usb_serial_ports().await.unwrap();
 
     println!(
-        "live: i2c buses={}, hid={}, usb={}, serial={}, usb-serial={}",
-        i2c_count,
+        "live: i2c buses={i2c_count}, hid={}, usb={}, serial={}, usb-serial={}",
         hid.len(),
         usb.len(),
         serial.len(),
@@ -421,11 +400,11 @@ async fn live_device_info_queries() {
 #[ignore = "requires live OpenRGB server"]
 async fn live_reconnect_preserves_device_list() {
     let _g = live_lock().lock().await;
-    let mut client = connect().await;
+    let client = connect().await;
 
-    let before = client.device_ids().to_vec();
+    let before = client.device_ids().await.to_vec();
     client.reconnect().await.unwrap();
-    let after = client.device_ids().to_vec();
+    let after = client.device_ids().await.to_vec();
 
     assert_eq!(before, after, "device list changed across reconnect");
 
@@ -436,13 +415,16 @@ async fn live_reconnect_preserves_device_list() {
 #[ignore = "requires live OpenRGB server"]
 async fn live_resync_fingerprints_stable() {
     let _g = live_lock().lock().await;
-    let mut client = connect().await;
-    client.sync_controllers().await.unwrap();
+    let client = connect().await;
+    client.refresh_device_ids().await.unwrap();
 
-    let before: Vec<(DeviceId, _)> = client
-        .cached_all()
-        .map(|(id, data)| (id, data.fingerprint()))
-        .collect();
+    let before: Vec<(DeviceId, openrgb_rs_helper::fingerprint::DeviceFingerprint)> = {
+        let snap = client.snapshot().await;
+        snap.ids
+            .iter()
+            .filter_map(|id| snap.controller(*id).map(|d| (*id, d.fingerprint())))
+            .collect()
+    };
 
     if before.is_empty() {
         println!("live: no controllers — skipping");
@@ -458,16 +440,18 @@ async fn live_resync_fingerprints_stable() {
     // Trigger rescan and wait for completion.
     client.rescan_devices().await.unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut rx = client.subscribe();
     let mut complete = false;
-    while tokio::time::Instant::now() < deadline {
-        match client.next_event_timeout(Duration::from_millis(500)).await {
-            Ok(Some(Event::DetectionComplete)) => {
-                complete = true;
-                break;
-            }
-            Ok(Some(_)) | Ok(None) => {}
-            Err(e) => {
-                println!("live: event wait error: {e}");
+    while tokio::time::Instant::now() < deadline && !complete {
+        let ev = tokio::select! {
+            ev = rx.recv() => ev,
+            _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
+        };
+        match ev {
+            Ok(Event::DetectionComplete) => complete = true,
+            Ok(_) => {}
+            Err(_) => {
+                println!("live: event channel closed");
                 break;
             }
         }
@@ -478,12 +462,15 @@ async fn live_resync_fingerprints_stable() {
     }
 
     // Resync and diff.
-    let changes = client.resync_devices().await.unwrap();
+    let changes = client.resync().await.unwrap();
 
-    let after: Vec<(DeviceId, _)> = client
-        .cached_all()
-        .map(|(id, data)| (id, data.fingerprint()))
-        .collect();
+    let after: Vec<(DeviceId, openrgb_rs_helper::fingerprint::DeviceFingerprint)> = {
+        let snap = client.snapshot().await;
+        snap.ids
+            .iter()
+            .filter_map(|id| snap.controller(*id).map(|d| (*id, d.fingerprint())))
+            .collect()
+    };
 
     let before_fps: HashSet<_> = before.iter().map(|(_, fp)| fp.clone()).collect();
     let after_fps: HashSet<_> = after.iter().map(|(_, fp)| fp.clone()).collect();
@@ -501,15 +488,15 @@ async fn live_resync_fingerprints_stable() {
         changes.unchanged.len(),
     );
     for (fp, old, new) in &changes.id_changed {
-        println!("  id_changed: {} {:?} -> {:?}", fp, old, new);
+        println!("  id_changed: {fp} {old:?} -> {new:?}");
     }
 
     // Also verify find_by_fingerprint works after the rescan.
     if let Some((_, fp)) = after.first() {
-        let found = client.find_by_fingerprint(fp.as_str());
+        let found = client.find_by_fingerprint(fp).await;
         assert!(
-            found.is_some(),
-            "find_by_fingerprint({}) returned None after resync",
+            found.is_ok(),
+            "find_by_fingerprint({}) failed after resync: {found:?}",
             fp.as_str()
         );
     }
@@ -517,40 +504,11 @@ async fn live_resync_fingerprints_stable() {
 
 #[tokio::test]
 #[ignore = "requires live OpenRGB server"]
-async fn live_events_buffer_has_server_name() {
-    let _g = live_lock().lock().await;
-    let mut client = connect().await;
-
-    // The server sends SetServerName during the connect handshake; our
-    // `send_client_flags` loop buffers it as Event::ServerName. The event
-    // queue is drop-oldest, so under a burst of push packets the marker
-    // could in principle be evicted — wait a little instead of trusting
-    // a single poll.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    let mut has_name = false;
-    while std::time::Instant::now() < deadline {
-        let events = client.poll_events();
-        println!("live: {} event(s) buffered during connect", events.len());
-        if events.iter().any(|e| matches!(e, Event::ServerName(_))) {
-            has_name = true;
-            break;
-        }
-        // Give the server time to finish pushing connect-time events.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    assert!(
-        has_name,
-        "expected Event::ServerName buffered during connect"
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires live OpenRGB server"]
 async fn live_settings_manager_roundtrip() {
     let _g = live_lock().lock().await;
-    let mut client = connect().await;
+    let client = connect().await;
 
-    if client.server_flags() & server_flag::SUPPORTS_SETTINGSMANAGER == 0 {
+    if client.server_flags().await & server_flag::SUPPORTS_SETTINGSMANAGER == 0 {
         println!("live: server doesn't support SettingsManager — skipped");
         return;
     }
@@ -579,7 +537,7 @@ async fn live_settings_manager_roundtrip() {
         server_val.chars().take(40).collect::<String>()
     );
 
-    if client.is_local_client() {
+    if client.is_local_client().await {
         // Safe no-op merge + save.
         client.modify_settings("{}").await.unwrap();
         client.save_settings().await.unwrap();

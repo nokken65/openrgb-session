@@ -7,21 +7,31 @@
 //! # Example
 //!
 //! ```no_run
-//! # use openrgb_rs_helper::*;
-//! # async fn example(client: &mut Client) -> Result<(), Error> {
+//! # use openrgb_rs_helper::session::{Client, Error};
+//! # use openrgb_rs_helper::Event;
+//! # async fn example(client: &Client) -> Result<(), Error> {
+//! // Subscribe first: the actor applies event semantics to the snapshot
+//! // itself; the broadcast stream is a best-effort heads-up.
+//! let mut rx = client.subscribe();
 //! loop {
-//!     // React to everything the server told us since the last poll.
-//!     for event in client.poll_events() {
-//!         match event {
-//!             Event::DeviceListUpdated => client.refresh_device_ids().await?,
-//!             Event::SignalUpdate { device_id, .. } => {
-//!                 let _ = client.get_controller_data(device_id).await?;
-//!             }
-//!             _ => {}
+//!     match rx.recv().await {
+//!         Ok(Event::DeviceListUpdated) => {
+//!             // The actor already refreshed the ID list; the snapshot is
+//!             // current — just read it.
+//!             let snap = client.snapshot().await;
+//!             println!("{} device(s)", snap.ids.len());
 //!         }
+//!         Ok(Event::SignalUpdate { device_id, .. }) => {
+//!             // The actor applied the new descriptor already.
+//!             if let Some(data) = client.cached_controller(device_id).await {
+//!                 println!("{device_id}: {} modes", data.modes.len());
+//!             }
+//!         }
+//!         Ok(_) => {}
+//!         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+//!         Err(_) => continue,
 //!     }
 //!     // ... do normal work (set_leds, mode changes, etc.)
-//! #   break;
 //! }
 //! # Ok(())
 //! # }
@@ -91,9 +101,9 @@ pub enum Event {
     /// Server's capability flags (sent once on connect).
     ServerFlags(u32),
 
-    /// Device list changed — call [`refresh_device_ids`] to sync.
-    ///
-    /// [`refresh_device_ids`]: crate::Client::refresh_device_ids
+    /// Device list changed — the actor refreshes it automatically; call
+    /// [`refresh_device_ids`](crate::session::Client::refresh_device_ids)
+    /// to force an immediate re-fetch.
     DeviceListUpdated,
 
     /// A controller's state changed (mode, color, config, etc.).
@@ -199,7 +209,7 @@ pub enum Event {
     /// incomplete and should re-sync (e.g. call [`refresh_device_ids`] or
     /// re-fetch controller data).
     ///
-    /// [`refresh_device_ids`]: crate::Client::refresh_device_ids
+    /// [`refresh_device_ids`]: crate::session::Client::refresh_device_ids
     Lagged {
         /// How many events were dropped since the last `Lagged` marker.
         count: u64,

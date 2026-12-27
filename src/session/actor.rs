@@ -1,0 +1,1184 @@
+//! The session actor: one task owning the socket and all mutable state.
+//!
+//! # Loop shape
+//!
+//! - **Connecting** — TCP connect + handshake + `RequestControllerCount`.
+//!   On failure with `auto_reconnect`, retry with exponential backoff.
+//! - **Steady state** — one `tokio::select!` over:
+//!   - commands from `Client` handles (mpsc),
+//!   - incoming frames (read half).
+//!
+//! Requests are handled *inline* inside command processing (the actor is
+//! the only writer, so there is no re-entrancy: while a request awaits its
+//! reply, no other command runs — this is the single-in-flight design that
+//! makes the v6 (packet_id, device_id) reply matching unambiguous).
+//!
+//! There is exactly one in-flight request at a time, so the reply-matching
+//! ambiguity between *concurrent* requests cannot arise. A request timeout
+//! is a [`SessionFault`] — the session is dropped and re-established; no
+//! tombstones, no TTL, no `reset_tombstones`.
+//!
+//! # Write model
+//!
+//! Writes are resumable: the actor keeps `out_buf`/`out_off` and a write
+//! deadline that, when it fires, *preserves the offset* — the next drain
+//! continues the same frame (invariant I3). Only real I/O errors are
+//! session faults. LED frames coalesce latest-wins per device; control
+//! frames are FIFO and never dropped.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::TcpStream;
+use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
+
+use crate::events::{parse_event, AckStatus, Event};
+use crate::fingerprint::{DeviceChanges, DeviceFingerprint};
+use crate::protocol::packets::ControllerData;
+use crate::protocol::{
+    write_packet_vectored, ByteReader, ByteWriter, ControllerList, DeviceId, Header, PacketId,
+};
+use crate::session::errors::{Error, Op, SessionFault, ValidationError};
+use crate::session::handshake;
+use crate::session::snapshot::{Freshness, Snapshot};
+use crate::session::validation::{validate, Target};
+
+/// Default event broadcast capacity.
+const DEFAULT_EVENT_CAPACITY: usize = 1024;
+
+/// Reconnect backoff bounds.
+const BACKOFF_MIN: Duration = Duration::from_millis(250);
+const BACKOFF_MAX: Duration = Duration::from_secs(8);
+
+/// Configuration for a session.
+#[derive(Debug, Clone)]
+pub struct SessionConfig {
+    /// Server address (re-resolved on every reconnect).
+    pub addr: String,
+    /// Client name shown in the OpenRGB UI.
+    pub client_name: String,
+    /// Per-request reply deadline.
+    pub request_timeout: Duration,
+    /// Per-drain write deadline; expiry preserves the offset (session stays
+    /// healthy) — see the module docs.
+    pub write_timeout: Duration,
+    /// Broadcast capacity for event notifications.
+    pub event_capacity: usize,
+    /// Automatically reconnect after a session fault.
+    pub auto_reconnect: bool,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            addr: "127.0.0.1:6742".to_string(),
+            client_name: "openrgb-v6".to_string(),
+            request_timeout: Duration::from_secs(5),
+            write_timeout: Duration::from_secs(5),
+            event_capacity: DEFAULT_EVENT_CAPACITY,
+            auto_reconnect: true,
+        }
+    }
+}
+
+/// Commands sent from `Client` handles to the actor.
+#[derive(Debug)]
+pub enum Command {
+    /// LED update (validated; latest-wins coalescing in the outbound buffer).
+    SetLeds {
+        /// Target device.
+        device: DeviceId,
+        /// Colors to send.
+        colors: Vec<crate::protocol::Color>,
+        /// Resolves once the frame is accepted by the kernel (or the frame
+        /// was coalesced away — then it resolves `Ok(())` immediately).
+        reply: oneshot::Sender<Result<(), Error>>,
+    },
+
+    /// Send one control packet (mode/config/profile/...), optionally
+    /// validated against cached geometry.
+    SendControl {
+        /// Packet to send.
+        packet: PacketId,
+        /// Target device.
+        device: DeviceId,
+        /// Serialized payload.
+        payload: Vec<u8>,
+        /// Geometry check to run before anything is serialized.
+        target: Option<(Target, Option<usize>)>,
+        /// Resolves once the frame is accepted by the kernel.
+        reply: oneshot::Sender<Result<(), Error>>,
+    },
+
+    /// Request-and-reply: send a packet, wait for its response payload.
+    Request {
+        /// Packet to send.
+        packet: PacketId,
+        /// Target device.
+        device: DeviceId,
+        /// Serialized payload.
+        payload: Vec<u8>,
+        /// Resolves with the reply payload.
+        reply: oneshot::Sender<Result<Vec<u8>, Error>>,
+    },
+
+    /// Fetch a controller descriptor (wire fetch + cache update).
+    ControllerData {
+        /// Target device.
+        device: DeviceId,
+        /// Resolves with the descriptor.
+        reply: oneshot::Sender<Result<Arc<ControllerData>, Error>>,
+    },
+
+    /// Refresh the device list from the server.
+    RefreshDeviceIds {
+        /// Resolves when done.
+        reply: oneshot::Sender<Result<(), Error>>,
+    },
+
+    /// Resync: refresh IDs and re-fetch descriptors; report the changes.
+    Resync {
+        /// Resolves with the change set.
+        reply: oneshot::Sender<Result<DeviceChanges, Error>>,
+    },
+
+    /// Ask the server to rescan devices (`RequestRescanDevices`).
+    ///
+    /// Asynchronous: detection results arrive later as
+    /// `DetectionStarted`/`DetectionProgress`/`DetectionComplete` events;
+    /// call [`resync`](crate::session::Client::resync) once complete.
+    Rescan {
+        /// Resolves once the packet was accepted by the kernel.
+        reply: oneshot::Sender<Result<(), Error>>,
+    },
+
+    /// Force a reconnect.
+    Reconnect {
+        /// Resolves when the new session is ready (or fails).
+        reply: oneshot::Sender<Result<(), Error>>,
+    },
+
+    /// Graceful shutdown: bounded write flush, close, exit.
+    Close {
+        /// Resolves when the actor has exited.
+        reply: oneshot::Sender<Result<(), Error>>,
+    },
+}
+
+/// Shared state every `Client` handle clones cheaply.
+pub struct SessionShared {
+    /// Published snapshot (COW: the actor swaps the `Arc`, readers clone).
+    pub snapshot: RwLock<Arc<Snapshot>>,
+    /// Best-effort event notifications (semantics already applied by the actor).
+    pub events: broadcast::Sender<Event>,
+    /// Command inlet.
+    pub cmd_tx: mpsc::UnboundedSender<Command>,
+    /// Set once the actor has exited (graceful close or fatal error).
+    pub dead: AtomicBool,
+    /// Atomic operation counters for [`Stats`].
+    pub stats: Stats,
+}
+
+/// Atomic operation counters (observability without a metrics framework).
+#[derive(Debug, Default)]
+pub struct Stats {
+    /// Successful (re)connects.
+    pub reconnects: AtomicU64,
+    /// Session faults, keyed by variant (see [`fault_index`]).
+    pub faults: [AtomicU64; 8],
+    /// Write deadlines that expired (offset preserved; session healthy).
+    pub write_timeouts: AtomicU64,
+    /// LED frames replaced by a newer one before being sent.
+    pub frames_coalesced: AtomicU64,
+    /// Bytes written to the socket.
+    pub bytes_tx: AtomicU64,
+    /// Bytes read from the socket.
+    pub bytes_rx: AtomicU64,
+}
+
+/// Map a fault variant to its stats slot.
+fn fault_index(f: &SessionFault) -> usize {
+    match f {
+        SessionFault::Eof => 0,
+        SessionFault::MalformedHeader { .. } => 1,
+        SessionFault::OversizedFrame { .. } => 2,
+        SessionFault::WriteIo(_) => 3,
+        SessionFault::ReadIo(_) => 4,
+        SessionFault::RequestTimeout(_) => 5,
+        SessionFault::Shutdown => 6,
+    }
+}
+
+impl Stats {
+    /// Snapshot the counters.
+    pub fn snapshot(&self) -> StatsSnapshot {
+        StatsSnapshot {
+            reconnects: self.reconnects.load(Ordering::Relaxed),
+            write_timeouts: self.write_timeouts.load(Ordering::Relaxed),
+            frames_coalesced: self.frames_coalesced.load(Ordering::Relaxed),
+            bytes_tx: self.bytes_tx.load(Ordering::Relaxed),
+            bytes_rx: self.bytes_rx.load(Ordering::Relaxed),
+            faults: [
+                self.faults[0].load(Ordering::Relaxed),
+                self.faults[1].load(Ordering::Relaxed),
+                self.faults[2].load(Ordering::Relaxed),
+                self.faults[3].load(Ordering::Relaxed),
+                self.faults[4].load(Ordering::Relaxed),
+                self.faults[5].load(Ordering::Relaxed),
+                self.faults[6].load(Ordering::Relaxed),
+                self.faults[7].load(Ordering::Relaxed),
+            ],
+        }
+    }
+}
+
+/// Plain-data view of [`Stats`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StatsSnapshot {
+    /// Successful (re)connects.
+    pub reconnects: u64,
+    /// Write deadlines that expired.
+    pub write_timeouts: u64,
+    /// Coalesced LED frames.
+    pub frames_coalesced: u64,
+    /// Bytes written.
+    pub bytes_tx: u64,
+    /// Bytes read.
+    pub bytes_rx: u64,
+    /// Fault counts by slot (see `fault_index`).
+    pub faults: [u64; 8],
+}
+
+/// One pending frame in the outbound buffer.
+struct PendingFrame {
+    /// Fully serialized bytes (header + payload).
+    bytes: Vec<u8>,
+    /// Resolves the caller once the frame is fully written (or failed).
+    reply: oneshot::Sender<Result<(), Error>>,
+}
+
+/// A queued LED frame: colors + the caller's reply slot.
+type LedFrame = (
+    Vec<crate::protocol::Color>,
+    oneshot::Sender<Result<(), Error>>,
+);
+
+/// The actor's mutable state.
+struct Actor {
+    cfg: SessionConfig,
+    shared: Arc<SessionShared>,
+
+    read: Option<OwnedReadHalf>,
+    write: Option<OwnedWriteHalf>,
+
+    /// Serialized bytes not yet accepted by the kernel.
+    out_buf: Vec<u8>,
+    /// How many bytes of `out_buf` the kernel has accepted.
+    out_off: usize,
+    /// Replies for the frames currently sitting in `out_buf`.
+    out_replies: Vec<oneshot::Sender<Result<(), Error>>>,
+    /// Latest-wins LED frames awaiting serialization.
+    led_frames: HashMap<DeviceId, LedFrame>,
+    /// FIFO control frames awaiting serialization.
+    control_queue: VecDeque<PendingFrame>,
+
+    ids: Vec<DeviceId>,
+    cache: HashMap<DeviceId, Arc<ControllerData>>,
+    /// Fingerprint → IDs. Collisions (identical serials from bad firmware)
+    /// keep both entries — dropping one would silently lose a device.
+    fingerprints: HashMap<DeviceFingerprint, Vec<DeviceId>>,
+    freshness: HashMap<DeviceId, Freshness>,
+    server_flags: u32,
+    generation: u64,
+
+    backoff: Duration,
+}
+
+/// Spawn the session actor. Returns the shared handle state.
+pub fn spawn(cfg: SessionConfig) -> Arc<SessionShared> {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (events, _) = broadcast::channel(cfg.event_capacity.max(1));
+    let shared = Arc::new(SessionShared {
+        snapshot: RwLock::new(Arc::new(Snapshot::empty())),
+        events,
+        cmd_tx,
+        dead: AtomicBool::new(false),
+        stats: Stats::default(),
+    });
+    let shared2 = Arc::clone(&shared);
+    tokio::spawn(async move {
+        let mut actor = Actor::new(cfg, shared2);
+        actor.run(cmd_rx).await;
+        actor.shared.dead.store(true, Ordering::SeqCst);
+    });
+    shared
+}
+
+impl Actor {
+    fn new(cfg: SessionConfig, shared: Arc<SessionShared>) -> Self {
+        Self {
+            cfg,
+            shared,
+            read: None,
+            write: None,
+            out_buf: Vec::new(),
+            out_off: 0,
+            out_replies: Vec::new(),
+            led_frames: HashMap::new(),
+            control_queue: VecDeque::new(),
+            ids: Vec::new(),
+            cache: HashMap::new(),
+            fingerprints: HashMap::new(),
+            freshness: HashMap::new(),
+            server_flags: 0,
+            generation: 0,
+            backoff: BACKOFF_MIN,
+        }
+    }
+
+    /// Main loop.
+    async fn run(&mut self, mut cmd_rx: mpsc::UnboundedReceiver<Command>) {
+        loop {
+            // ── Phase 1: ensure a live session ────────────────────────────
+            if self.read.is_none() || self.write.is_none() {
+                if let Err(e) = self.connect_and_sync().await {
+                    log::warn!("connect failed: {e}");
+                    if !self.cfg.auto_reconnect {
+                        return;
+                    }
+                    tokio::time::sleep(self.backoff).await;
+                    self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
+                    continue;
+                }
+            }
+
+            // ── Phase 2: steady state ─────────────────────────────────────
+            let mut read = self.read.take().expect("session live");
+            let mut write = self.write.take().expect("session live");
+
+            let outcome = tokio::select! {
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(cmd) => {
+                            self.handle_command(cmd, &mut read, &mut write).await;
+                            LoopOutcome::Continue
+                        }
+                        // All senders dropped: bounded flush, then exit.
+                        None => {
+                            self.graceful_close().await;
+                            LoopOutcome::Exit
+                        }
+                    }
+                }
+
+                frame = read_frame(&mut read) => {
+                    match frame {
+                        Ok((header, payload)) => {
+                            self.shared.stats.bytes_rx.fetch_add(
+                                (header.packet_size as u64) + 16,
+                                Ordering::Relaxed,
+                            );
+                            self.handle_frame(header, payload);
+                            LoopOutcome::Continue
+                        }
+                        Err(e) => {
+                            self.on_fault(e);
+                            LoopOutcome::Reconnect
+                        }
+                    }
+                }
+            };
+
+            // Only restore the halves if the session is still healthy.
+            // On Reconnect/Exit, on_fault already cleared them.
+            if matches!(outcome, LoopOutcome::Continue) {
+                self.read = Some(read);
+                self.write = Some(write);
+                // Flush pending writes after every iteration (commands may
+                // have queued frames; a fired write deadline resumes here).
+                self.drain_outbound().await;
+            }
+        }
+    }
+
+    /// Connect, handshake, sync IDs, publish snapshot.
+    async fn connect_and_sync(&mut self) -> Result<(), Error> {
+        let stream = TcpStream::connect(self.cfg.addr.as_str()).await?;
+        stream.set_nodelay(true)?;
+        let (read, write) = stream.into_split();
+        let mut read = read;
+        let mut write = write;
+
+        let flags = handshake::run_handshake(&mut read, &mut write, &self.cfg.client_name).await?;
+        self.server_flags = flags;
+        self.generation += 1;
+        self.shared.stats.reconnects.fetch_add(1, Ordering::Relaxed);
+
+        self.read = Some(read);
+        self.write = Some(write);
+
+        // Per-ID state is invalidated: a new session may reassign IDs.
+        // Fingerprints survive so `resync` can diff before/after.
+        self.cache.clear();
+        self.freshness.clear();
+        self.reset_outbound();
+
+        self.refresh_ids_internal().await?;
+        self.publish_snapshot();
+        self.backoff = BACKOFF_MIN;
+        Ok(())
+    }
+
+    /// Record a session fault: drop the socket, count stats, fail waiters.
+    fn on_fault(&mut self, e: Error) {
+        let fault = match &e {
+            Error::Session(f) => f.clone_fault(),
+            other => {
+                log::error!("non-fault error in actor loop: {other}");
+                return;
+            }
+        };
+        log::warn!("session fault: {fault}");
+        self.shared.stats.faults[fault_index(&fault)].fetch_add(1, Ordering::Relaxed);
+        self.reset_outbound();
+        self.read = None;
+        self.write = None;
+        // Fail queued senders — their frames never landed.
+        while let Some(frame) = self.control_queue.pop_front() {
+            let _ = frame.reply.send(Err(Error::Session(fault.clone_fault())));
+        }
+        for (_, (_, tx)) in self.led_frames.drain() {
+            let _ = tx.send(Err(Error::Session(fault.clone_fault())));
+        }
+    }
+
+    /// Handle one command from a `Client` handle.
+    async fn handle_command(
+        &mut self,
+        cmd: Command,
+        read: &mut OwnedReadHalf,
+        write: &mut OwnedWriteHalf,
+    ) {
+        match cmd {
+            Command::SetLeds {
+                device,
+                colors,
+                reply,
+            } => {
+                if let Err(e) = self.validate_write(device, Target::AllLeds, Some(colors.len())) {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+                if self.led_frames.insert(device, (colors, reply)).is_some() {
+                    self.shared
+                        .stats
+                        .frames_coalesced
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
+            Command::SendControl {
+                packet,
+                device,
+                payload,
+                target,
+                reply,
+            } => {
+                if let Some((t, count)) = target {
+                    if let Err(e) = self.validate_write(device, t, count) {
+                        let _ = reply.send(Err(e));
+                        return;
+                    }
+                }
+                let size = match u32::try_from(payload.len()) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        let _ = reply.send(Err(Error::Validation(ValidationError::ColorCount {
+                            got: payload.len(),
+                            expected: u32::MAX as usize,
+                        })));
+                        return;
+                    }
+                };
+                let header = Header::new(packet, device, size);
+                let mut bytes = Vec::with_capacity(16 + payload.len());
+                bytes.extend_from_slice(&header.serialize());
+                bytes.extend_from_slice(&payload);
+                self.control_queue.push_back(PendingFrame { bytes, reply });
+            }
+
+            Command::Request {
+                packet,
+                device,
+                payload,
+                reply,
+            } => {
+                let result = self
+                    .request_on_wire(packet, device, &payload, read, write)
+                    .await;
+                let _ = reply.send(result);
+            }
+
+            Command::ControllerData { device, reply } => {
+                let result = self.fetch_controller_data(device, read, write).await;
+                let _ = reply.send(result);
+            }
+
+            Command::RefreshDeviceIds { reply } => {
+                let r = self.refresh_ids_internal().await;
+                self.publish_snapshot();
+                let _ = reply.send(r);
+            }
+
+            Command::Resync { reply } => {
+                let r = self.resync_internal().await;
+                self.publish_snapshot();
+                let _ = reply.send(r);
+            }
+
+            Command::Rescan { reply } => {
+                // Fire-and-forget: queue the packet; the server's detection
+                // events arrive through the normal event path.
+                let header = Header::new(PacketId::RequestRescanDevices, DeviceId(0), 0);
+                let mut bytes = Vec::with_capacity(16);
+                bytes.extend_from_slice(&header.serialize());
+                self.control_queue.push_back(PendingFrame { bytes, reply });
+            }
+
+            Command::Reconnect { reply } => {
+                self.on_fault(Error::Session(SessionFault::Shutdown));
+                self.cache.clear();
+                self.freshness.clear();
+                self.ids.clear();
+                let r = self.connect_and_sync().await;
+                let _ = reply.send(r);
+            }
+
+            Command::Close { reply } => {
+                let _ = reply.send(Ok(()));
+            }
+        }
+    }
+
+    /// Validate a write against the cached geometry (invariant I6).
+    fn validate_write(
+        &self,
+        device: DeviceId,
+        target: Target,
+        color_count: Option<usize>,
+    ) -> Result<(), Error> {
+        let controller = self.cache.get(&device).map(Arc::clone);
+        validate(device, controller.as_deref(), target, color_count).map_err(Error::Validation)
+    }
+
+    /// Fetch a controller descriptor from the wire and cache it.
+    async fn fetch_controller_data(
+        &mut self,
+        device: DeviceId,
+        read: &mut OwnedReadHalf,
+        write: &mut OwnedWriteHalf,
+    ) -> Result<Arc<ControllerData>, Error> {
+        let mut w = ByteWriter::new();
+        w.write_u32(handshake::PROTOCOL_VERSION);
+        let payload = w.into_bytes();
+
+        let reply = self
+            .request_on_wire(
+                PacketId::RequestControllerData,
+                device,
+                &payload,
+                read,
+                write,
+            )
+            .await?;
+        let mut r = ByteReader::new(&reply);
+        let data = ControllerData::parse(&mut r)?;
+        if !r.is_empty() {
+            log::warn!("{} trailing bytes in ControllerData", r.remaining());
+        }
+        let arc = Arc::new(data);
+        self.cache_controller_data(device, Arc::clone(&arc));
+        self.publish_snapshot();
+        Ok(arc)
+    }
+
+    /// Send a request and await its reply, bounded by the request deadline.
+    ///
+    /// A timeout is [`SessionFault::RequestTimeout`] — the session is
+    /// dropped (the server may have received the request, and a late reply
+    /// would be indistinguishable from one to a future request).
+    async fn request_on_wire(
+        &mut self,
+        packet: PacketId,
+        device: DeviceId,
+        payload: &[u8],
+        read: &mut OwnedReadHalf,
+        write: &mut OwnedWriteHalf,
+    ) -> Result<Vec<u8>, Error> {
+        if let Err(e) = write_packet_vectored(write, &Header::new(packet, device, 0), payload).await
+        {
+            return Err(Error::Session(SessionFault::WriteIo(e)));
+        }
+        self.shared
+            .stats
+            .bytes_tx
+            .fetch_add(16 + payload.len() as u64, Ordering::Relaxed);
+
+        let deadline = tokio::time::sleep(self.cfg.request_timeout);
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                frame = read_frame(read) => {
+                    let (header, body) = frame?;
+                    self.shared.stats.bytes_rx.fetch_add(
+                        (header.packet_size as u64) + 16,
+                        Ordering::Relaxed,
+                    );
+                    if header.packet_id == packet && header.device_id == device {
+                        return Ok(body);
+                    }
+                    // Not the reply — route as event/push.
+                    self.handle_frame(header, body);
+                }
+                _ = &mut deadline => {
+                    let e = Error::Session(SessionFault::RequestTimeout(self.cfg.request_timeout));
+                    let e2 = e.clone_err();
+                    self.on_fault(e);
+                    return Err(e2);
+                }
+            }
+        }
+    }
+
+    /// Route one inbound frame: auto-ACKs, then event semantics + broadcast.
+    fn handle_frame(&mut self, header: Header, payload: Vec<u8>) {
+        // Auto-ACK ProfileAboutToLoad so the server never blocks on us.
+        // Queued into the outbound buffer (ordered with other writes); a
+        // failed ACK surfaces through the normal write path.
+        if header.packet_id == PacketId::ProfileAboutToLoad {
+            let (tx, _rx) = oneshot::channel();
+            self.control_queue.push_back(PendingFrame {
+                bytes: Header::new(PacketId::Ack, header.device_id, 0)
+                    .serialize()
+                    .to_vec(),
+                reply: tx,
+            });
+        }
+
+        match parse_event(header.packet_id, header.device_id, &payload) {
+            Some(Ok(event)) => {
+                self.apply_event(&event);
+                self.publish_snapshot();
+                // Best-effort notification (semantics already applied).
+                let _ = self.shared.events.send(event);
+            }
+            Some(Err(e)) => {
+                log::warn!("unparseable event packet {:?}: {e}", header.packet_id);
+            }
+            None => {
+                log::debug!(
+                    "stray packet {:?} for device {:?} (no in-flight request)",
+                    header.packet_id,
+                    header.device_id
+                );
+            }
+        }
+    }
+
+    /// Serialize queued frames into `out_buf` and write with a deadline.
+    ///
+    /// # Resumability (invariant I3)
+    /// A fired deadline keeps `out_off` — the next call continues the same
+    /// frame. Only real I/O errors are session faults.
+    async fn drain_outbound(&mut self) {
+        loop {
+            // Serialize pending work into out_buf when exhausted.
+            if self.out_off >= self.out_buf.len() && !self.serialize_pending() {
+                return; // nothing to send
+            }
+
+            let write = match self.write.as_mut() {
+                Some(w) => w,
+                None => {
+                    self.fail_outbound(Error::Session(SessionFault::Shutdown));
+                    return;
+                }
+            };
+
+            let remaining = &self.out_buf[self.out_off..];
+            let result = tokio::time::timeout(self.cfg.write_timeout, write.write(remaining)).await;
+
+            match result {
+                Ok(Ok(0)) => {
+                    // Kernel accepted nothing — treat as WriteZero fault.
+                    self.on_fault(Error::Session(SessionFault::WriteIo(
+                        std::io::Error::other("write zeroed while sending"),
+                    )));
+                    return;
+                }
+                Ok(Ok(n)) => {
+                    self.out_off += n;
+                    self.shared
+                        .stats
+                        .bytes_tx
+                        .fetch_add(n as u64, Ordering::Relaxed);
+                    if self.out_off >= self.out_buf.len() {
+                        for tx in self.out_replies.drain(..) {
+                            let _ = tx.send(Ok(()));
+                        }
+                        self.out_buf.clear();
+                        self.out_off = 0;
+                    }
+                    // Partial write: loop and continue with the remainder.
+                }
+                Ok(Err(e)) => {
+                    self.on_fault(Error::Session(SessionFault::WriteIo(e)));
+                    return;
+                }
+                Err(_) => {
+                    // Write deadline: offset preserved, session healthy.
+                    // The batch's replies get the timeout; the bytes stay
+                    // queued and the next drain continues from `out_off`.
+                    self.shared
+                        .stats
+                        .write_timeouts
+                        .fetch_add(1, Ordering::Relaxed);
+                    let e = Error::Timeout {
+                        op: Op::Write,
+                        after: self.cfg.write_timeout,
+                    };
+                    for tx in self.out_replies.drain(..) {
+                        let _ = tx.send(Err(e.clone_err()));
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Serialize LED frames + control frames into `out_buf`.
+    /// Returns false when there is nothing pending.
+    fn serialize_pending(&mut self) -> bool {
+        if self.led_frames.is_empty() && self.control_queue.is_empty() {
+            return false;
+        }
+        self.out_buf.clear();
+        self.out_off = 0;
+        self.out_replies.clear();
+
+        // Control frames first (FIFO, ordering matters for config ops).
+        while let Some(frame) = self.control_queue.pop_front() {
+            self.out_buf.extend_from_slice(&frame.bytes);
+            self.out_replies.push(frame.reply);
+        }
+
+        // Then LED frames (latest state wins; older queued frames for the
+        // same device were already replaced at insert time).
+        for (device, (colors, tx)) in self.led_frames.drain() {
+            // UpdateLeds payload: u32 num_devices + per-device
+            // (u32 id, u32 count, colors...). Single device here.
+            // Wire format is little-endian; ByteWriter handles packing.
+            let mut w = ByteWriter::with_capacity(12 + colors.len() * 4);
+            // num_devices = 1
+            w.write_u32(1);
+            // device id
+            w.write_u32(device.raw());
+            // color count
+            w.write_u32(colors.len() as u32);
+            // colors
+            w.write_colors(&colors);
+            let bytes = w.into_bytes();
+            let header = Header::new(PacketId::UpdateLeds, DeviceId(0), bytes.len() as u32);
+            self.out_buf.extend_from_slice(&header.serialize());
+            self.out_buf.extend_from_slice(&bytes);
+            self.out_replies.push(tx);
+        }
+
+        true
+    }
+
+    /// Fail everything queued in `out_buf` with `e`.
+    fn fail_outbound(&mut self, e: Error) {
+        for tx in self.out_replies.drain(..) {
+            let _ = tx.send(Err(e.clone_err()));
+        }
+        self.out_buf.clear();
+        self.out_off = 0;
+    }
+
+    /// Reset outbound state (session dropped/re-established).
+    fn reset_outbound(&mut self) {
+        self.out_buf.clear();
+        self.out_off = 0;
+        self.out_replies.clear();
+    }
+
+    /// Refresh the device list (set-compare; clear cache on change).
+    ///
+    /// Takes the halves out of `self` for the duration of the request to
+    /// satisfy the borrow checker (`request_on_wire` needs `&mut self`).
+    async fn refresh_ids_internal(&mut self) -> Result<(), Error> {
+        let Some(read) = self.read.take() else {
+            return Err(Error::Session(SessionFault::Shutdown));
+        };
+        let Some(write) = self.write.take() else {
+            self.read = Some(read);
+            return Err(Error::Session(SessionFault::Shutdown));
+        };
+        let mut read = read;
+        let mut write = write;
+        let result = self.refresh_ids_with(&mut read, &mut write).await;
+        self.read = Some(read);
+        self.write = Some(write);
+        result
+    }
+
+    /// Inner refresh: caller holds the halves.
+    async fn refresh_ids_with(
+        &mut self,
+        read: &mut OwnedReadHalf,
+        write: &mut OwnedWriteHalf,
+    ) -> Result<(), Error> {
+        let mut w = ByteWriter::new();
+        w.write_u32(handshake::PROTOCOL_VERSION);
+        let payload = w.into_bytes();
+        let reply = self
+            .request_on_wire(
+                PacketId::RequestControllerCount,
+                DeviceId(0),
+                &payload,
+                read,
+                write,
+            )
+            .await?;
+        let list = ControllerList::parse(&reply).map_err(Error::Protocol)?;
+        let mut new_ids: Vec<DeviceId> = Vec::with_capacity(list.device_ids.len());
+        for id in list.device_ids {
+            if new_ids.contains(&id) {
+                log::warn!("server sent duplicate device ID {id:?}");
+                continue;
+            }
+            new_ids.push(id);
+        }
+        let old_set: HashSet<DeviceId> = self.ids.iter().copied().collect();
+        let new_set: HashSet<DeviceId> = new_ids.iter().copied().collect();
+        let changed = old_set != new_set;
+        self.ids = new_ids;
+        if changed {
+            self.cache.clear();
+            self.fingerprints.clear();
+            self.freshness.clear();
+        }
+        Ok(())
+    }
+
+    /// Resync: refresh IDs + re-fetch all descriptors; diff by fingerprint.
+    async fn resync_internal(&mut self) -> Result<DeviceChanges, Error> {
+        let before_fps: HashMap<DeviceFingerprint, DeviceId> = self
+            .fingerprints
+            .iter()
+            .flat_map(|(fp, ids)| ids.iter().map(move |id| (fp.clone(), *id)))
+            .collect();
+
+        self.refresh_ids_internal().await?;
+
+        let mut added: Vec<DeviceFingerprint> = Vec::new();
+        let mut id_changed: Vec<(DeviceFingerprint, DeviceId, DeviceId)> = Vec::new();
+
+        let ids = self.ids.clone();
+        // Take the halves out once: `fetch_controller_data` needs `&mut self`.
+        let Some(read) = self.read.take() else {
+            return Err(Error::Session(SessionFault::Shutdown));
+        };
+        let Some(write) = self.write.take() else {
+            self.read = Some(read);
+            return Err(Error::Session(SessionFault::Shutdown));
+        };
+        let mut read = read;
+        let mut write = write;
+        for id in ids {
+            match self.fetch_controller_data(id, &mut read, &mut write).await {
+                Ok(data) => {
+                    let fp = data.fingerprint();
+                    match before_fps.get(&fp) {
+                        Some(old) if *old != id => id_changed.push((fp, *old, id)),
+                        None => added.push(fp),
+                        _ => {}
+                    }
+                }
+                Err(e) => {
+                    log::warn!("resync: failed to fetch device {id:?}: {e}");
+                }
+            }
+        }
+        self.read = Some(read);
+        self.write = Some(write);
+
+        let after_fps: HashSet<DeviceFingerprint> =
+            self.cache.values().map(|c| c.fingerprint()).collect();
+        let mut removed: Vec<DeviceFingerprint> = Vec::new();
+        for (fp, _old_id) in before_fps {
+            if !after_fps.contains(&fp) {
+                removed.push(fp);
+            }
+        }
+
+        let unchanged: Vec<DeviceFingerprint> = self
+            .cache
+            .values()
+            .map(|c| c.fingerprint())
+            .filter(|fp| !added.contains(fp) && !id_changed.iter().any(|(f, _, _)| f == fp))
+            .collect();
+
+        Ok(DeviceChanges {
+            added,
+            removed,
+            id_changed,
+            unchanged,
+        })
+    }
+
+    /// Cache one controller descriptor, keeping the fingerprint index in sync.
+    fn cache_controller_data(&mut self, device: DeviceId, data: Arc<ControllerData>) {
+        let fp = data.fingerprint();
+        if let Some(old_ids) = self.fingerprints.get(&fp) {
+            for old in old_ids.clone() {
+                if old != device && !self.ids.contains(&old) {
+                    self.cache.remove(&old);
+                }
+            }
+        }
+        let entry = self.fingerprints.entry(fp).or_default();
+        if !entry.contains(&device) {
+            entry.push(device);
+        }
+        self.cache.insert(device, data);
+        self.freshness.insert(device, Freshness::Confirmed);
+    }
+
+    /// Apply event semantics to state (the actor is the sole writer).
+    fn apply_event(&mut self, event: &Event) {
+        match event {
+            Event::SignalUpdate {
+                device_id,
+                reason,
+                payload,
+            } => {
+                if *reason == crate::events::signal_reason::UPDATELEDS {
+                    return;
+                }
+                if !self.ids.contains(device_id) {
+                    log::debug!("ignoring SignalUpdate for unknown device {device_id:?}");
+                    return;
+                }
+                let mut r = ByteReader::new(payload);
+                match ControllerData::parse_body(&mut r) {
+                    Ok(data) => {
+                        if r.remaining() > 0 {
+                            log::warn!(
+                                "SignalUpdate payload for {device_id:?} has {} trailing bytes",
+                                r.remaining()
+                            );
+                        }
+                        self.cache_controller_data(*device_id, Arc::new(data));
+                    }
+                    Err(e) => {
+                        log::warn!("unparseable SignalUpdate payload for {device_id:?}: {e}");
+                    }
+                }
+            }
+            Event::Ack {
+                device_id,
+                acked_packet_id,
+                status,
+            } if *status != AckStatus::Ok => {
+                let cache_mutating = [
+                    PacketId::ResizeZone,
+                    PacketId::ClearSegments,
+                    PacketId::AddSegment,
+                    PacketId::ConfigureZone,
+                    PacketId::ConfigureDevice,
+                    PacketId::SetHidden,
+                    PacketId::SetDeviceSpecificConfiguration,
+                    PacketId::SetDeviceSpecificZoneConfiguration,
+                ]
+                .iter()
+                .any(|id| id.as_raw() == *acked_packet_id);
+                if cache_mutating {
+                    log::warn!(
+                        "server rejected cache-mutating packet {acked_packet_id:#x} for {device_id:?}: {status:?}; dropping optimistic cache entry"
+                    );
+                    self.cache.remove(device_id);
+                    self.freshness.insert(*device_id, Freshness::Stale);
+                }
+            }
+            Event::ServerFlags(flags) => {
+                self.server_flags = *flags;
+            }
+            Event::Lagged { count } => {
+                log::warn!("event queue lagged ({count}); marking all cached devices stale");
+                let ids: Vec<DeviceId> = self.cache.keys().copied().collect();
+                for id in ids {
+                    self.freshness.insert(id, Freshness::Stale);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Publish the current state as a new snapshot (COW swap).
+    ///
+    /// Sync by design: the actor is the only writer and holds the lock for
+    /// nanoseconds (swap only). Readers clone an `Arc` and never block the
+    /// actor. A `std`-side `try_write` with spin fallback would add
+    /// complexity for zero measurable gain at this critical-section size.
+    fn publish_snapshot(&self) {
+        let snap = Snapshot {
+            ids: self.ids.clone().into_boxed_slice().into(),
+            controllers: self.cache.clone(),
+            freshness: self.freshness.clone(),
+            server_flags: self.server_flags,
+            generation: self.generation,
+        };
+        // The tokio RwLock's blocking_write_lock is not available on the
+        // sync path; use try_write with a bounded spin (the only contention
+        // is a reader cloning an Arc — nanoseconds).
+        for _ in 0..64 {
+            if let Ok(mut guard) = self.shared.snapshot.try_write() {
+                *guard = Arc::new(snap);
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        log::warn!("snapshot publish: write lock contended after 64 spins; skipping");
+    }
+
+    /// Graceful close: bounded write flush, then drop the socket.
+    async fn graceful_close(&mut self) {
+        // Give pending writes one bounded chance to land.
+        let deadline = tokio::time::sleep(Duration::from_secs(1));
+        tokio::pin!(deadline);
+        loop {
+            if self.led_frames.is_empty()
+                && self.control_queue.is_empty()
+                && self.out_off >= self.out_buf.len()
+            {
+                break;
+            }
+            tokio::select! {
+                _ = &mut deadline => {
+                    log::debug!("close: write flush timed out; dropping socket");
+                    break;
+                }
+                _ = self.drain_outbound() => {}
+            }
+        }
+        self.reset_outbound();
+        self.read = None;
+        self.write = None;
+    }
+}
+
+/// What the steady-state select decided to do next.
+enum LoopOutcome {
+    /// Keep going with the same session.
+    Continue,
+    /// Session died; reconnect.
+    Reconnect,
+    /// Exit the loop.
+    Exit,
+}
+
+/// Read one full frame with diagnosed failures.
+async fn read_frame(read: &mut OwnedReadHalf) -> Result<(Header, Vec<u8>), Error> {
+    let mut header_buf = [0u8; 16];
+    read.read_exact(&mut header_buf).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            Error::Session(SessionFault::Eof)
+        } else {
+            Error::Session(SessionFault::ReadIo(e))
+        }
+    })?;
+    let header = Header::parse(&header_buf).map_err(|e| {
+        Error::Session(SessionFault::MalformedHeader {
+            reason: e.to_string(),
+        })
+    })?;
+    let size = header.packet_size as usize;
+    if size > crate::protocol::MAX_PACKET_SIZE as usize {
+        return Err(Error::Session(SessionFault::OversizedFrame {
+            size: header.packet_size,
+            max: crate::protocol::MAX_PACKET_SIZE,
+        }));
+    }
+    let mut payload = vec![0u8; size];
+    read.read_exact(&mut payload).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            Error::Session(SessionFault::Eof)
+        } else {
+            Error::Session(SessionFault::ReadIo(e))
+        }
+    })?;
+    Ok((header, payload))
+}
+
+/// Clone helpers: `SessionFault`/`Error` carry `io::Error` (not Clone), so
+/// faults are cloned by reconstruction with the same kind and message.
+trait CloneFault {
+    fn clone_fault(&self) -> SessionFault;
+    fn clone_err(&self) -> Error;
+}
+
+impl CloneFault for SessionFault {
+    fn clone_fault(&self) -> SessionFault {
+        match self {
+            SessionFault::Eof => SessionFault::Eof,
+            SessionFault::MalformedHeader { reason } => SessionFault::MalformedHeader {
+                reason: reason.clone(),
+            },
+            SessionFault::OversizedFrame { size, max } => SessionFault::OversizedFrame {
+                size: *size,
+                max: *max,
+            },
+            SessionFault::WriteIo(e) => {
+                SessionFault::WriteIo(std::io::Error::new(e.kind(), e.to_string()))
+            }
+            SessionFault::ReadIo(e) => {
+                SessionFault::ReadIo(std::io::Error::new(e.kind(), e.to_string()))
+            }
+            SessionFault::RequestTimeout(d) => SessionFault::RequestTimeout(*d),
+            SessionFault::Shutdown => SessionFault::Shutdown,
+        }
+    }
+
+    fn clone_err(&self) -> Error {
+        Error::Session(self.clone_fault())
+    }
+}
+
+impl CloneFault for Error {
+    fn clone_fault(&self) -> SessionFault {
+        match self {
+            Error::Session(f) => f.clone_fault(),
+            _ => SessionFault::Shutdown,
+        }
+    }
+
+    fn clone_err(&self) -> Error {
+        match self {
+            Error::Session(f) => Error::Session(f.clone_fault()),
+            Error::Timeout { op, after } => Error::Timeout {
+                op: *op,
+                after: *after,
+            },
+            other => {
+                log::debug!("cloning non-clonable error as Io: {other}");
+                Error::Io(std::io::Error::other(other.to_string()))
+            }
+        }
+    }
+}

@@ -1,7 +1,9 @@
 //! React to server-initiated events: profile changes, hotplug, signal updates.
 //!
-//! Demonstrates the polling pattern (`poll_events`) in a tight loop, plus
-//! occasional `next_event_timeout` to catch events when idle.
+//! Demonstrates the subscription pattern: `subscribe()` returns a
+//! `broadcast::Receiver<Event>`. The actor applies event *semantics* to the
+//! snapshot before broadcasting, so a missed notification (Lagged) never
+//! means a missed state change — only a missed heads-up.
 //!
 //! ```bash
 //! cargo run --example events
@@ -13,45 +15,51 @@
 //!   - change a mode in the OpenRGB GUI — triggers `SignalUpdate`
 
 use std::env;
-use std::time::Duration;
 
-use openrgb_rs_helper::{signal_reason, Client, Event};
+use openrgb_rs_helper::session::{Client, Error, SessionConfig};
+use openrgb_rs_helper::{signal_reason, Event};
 
 #[tokio::main]
-async fn main() -> Result<(), openrgb_rs_helper::Error> {
+async fn main() -> Result<(), Error> {
     let addr = env::args()
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:6742".to_string());
 
-    let mut client = Client::connect(&addr).await?;
-    client.sync_controllers().await?;
+    let client = Client::connect_with(SessionConfig {
+        addr,
+        ..Default::default()
+    })
+    .await?;
 
     println!(
         "Connected. Watching events on {} device(s). Ctrl+C to stop.",
-        client.device_ids().len()
+        client.device_ids().await.len()
     );
 
+    let mut rx = client.subscribe();
     loop {
-        // Wait up to 1s for an event. `Ok(None)` = timeout, no event.
-        match client.next_event_timeout(Duration::from_secs(1)).await? {
-            None => {
-                // Idle tick — nothing happened. Good place to poll for
-                // buffered events if you were doing other work in parallel.
-                for event in client.poll_events() {
-                    handle(&mut client, event).await?;
-                }
-            }
-            Some(event) => handle(&mut client, event).await?,
-        }
+        let event = tokio::select! {
+            ev = rx.recv() => match ev {
+                Ok(ev) => ev,
+                // All Client handles dropped: nothing left to watch.
+                Err(_) => break,
+            },
+        };
+        handle(&client, event).await?;
     }
+
+    Ok(())
 }
 
-async fn handle(client: &mut Client, event: Event) -> Result<(), openrgb_rs_helper::Error> {
+async fn handle(client: &Client, event: Event) -> Result<(), Error> {
     match event {
         Event::DeviceListUpdated => {
-            println!("[event] device list updated — resyncing");
-            client.refresh_device_ids().await?;
-            client.sync_controllers().await?;
+            // The actor already refreshed the ID list; this is just a
+            // heads-up that the snapshot changed.
+            println!(
+                "[event] device list updated — {} device(s)",
+                client.device_ids().await.len()
+            );
         }
         Event::SignalUpdate {
             device_id, reason, ..
@@ -68,9 +76,14 @@ async fn handle(client: &mut Client, event: Event) -> Result<(), openrgb_rs_help
                 }
                 other => println!("[event] {device_id:?}: signal_update reason={other}"),
             }
-            // Optionally refresh cached data for this device.
-            if client.cached(device_id).is_some() {
-                let _ = client.get_controller_data(device_id).await;
+            // The actor applied the new descriptor to the snapshot already;
+            // reading `cached_controller` shows the fresh state.
+            if let Some(data) = client.cached_controller(device_id).await {
+                println!(
+                    "[event] {device_id:?} now: {} modes, {} zones",
+                    data.modes.len(),
+                    data.zones.len()
+                );
             }
         }
         Event::ActiveProfileChanged(name) => {
@@ -101,6 +114,9 @@ async fn handle(client: &mut Client, event: Event) -> Result<(), openrgb_rs_help
             println!("[event] detection {percent}%: {message}");
         }
         Event::DetectionComplete => println!("[event] detection complete"),
+        Event::Lagged { count } => {
+            println!("[event] lagged: {count} notification(s) dropped (state still consistent)");
+        }
         _ => println!("[event] {:?}", event),
     }
     Ok(())

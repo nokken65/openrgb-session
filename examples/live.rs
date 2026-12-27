@@ -10,18 +10,23 @@
 use std::env;
 use std::time::Duration;
 
-use openrgb_rs_helper::{Client, Color};
+use openrgb_rs_helper::session::{Client, Error, SessionConfig};
+use openrgb_rs_helper::Color;
 
 #[tokio::main]
-async fn main() -> Result<(), openrgb_rs_helper::Error> {
+async fn main() -> Result<(), Error> {
     let addr = env::args()
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:6742".to_string());
 
     println!("Connecting to {addr}...");
-    let mut client = Client::connect(&addr).await?;
+    let client = Client::connect_with(SessionConfig {
+        addr,
+        ..Default::default()
+    })
+    .await?;
 
-    let ids = client.device_ids().to_vec();
+    let ids: Vec<_> = client.device_ids().await.to_vec();
     println!("Found {} controller(s): {:?}", ids.len(), ids);
 
     if ids.is_empty() {
@@ -32,7 +37,7 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
     let mut controllers = Vec::new();
     for &id in &ids {
         println!("\nReading controller data for {:?}...", id);
-        let data = client.get_controller_data(id).await?;
+        let data = client.controller_data(id).await?;
         println!("  name:        {:?}", data.name);
         println!("  vendor:      {:?}", data.vendor);
         println!("  description: {:?}", data.description);

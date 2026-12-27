@@ -6,26 +6,32 @@
 //! - resize_zone / clear_segments / add_segment / configure_zone
 //!
 //! Operations are capability-gated; the example checks the flags from the
-//! cache and only sends when supported.
+//! snapshot and only sends when supported.
 //!
 //! Run:
 //!   cargo run --example configuration
 
 use openrgb_rs_helper::consts::{controller_flag, zone_flag};
-use openrgb_rs_helper::{Client, DeviceId, ZoneSegment};
+use openrgb_rs_helper::session::{Client, Error, SessionConfig};
+use openrgb_rs_helper::{DeviceId, ZoneSegment};
 
 #[tokio::main]
-async fn main() -> Result<(), openrgb_rs_helper::Error> {
+async fn main() -> Result<(), Error> {
     let addr = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:6742".to_string());
 
-    let mut client = Client::connect(&addr).await?;
-    client.sync_controllers().await?;
+    let client = Client::connect_with(SessionConfig {
+        addr,
+        ..Default::default()
+    })
+    .await?;
 
-    let devices: Vec<(DeviceId, _)> = client
-        .cached_all()
-        .map(|(id, data)| (id, data.clone()))
+    let snap = client.snapshot().await;
+    let devices: Vec<(DeviceId, std::sync::Arc<openrgb_rs_helper::ControllerData>)> = snap
+        .ids
+        .iter()
+        .filter_map(|id| snap.controller(*id).map(|d| (*id, d)))
         .collect();
 
     for (id, data) in &devices {

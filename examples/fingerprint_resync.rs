@@ -1,7 +1,7 @@
 //! Demonstrate stable device fingerprints across rescans.
 //!
 //! Loops: rescans the server every 5 seconds, waits for DetectionComplete,
-//! calls `resync_devices()`, and prints a diff keyed by `DeviceFingerprint`.
+//! calls `resync()`, and prints a diff keyed by `DeviceFingerprint`.
 //!
 //! Device IDs (DeviceId(u32)) change on every rescan — the server reassigns
 //! them. Fingerprints (from serial / location / name+vendor+type) stay
@@ -15,22 +15,30 @@
 
 use std::time::Duration;
 
-use openrgb_rs_helper::{Client, DeviceChanges, Event};
+use openrgb_rs_helper::session::{Client, Error, LookupError, SessionConfig};
+use openrgb_rs_helper::{DeviceChanges, Event};
 
 #[tokio::main]
-async fn main() -> Result<(), openrgb_rs_helper::Error> {
+async fn main() -> Result<(), Error> {
     let addr = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:6742".to_string());
 
-    let mut client = Client::connect(&addr).await?;
-    client.sync_controllers().await?;
+    let client = Client::connect_with(SessionConfig {
+        addr,
+        ..Default::default()
+    })
+    .await?;
 
     println!("initial fingerprint map:");
-    for (id, data) in client.cached_all() {
+    let snap = client.snapshot().await;
+    for (id, data) in snap
+        .ids
+        .iter()
+        .filter_map(|id| snap.controller(*id).map(|d| (*id, d)))
+    {
         println!(
-            "  {:?} -> {}  [{} by {}]",
-            id,
+            "  {id:?} -> {}  [{} by {}]",
             data.fingerprint(),
             data.name,
             data.vendor
@@ -49,26 +57,30 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
         // Wait for DetectionComplete. Intermediate DeviceListUpdated events
         // arrive before completion — keep waiting.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut rx = client.subscribe();
         let mut complete = false;
-        while tokio::time::Instant::now() < deadline {
-            match client.next_event_timeout(Duration::from_millis(500)).await {
-                Ok(Some(Event::DetectionStarted)) => println!("  detection started"),
-                Ok(Some(Event::DetectionProgress { percent, message })) => {
+        while tokio::time::Instant::now() < deadline && !complete {
+            let ev = tokio::select! {
+                ev = rx.recv() => ev,
+                _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
+            };
+            match ev {
+                Ok(Event::DetectionStarted) => println!("  detection started"),
+                Ok(Event::DetectionProgress { percent, message }) => {
                     if !message.is_empty() {
                         println!("  {percent}%: {message}");
                     }
                 }
-                Ok(Some(Event::DetectionComplete)) => {
+                Ok(Event::DetectionComplete) => {
                     println!("  detection complete");
                     complete = true;
-                    break;
                 }
-                Ok(Some(Event::DeviceListUpdated)) => {
+                Ok(Event::DeviceListUpdated) => {
                     println!("  device list updated (intermediate)");
                 }
-                Ok(Some(_)) | Ok(None) => {}
-                Err(e) => {
-                    println!("  event error: {e}");
+                Ok(_) => {}
+                Err(_) => {
+                    println!("  event channel closed");
                     break;
                 }
             }
@@ -78,23 +90,35 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
         }
 
         // Diff by fingerprint.
-        let changes: DeviceChanges = client.resync_devices().await?;
+        let changes: DeviceChanges = client.resync().await?;
         print_changes(&changes);
 
         println!("\ncurrent fingerprint map:");
-        for (id, data) in client.cached_all() {
-            println!("  {:?} -> {}", id, data.fingerprint());
+        let snap = client.snapshot().await;
+        for (id, data) in snap
+            .ids
+            .iter()
+            .filter_map(|id| snap.controller(*id).map(|d| (*id, d)))
+        {
+            println!("  {id:?} -> {}", data.fingerprint());
         }
 
         // Look up each fingerprint through the new API — should round-trip.
-        for (_, fp) in client
-            .cached_all()
-            .map(|(id, d)| (id, d.fingerprint()))
-            .collect::<Vec<_>>()
-        {
-            match client.find_by_fingerprint(fp.as_str()) {
-                Some(id) => println!("  find_by_fingerprint({fp}) -> Some({id:?})"),
-                None => println!("  find_by_fingerprint({fp}) -> None  ← BUG?"),
+        let fps: Vec<_> = snap
+            .ids
+            .iter()
+            .filter_map(|id| snap.controller(*id))
+            .map(|d| d.fingerprint())
+            .collect();
+        for fp in &fps {
+            match client.find_by_fingerprint(fp).await {
+                Ok(id) => println!("  find_by_fingerprint({fp}) -> Ok({id:?})"),
+                Err(LookupError::NotFound) => {
+                    println!("  find_by_fingerprint({fp}) -> NotFound  ← BUG?")
+                }
+                Err(LookupError::Ambiguous(ids)) => {
+                    println!("  find_by_fingerprint({fp}) -> Ambiguous({ids:?})")
+                }
             }
         }
 

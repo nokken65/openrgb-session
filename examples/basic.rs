@@ -4,31 +4,39 @@
 //!   cargo run --example basic
 //!   cargo run --example basic 192.168.1.5:6742
 
-use std::env;
-
-use openrgb_rs_helper::{Client, Color};
+use openrgb_rs_helper::session::{Client, Error, SessionConfig};
+use openrgb_rs_helper::Color;
 
 #[tokio::main]
-async fn main() -> Result<(), openrgb_rs_helper::Error> {
-    let addr = env::args()
+async fn main() -> Result<(), Error> {
+    let addr = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:6742".to_string());
 
-    let mut client = Client::connect(&addr).await?;
-    client.sync_controllers().await?;
+    let client = Client::connect_with(SessionConfig {
+        addr,
+        ..Default::default()
+    })
+    .await?;
 
-    for (id, data) in client.cached_all() {
-        println!(
-            "{:?} - {} ({} LEDs, {} zones, {} modes)",
-            id,
-            data.name,
-            data.leds.len(),
-            data.zones.len(),
-            data.modes.len()
-        );
+    // The snapshot is an O(1) Arc clone — read it without any actor
+    // round-trip. Descriptors are fetched on demand by the write methods
+    // below, so there is no separate "sync" step.
+    let snap = client.snapshot().await;
+    for id in snap.ids.iter() {
+        match snap.controller(*id) {
+            Some(data) => println!(
+                "{id:?} - {} ({} LEDs, {} zones, {} modes)",
+                data.name,
+                data.leds.len(),
+                data.zones.len(),
+                data.modes.len()
+            ),
+            None => println!("{id:?} - (descriptor not fetched yet)"),
+        }
     }
 
-    for id in client.device_ids().to_vec() {
+    for id in snap.ids.iter().copied() {
         client.set_custom_mode(id).await?;
         client.set_all_leds(id, Color::RED).await?;
     }
