@@ -190,6 +190,9 @@ struct EventQueueInner {
     dropped: u64,
     /// Set when the reader task has ended (owner gone or EOF).
     closed: bool,
+    /// Why the reader task died — surfaced to consumers instead of a
+    /// generic "connection closed" once the queue is drained.
+    death: Option<Error>,
 }
 
 /// Shared event queue + wakeup primitive. `Arc` so the reader task and the
@@ -224,6 +227,16 @@ impl EventQueue {
     /// addition* to every pushed event past capacity (unbounded growth,
     /// OOM vector) or let the queue grow to `CAP + 1` — one slot too many
     /// for the event-plus-marker pair.
+    ///
+    /// # Overflow accounting
+    ///
+    /// The first overflow burst evicts *two* events: the eviction bound
+    /// reserves the trailing marker slot unconditionally (so a marker is
+    /// guaranteed to follow every burst), which costs one extra event on
+    /// the transition from "no marker" to "one marker". Subsequent bursts
+    /// evict exactly one event each (the stale tail marker is folded into
+    /// `dropped` instead of being discarded). Under sustained overflow
+    /// the effective capacity for real events is `CAP - 1`.
     fn push(&self, event: Event) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.closed {
@@ -300,10 +313,30 @@ impl EventQueue {
     /// forever on `notified()`. `notify_one` stores a permit, and `pop`
     /// loops, so a spurious wakeup is harmless.
     fn close(&self) {
+        self.close_with(dead_reader_error("connection closed"));
+    }
+
+    /// Close the queue carrying a *cause* for the reader's death: once
+    /// the queue is drained, [`pop`](Self::pop) returns `None` and the
+    /// caller can retrieve the reason via [`death`](Self::death) instead
+    /// of a generic "not connected".
+    fn close_with(&self, death: Error) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.closed = true;
+        if inner.death.is_none() {
+            inner.death = Some(death);
+        }
         drop(inner);
         self.wake.notify_one();
+    }
+
+    /// The reader-death cause recorded at close time (if any).
+    fn death(&self) -> Option<Error> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .death
+            .take()
     }
 
     /// Non-blocking pop (used by [`EventQueue::drain`] callers and tests).
@@ -506,8 +539,12 @@ impl Connection {
     /// (including lock acquisition), so dropping the future at any point
     /// leaves the connection unusable. (Cancelling while merely queued
     /// for the write mutex is conservative: nothing was sent yet, so the
-    /// poison is a false positive by design — wire safety over
-    /// availability.)
+    /// poison is a false positive *by design* — wire safety over
+    /// availability. The deadline likewise covers lock acquisition, so a
+    /// caller starved of the write lock can time out and poison the
+    /// connection without a byte on the wire; under sustained contention
+    /// prefer larger batches via [`write_raw`](Self::write_raw) or a
+    /// longer `set_request_timeout` over retry storms.)
     pub async fn send(&self, header: &Header, payload: &[u8]) -> Result<(), Error> {
         let packet_size = u32::try_from(payload.len()).map_err(|_| {
             Error::Protocol(ProtocolError::PacketTooLarge {
@@ -646,7 +683,12 @@ impl Connection {
     pub(crate) async fn recv_timeout(&mut self, timeout: Duration) -> Result<Option<Event>, Error> {
         match tokio::time::timeout(timeout, self.queue.pop()).await {
             Ok(Some(e)) => Ok(Some(e)),
-            Ok(None) => Err(dead_reader_error()),
+            // Queue drained after the reader died: surface the recorded
+            // cause (EOF / malformed frame) instead of a generic message.
+            Ok(None) => Err(self
+                .queue
+                .death()
+                .unwrap_or_else(|| dead_reader_error("connection closed"))),
             Err(_) => Ok(None),
         }
     }
@@ -695,7 +737,10 @@ impl Connection {
         }
 
         if self.reader.as_ref().is_some_and(|h| h.is_finished()) {
-            return Err(dead_reader_error());
+            return Err(self
+                .queue
+                .death()
+                .unwrap_or_else(|| dead_reader_error("connection reader task ended")));
         }
 
         // Register the slot *before* sending, so a fast reply can never
@@ -784,9 +829,12 @@ impl Connection {
                 return Err(Error::Timeout(self.timeout));
             }
             // The reader task died mid-request (EOF / malformed frame)
-            // or the slot's sender was dropped: surface the failure
-            // instead of hanging.
-            Ok(Err(_)) => Err(dead_reader_error()),
+            // or the slot's sender was dropped: surface the recorded
+            // cause instead of a generic failure.
+            Ok(Err(_)) => Err(self
+                .queue
+                .death()
+                .unwrap_or_else(|| dead_reader_error("connection reader task ended"))),
         };
         // Guard removal happens in Drop on all non-timeout paths.
         drop(_guard);
@@ -820,6 +868,11 @@ impl Connection {
     ///
     /// Used by `reconnect` to release the old connection before opening
     /// a new one. Idempotent, and also runs implicitly on `Drop`.
+    ///
+    /// The shutdown half-close is bounded by a short deadline: a wedged
+    /// socket must not hang `reconnect` forever — the reader task is
+    /// already aborted and the in-flight table cleared regardless, and
+    /// dropping the write half closes the socket anyway.
     pub(crate) async fn shutdown(&mut self) {
         // JoinHandle::await consumes the handle — take it out so
         // repeated shutdown calls stay idempotent.
@@ -828,19 +881,31 @@ impl Connection {
             let _ = handle.await;
         }
         {
-            let mut w = self.write.lock().await;
-            let _ = w.shutdown().await;
+            let lock = self.write.lock();
+            // Bound both the lock acquisition and the half-close so a
+            // stuck peer or a held write lock cannot wedge reconnect.
+            match tokio::time::timeout(Duration::from_secs(1), lock).await {
+                Ok(mut w) => {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), w.shutdown()).await;
+                }
+                Err(_) => {
+                    log::debug!("shutdown: write lock timed out; relying on socket drop");
+                }
+            }
         }
         self.queue.close();
         self.table.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
-fn dead_reader_error() -> Error {
-    Error::Io(std::io::Error::new(
-        ErrorKind::NotConnected,
-        "connection reader task ended",
-    ))
+/// Build a diagnostic I/O error for the reader task's death.
+///
+/// `reason` is logged and carried as the error message so a caller
+/// can tell EOF, a malformed header, or an oversized frame apart
+/// without instrumenting the crate.
+fn dead_reader_error(reason: &str) -> Error {
+    log::warn!("connection reader task ended: {reason}");
+    Error::Io(std::io::Error::new(ErrorKind::NotConnected, reason))
 }
 
 /// The reader task loop: frame packets, route replies, buffer events.
@@ -865,26 +930,46 @@ async fn reader_loop(
     // clearing, so a steady stream allocates only when frames grow.
     let mut accum = Vec::new();
     let mut frame = Vec::new();
-    loop {
+    // `Some` once the reader is exiting with a diagnosed cause; `None`
+    // when the loop simply falls through (event queue closed — owner
+    // gone), which is a normal shutdown, not a death.
+    let exit = loop {
         match read_frame(&mut read, &mut accum, &mut frame).await {
             Ok(()) => {}
-            Err(()) => break, // EOF or malformed frame — reader is done.
+            Err(e) => {
+                // EOF or a malformed frame — the reader is done. Log the
+                // cause and surface it to pending/future callers instead
+                // of a silent, generic death.
+                break Some(format!("read failed: {e}"));
+            }
         }
         // The frame buffer holds header + payload; slice in place.
         let header = match Header::parse(&frame[..HEADER_SIZE]) {
             Ok(h) => h,
-            Err(_) => break, // Malformed header — bail out.
+            Err(e) => {
+                // One malformed header kills the connection (framing can't
+                // be resynchronized on a byte stream) — log what and where.
+                break Some(format!("malformed packet header: {e}"));
+            }
         };
         let payload = frame[HEADER_SIZE..].to_vec();
 
         if !dispatch(header, payload, &table, &write, &queue, &poisoned, timeout).await {
-            break; // Event queue closed — owner is gone.
+            // Event queue closed — the owner is gone; not a death.
+            break None;
         }
-    }
+    };
     // Reader is done: close the queue so consumers see the death, and
     // clear the in-flight table so pending requests fail immediately
-    // instead of hanging until their deadline.
-    queue.close();
+    // instead of hanging until their deadline. A diagnosed cause is
+    // recorded on the queue and logged; a plain owner-gone shutdown is
+    // not an error.
+    if let Some(reason) = exit {
+        let dead = dead_reader_error(&reason);
+        queue.close_with(dead);
+    } else {
+        queue.close();
+    }
     table.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
@@ -893,23 +978,33 @@ async fn reader_loop(
 /// Bytes are read into `accum` and moved out via `split_off` when a whole
 /// frame arrives, so the common path performs one copy (socket → accum)
 /// plus a pointer-swap (accum → frame) instead of draining and
-/// re-collecting. Returns `Err(())` on EOF or an unparsable header — both
-/// are terminal for the reader task. Waits are unbounded: a quiet server
-/// keeps the task parked on the socket read at no CPU cost.
+/// re-collecting. Returns `Err(io::Error)` with a diagnosed cause on
+/// EOF, an unparsable header, or an oversized frame — all terminal for
+/// the reader task, and the cause is what the caller logs and surfaces
+/// to consumers. Waits are unbounded: a quiet server keeps the task
+/// parked on the socket read at no CPU cost.
 async fn read_frame(
     read: &mut OwnedReadHalf,
     accum: &mut Vec<u8>,
     frame: &mut Vec<u8>,
-) -> Result<(), ()> {
+) -> Result<(), std::io::Error> {
     loop {
         // Fast path: a full packet may already be accumulated.
         if accum.len() >= HEADER_SIZE {
-            let header = Header::parse(&accum[..HEADER_SIZE]).map_err(|_| ())?;
+            let header = Header::parse(&accum[..HEADER_SIZE])
+                .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
             // Compare the *payload* size against the limit (the header is
             // additive framing, not payload — off-by-HEADER_SIZE would
             // reject a legitimate MAX_PACKET_SIZE payload).
             if header.packet_size > crate::protocol::MAX_PACKET_SIZE {
-                return Err(());
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "oversized frame: packet_size {} exceeds MAX_PACKET_SIZE {}",
+                        header.packet_size,
+                        crate::protocol::MAX_PACKET_SIZE
+                    ),
+                ));
             }
             let total = HEADER_SIZE + header.packet_size as usize;
             if accum.len() >= total {
@@ -923,9 +1018,9 @@ async fn read_frame(
             }
         }
 
-        let n = read.read_buf(accum).await.map_err(|_| ())?;
+        let n = read.read_buf(accum).await?;
         if n == 0 {
-            return Err(()); // Peer closed.
+            return Err(std::io::Error::from(ErrorKind::UnexpectedEof));
         }
     }
 }
@@ -952,9 +1047,11 @@ async fn dispatch(
         if let Some(slot) = table.get_mut(&key) {
             // A poisoned slot is a *tombstone* left behind
             // by a timed-out request (tx already detached). Absorb the
-            // late reply, remove the tombstone, and route the packet to
-            // the event queue instead of delivering it to any future
-            // request under the same key.
+            // late reply and remove the tombstone so the key becomes
+            // reusable; the packet itself is *dropped* — it is never
+            // routed to the event queue nor delivered to a future
+            // request under the same key (module docs: absorbed late
+            // replies do not surface as `UnknownResponse`).
             if slot.poisoned {
                 table.remove(&key);
                 log::debug!(
@@ -995,8 +1092,8 @@ async fn dispatch(
             if let Some(slot) = table.get_mut(&ack_key) {
                 // A poisoned slot is a tombstone left by
                 // a timed-out request — absorb the late Ack, remove the
-                // tombstone, route the Ack to events (same protocol as
-                // for data replies above).
+                // tombstone, and drop the Ack (same protocol as for the
+                // data replies above: it is never routed to events).
                 if slot.poisoned {
                     table.remove(&ack_key);
                     log::debug!(
@@ -1357,6 +1454,69 @@ mod tests {
             conn.recv().await.is_none(),
             "recv must return None once the reader dies"
         );
+        // The recorded cause must identify EOF, not a generic message —
+        // regression guard for the diagnostic-death work (audit 2.1).
+        let death = conn.queue.death().expect("death cause must be recorded");
+        match death {
+            Error::Io(e) => assert!(
+                e.to_string().contains("unexpected end of file"),
+                "EOF death must name the EOF cause, got {e:?}"
+            ),
+            other => panic!("expected an I/O death error, got {other:?}"),
+        }
+        server.await.unwrap();
+    }
+
+    /// A *malformed header* must kill the reader with a diagnosed cause
+    /// (not a silent generic death): the consumer's post-mortem error
+    /// names the malformed-header path, and a mid-request caller fails
+    /// fast with that same cause.
+    #[tokio::test]
+    async fn malformed_header_kills_reader_with_diagnosed_cause() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (read, write) = {
+            let stream = super::super::stream::ProtocolStream::connect(addr)
+                .await
+                .unwrap();
+            stream.into_split()
+        };
+        let mut conn = Connection::from_halves(read, write, Duration::from_secs(30));
+
+        // Server accepts and sends 16 bytes that pass no magic check —
+        // Header::parse must fail and the reader must exit with a
+        // "malformed packet header" cause.
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let junk = [0xABu8; 16];
+            sock.write_all(&junk).await.unwrap();
+            // Keep the socket open until the client notices; the reader
+            // must not need a second read to trip on the bad header.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        });
+
+        // recv() returns None once the queue is drained post-death.
+        assert!(
+            conn.recv().await.is_none(),
+            "reader must exit on a malformed header"
+        );
+        let death = conn
+            .queue
+            .death()
+            .expect("malformed-header death cause must be recorded");
+        match death {
+            Error::Io(e) => {
+                let msg = e.to_string();
+                // The cause chains read_frame's header diagnosis into the
+                // reader-loop exit reason — either layer names it.
+                assert!(
+                    msg.contains("malformed") || msg.contains("invalid header"),
+                    "death cause must name the malformed header, got: {msg}"
+                );
+            }
+            other => panic!("expected an I/O death error, got {other:?}"),
+        }
         server.await.unwrap();
     }
 

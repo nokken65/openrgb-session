@@ -1801,3 +1801,154 @@ async fn set_led_rejects_out_of_range_index() {
     );
     let _ = server.await;
 }
+
+/// An `Event::Lagged` marker must mark every cached device stale
+/// (audit 1.2): the bounded event queue is drop-oldest, so a dropped
+/// `SignalUpdate`/error-`Ack` can leave an optimistic cache update
+/// unconfirmed; the marker forces layout-dependent methods to re-fetch
+/// instead of trusting a possibly-wrong cache. Regression guard: without
+/// the `Event::Lagged` arm in `apply_server_state`, the stale set stays
+/// empty and this test fails.
+#[tokio::test]
+async fn lagged_event_marks_cached_devices_stale() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(7)]).await;
+
+        // Serve the controller-data fetch so the cache is populated, then
+        // wait until the client has consumed the reply (the next packet on
+        // the wire is its next request) before flooding — otherwise the
+        // flood races the cache population.
+        let (h, _) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        let data = mock_controller(7);
+        let mut w = ByteWriter::new();
+        data.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        send_packet(
+            &mut sock,
+            PacketId::RequestControllerData,
+            DeviceId(7),
+            &payload,
+        )
+        .await;
+        // Give the client a moment to consume the reply and warm its
+        // cache before the flood starts (the flood must not race the
+        // controller-data delivery).
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        // Flood the queue past its capacity with valid DetectionProgress
+        // events (each is a real event that counts toward the queue); the
+        // overflow materializes an Event::Lagged marker. Unknown packet
+        // IDs are dropped as opaque strays and would not overflow at all.
+        // NOTE: DetectionProgress expects `data_size, percent, len, msg`;
+        // send a well-formed minimal event per iteration.
+        for i in 0..1100u32 {
+            let mut w = ByteWriter::new();
+            w.write_u32(0); // data_size (mismatch tolerated + logged)
+            w.write_u32(i); // percent
+            w.write_u16(1); // message length (1 = just the NUL)
+            w.write_u8(b'\0');
+            let payload = w.into_bytes();
+            let hdr = Header::new(
+                PacketId::DetectionProgressChanged,
+                DeviceId(0),
+                payload.len() as u32,
+            );
+            sock.write_all(&hdr.serialize()).await.unwrap();
+            sock.write_all(&payload).await.unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    client.get_controller_data(DeviceId(7)).await.unwrap();
+    assert!(!client.is_stale(DeviceId(7)));
+
+    // Drain events (poll_events applies server state) until the Lagged
+    // marker has been seen. The flood is sent immediately after the
+    // controller-data reply, so it may already be queued (or partly
+    // consumed) by the time polling starts — drain everything the queue
+    // holds first, then wait for the trailing marker with a deadline.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let events = client.poll_events();
+        if events.iter().any(|e| matches!(e, Event::Lagged { .. })) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Lagged marker never arrived (last poll drained {} events)",
+            events.len()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        client.is_stale(DeviceId(7)),
+        "a Lagged marker must mark cached devices stale"
+    );
+    let _ = server.await;
+}
+
+/// `set_device_specific_zone_configuration` must leave the cache with a
+/// per-zone "manually configured" marker and a stale layout mark
+/// (audit 3.4): the comment promised the marker, the code did not set
+/// it, and a layout-dependent consumer could otherwise trust a cache
+/// that never saw the server's confirmation. Regression guard: without
+/// the flag/stale update in config.rs, both assertions fail.
+#[tokio::test]
+async fn zone_device_specific_config_marks_zone_and_stale() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_handshake(&mut sock).await;
+        mock_controller_count(&mut sock, vec![DeviceId(7)]).await;
+
+        // Auto-fetch on cache miss.
+        let mut buf = [0u8; 16];
+        sock.read_exact(&mut buf).await.unwrap();
+        let h = Header::parse(&buf).unwrap();
+        assert_eq!(h.packet_id, PacketId::RequestControllerData);
+        let mut data = mock_controller(7);
+        data.flags = crate::consts::controller_flag::MANUALLY_CONFIGURABLE_DEVICE_SPECIFIC;
+        let mut w = ByteWriter::new();
+        data.serialize(&mut w).unwrap();
+        let payload = w.into_bytes();
+        let resp = Header::new(
+            PacketId::RequestControllerData,
+            DeviceId(7),
+            payload.len() as u32,
+        );
+        sock.write_all(&resp.serialize()).await.unwrap();
+        sock.write_all(&payload).await.unwrap();
+
+        // SetDeviceSpecificZoneConfiguration.
+        let (h, payload) = read_one_packet(&mut sock).await;
+        assert_eq!(h.packet_id, PacketId::SetDeviceSpecificZoneConfiguration);
+        assert_eq!(h.device_id, DeviceId(7));
+        assert!(!payload.is_empty());
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    });
+
+    let mut client = Client::connect(addr).await.unwrap();
+    client
+        .set_device_specific_zone_configuration(DeviceId(7), 0, r#"{"key":1}"#)
+        .await
+        .unwrap();
+    let cached = client.cached(DeviceId(7)).unwrap();
+    assert!(
+        cached.zones[0].flags & crate::consts::zone_flag::MANUALLY_CONFIGURED_DEVICE_SPECIFIC != 0,
+        "zone must carry the manually-configured marker after a successful write"
+    );
+    assert!(
+        client.is_stale(DeviceId(7)),
+        "the descriptor must be marked stale so a fresh fetch reconciles it"
+    );
+    let _ = server.await;
+}

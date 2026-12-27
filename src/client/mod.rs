@@ -50,6 +50,13 @@
 //!   the optimistically-updated cache entry entirely: the cache never
 //!   fabricates server state, and the consumer re-fetches with
 //!   [`get_controller_data`](Client::get_controller_data) to resync.
+//! - An [`Event::Lagged`] marker (the bounded event queue overflowed and
+//!   dropped events) marks **every cached device stale**: a dropped
+//!   `SignalUpdate` or error-`Ack` can leave an optimistic update
+//!   unconfirmed, and layout-dependent methods then re-fetch before
+//!   acting instead of trusting a possibly-wrong cache. Residual risk:
+//!   the stale mark is per-device and only forces a re-fetch on the next
+//!   layout-dependent call — it does not proactively re-sync.
 //!
 //! # Module layout
 //!
@@ -415,6 +422,23 @@ impl Client {
             // an update after the handshake (capability gates rely on it).
             Event::ServerFlags(flags) => {
                 self.server_flags = *flags;
+            }
+            // The event queue overflowed: some events were dropped, so
+            // any optimistic cache update that depended on them may be
+            // wrong. Drop-oldest guarantees the *newest* state survives,
+            // but a dropped `SignalUpdate`/error-`Ack` means the cache
+            // can't be trusted until the next authoritative fetch — mark
+            // every cached device stale so layout-dependent methods
+            // re-fetch before acting (documented in the module's
+            // "Controller-data caching" section).
+            Event::Lagged { .. } => {
+                log::warn!(
+                    "event queue overflowed; marking all cached devices stale to force a resync"
+                );
+                let ids: Vec<DeviceId> = self.cache.keys().copied().collect();
+                for id in ids {
+                    self.mark_stale(id);
+                }
             }
             _ => {}
         }

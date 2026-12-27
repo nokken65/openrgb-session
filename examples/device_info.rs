@@ -54,6 +54,12 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
             Ok(Some(Event::DeviceListUpdated)) => {
                 println!("  device list updated (intermediate)");
             }
+            Ok(Some(Event::Lagged { count })) => {
+                // The event queue overflowed: some detection events may
+                // have been dropped. Keep waiting — DetectionComplete is
+                // still expected — but surface the loss.
+                println!("  event queue lagged ({count} events dropped)");
+            }
             Ok(Some(_other)) => {}
             Ok(None) => {}
             Err(e) => {

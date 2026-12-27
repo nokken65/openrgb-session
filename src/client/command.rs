@@ -96,7 +96,9 @@ impl Command {
     /// Remove all operations, keeping the underlying allocation.
     ///
     /// Lets a `Command` be reused across frames in a high-FPS loop
-    /// without re-allocating the ops vector every frame:
+    /// without re-allocating the ops vector every frame. Pair it with
+    /// [`Client::execute_ref`](crate::Client::execute_ref), which takes
+    /// `&Command` and therefore does not consume the batch:
     ///
     /// ```
     /// # use openrgb_rs_helper::{Command, DeviceId, Color};
@@ -105,7 +107,8 @@ impl Command {
     ///     cmd.clear();
     ///     cmd.push_custom_mode(DeviceId(1));
     ///     cmd.push_leds(DeviceId(1), &[Color::BLACK]);
-    ///     // ... client.execute(cmd) — not run in this doc example
+    ///     // ... client.execute_ref(&cmd).await? — not run in this doc
+    ///     // example (execute() takes Command by value and would move it)
     /// }
     /// ```
     pub fn clear(&mut self) {
@@ -244,6 +247,14 @@ impl Command {
     // …) suit one-shot chains. In a high-FPS loop, keep a single
     // `Command` alive and reuse it via [`clear`](Self::clear) plus these
     // `&mut self` methods — no re-allocation of the ops vector per frame.
+    //
+    // Note: [`Client::execute`](crate::Client::execute) takes `Command` by
+    // value (it moves the batch), so for a reused batch pair these methods
+    // with [`Client::execute_ref`](crate::Client::execute_ref), which takes
+    // `&Command`. Each `push_*` still copies the colors into an owned
+    // `Vec` — a `Command` must outlive the call, so borrowing the slice is
+    // not an option; the reuse saves the ops-vector allocation, not the
+    // color copy.
 
     /// Push a `CustomMode` op (see [`set_custom_mode`](Self::set_custom_mode)).
     pub fn push_custom_mode(&mut self, device: DeviceId) {

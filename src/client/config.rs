@@ -153,8 +153,19 @@ impl Client {
         );
         self.conn.send(&header, &payload).await?;
         // No per-zone `configuration` field exists in `ZoneData`, so the
-        // cache keeps only the "manually configured" marker — mirroring the
-        // device-level method's flag update.
+        // cache cannot store the JSON itself. Set the zone-level
+        // "manually configured" marker where the flag exists (mirroring
+        // the device-level method), and mark the descriptor stale so a
+        // layout-dependent consumer re-fetches the server's authoritative
+        // state instead of trusting a half-updated cache.
+        if let Some(cached) = self.cache.get_mut(&id) {
+            if let Ok(idx) = usize::try_from(zone_idx) {
+                if let Some(zone) = cached.zones.get_mut(idx) {
+                    zone.flags |= zone_flag::MANUALLY_CONFIGURED_DEVICE_SPECIFIC;
+                }
+            }
+        }
+        self.mark_stale(id);
         Ok(())
     }
 

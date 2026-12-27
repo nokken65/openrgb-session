@@ -44,11 +44,15 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
     let frame_time = Duration::from_millis(1000 / FPS);
     let start = Instant::now();
     let mut frame: u64 = 0;
+    // One reusable batch for the whole loop: `clear` + `push_*` per frame
+    // avoids re-allocating the ops vector, and `execute_ref` takes the
+    // batch by reference so it survives across frames.
+    let mut cmd = Command::new();
 
     loop {
         let phase = Instant::now().duration_since(start).as_secs_f32() * 360.0;
 
-        let mut cmd = Command::new();
+        cmd.clear();
         for &(id, led_count) in &devices {
             // Per-LED hue offset for a rainbow sweep across the strip.
             let colors: Vec<Color> = (0..led_count)
@@ -58,10 +62,10 @@ async fn main() -> Result<(), openrgb_rs_helper::Error> {
                 })
                 .collect();
 
-            cmd = cmd.set_leds(id, &colors);
+            cmd.push_leds(id, &colors);
         }
 
-        client.execute(cmd).await?;
+        client.execute_ref(&cmd).await?;
         frame += 1;
 
         // `frame` starts at 1 after the increment, so this fires once per

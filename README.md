@@ -170,7 +170,20 @@ cargo run --example basic 192.168.1.5:6742
     TTL.
 - **Event overflow.** The internal event queue is bounded; on overflow the
   oldest events are dropped and an `Event::Lagged { count }` marker reports
-  how many were lost. Buffered + lagged counts are conserved.
+  how many were lost. Buffered + lagged counts are conserved. Because a
+  dropped `SignalUpdate`/error-`Ack` can leave an optimistic cache update
+  unconfirmed, receiving a `Lagged` marker marks every cached device stale —
+  layout-dependent methods then re-fetch before acting. Residual risk: the
+  mark is per-device and only forces a re-fetch lazily, on the next
+  layout-dependent call; it does not proactively re-sync the whole cache.
+- **Reader-death diagnostics.** When the reader task dies (EOF, malformed
+  header, oversized frame), the cause is logged and surfaced to callers:
+  pending requests and `next_event_timeout` fail with an `Error::Io` whose
+  message names the reason (e.g. `unexpected end of file`, `invalid header
+  magic`), instead of a generic "not connected".
+- **Shutdown is bounded.** `close()`/`reconnect()` bound the write
+  half-close with a short deadline so a wedged socket cannot hang cleanup;
+  the reader task is aborted and in-flight slots cleared regardless.
 
 ## Protocol notes
 
