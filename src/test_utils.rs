@@ -422,6 +422,8 @@ impl ControllerData {
     /// - one linear zone (if `led_count > 0`) with `led_count` LEDs
     /// - `colors` initialized to black
     pub fn mock_simple(name: &str, led_count: usize) -> Self {
+        let led_count_u32 =
+            u32::try_from(led_count).expect("mock LED count must fit in u32 (wire limit)");
         Self {
             device_type: 5,
             name: name.to_string(),
@@ -450,9 +452,9 @@ impl ControllerData {
                 vec![ZoneData {
                     name: "Zone".to_string(),
                     zone_type: ZoneType::Linear,
-                    leds_min: led_count as u32,
-                    leds_max: led_count as u32,
-                    leds_count: led_count as u32,
+                    leds_min: led_count_u32,
+                    leds_max: led_count_u32,
+                    leds_count: led_count_u32,
                     matrix: None,
                     segments: vec![],
                     flags: 0,

@@ -21,6 +21,14 @@ pub fn parse_profile_list(payload: &[u8]) -> Result<Vec<String>, ProtocolError> 
     if declared > payload.len() {
         return Err(ProtocolError::InvalidDataSize(data_size));
     }
+    // An under-declared size is tolerated (the entries are parsed from
+    // the payload itself), but it signals a server bug — surface it.
+    if declared < payload.len() - 4 {
+        log::warn!(
+            "profile list data_size {declared} under-declares the payload ({} bytes after the counter)",
+            payload.len() - 4
+        );
+    }
     let count = r.read_u16()? as usize;
     // Cap by remaining buffer: each entry needs >= 1 byte (just the NUL).
     let mut names = Vec::with_capacity(count.min(r.remaining()));

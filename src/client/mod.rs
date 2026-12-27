@@ -344,7 +344,17 @@ impl Client {
                 }
                 let mut r = crate::protocol::ByteReader::new(payload);
                 match ControllerData::parse_body(&mut r) {
-                    Ok(data) => self.cache_controller_data(*device_id, data),
+                    Ok(data) => {
+                        // Trailing bytes after the descriptor signal a
+                        // server version skew — tolerate, but surface.
+                        if r.remaining() > 0 {
+                            log::warn!(
+                                "SignalUpdate payload for {device_id:?} has {} trailing bytes after the controller descriptor",
+                                r.remaining()
+                            );
+                        }
+                        self.cache_controller_data(*device_id, data);
+                    }
                     Err(e) => {
                         log::warn!("unparseable SignalUpdate payload for {device_id:?}: {e}");
                     }

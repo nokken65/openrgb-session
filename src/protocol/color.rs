@@ -57,12 +57,12 @@ impl Color {
     /// due to `f32` precision limits when computing `rem_euclid(360.0)`.
     /// For practical use, keep `h` within a reasonable range (e.g. `[-720, 720]`).
     ///
-    /// # NaN behavior
+    /// # Non-finite behavior
     ///
-    /// NaN inputs are sanitized to zero (black): `clamp` returns NaN for
-    /// NaN, and the saturating `f32 → u8` cast maps NaN to 0. All
-    /// components are computed through this path, so `from_hsv(NaN, ..)`
-    /// always yields `Color::BLACK` rather than panicking or wrapping.
+    /// Any non-finite input (NaN or ±inf) yields `Color::BLACK`: the
+    /// inputs are sanitized explicitly before the hue/clamp arithmetic,
+    /// so `from_hsv(NaN, ..)` and `from_hsv(f32::INFINITY, ..)` never
+    /// panic, wrap, or produce garbage.
     pub fn from_hsv(h: f32, s: f32, v: f32) -> Self {
         // Sanitize non-finite inputs explicitly. Without
         // this, a NaN hue propagated through rem_euclid/clamp and the
@@ -162,8 +162,19 @@ impl Color {
     }
 
     /// Scale brightness by `factor` (0.0 = black, 1.0 = unchanged).
+    ///
+    /// The factor is clamped to `[0, 1]`; non-finite factors are
+    /// sanitized first (NaN/−inf → 0.0 = black, +inf → 1.0 = unchanged),
+    /// matching the non-finite policy of [`from_hsv`](Self::from_hsv)
+    /// and [`lerp`](Self::lerp) (no surprising partial results).
     pub fn scale(self, factor: f32) -> Color {
-        let f = factor.clamp(0.0, 1.0);
+        let f = if factor.is_nan() || factor == f32::NEG_INFINITY {
+            0.0
+        } else if factor == f32::INFINITY {
+            1.0
+        } else {
+            factor.clamp(0.0, 1.0)
+        };
         let s = |v: u8| -> u8 { (v as f32 * f).round().clamp(0.0, 255.0) as u8 };
         Color::new(s(self.r), s(self.g), s(self.b))
     }
@@ -328,6 +339,17 @@ mod tests {
     fn scale_brightness() {
         assert_eq!(Color::new(200, 100, 50).scale(0.5), Color::new(100, 50, 25));
         assert_eq!(Color::new(200, 100, 50).scale(0.0), Color::BLACK);
+        // Non-finite factors follow the documented policy:
+        // NaN/-inf → black, +inf → unchanged.
+        assert_eq!(Color::new(200, 100, 50).scale(f32::NAN), Color::BLACK);
+        assert_eq!(
+            Color::new(200, 100, 50).scale(f32::NEG_INFINITY),
+            Color::BLACK
+        );
+        assert_eq!(
+            Color::new(200, 100, 50).scale(f32::INFINITY),
+            Color::new(200, 100, 50)
+        );
         assert_eq!(
             Color::new(200, 100, 50).scale(1.0),
             Color::new(200, 100, 50)

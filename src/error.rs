@@ -56,7 +56,7 @@ pub enum Error {
     /// and risk arbitrary hardware commands. All subsequent
     /// operations fail with this error until the caller calls
     /// [`reconnect`](crate::Client::reconnect) or creates a new client.
-    #[error("connection is poisoned after a write failure — reconnect before using it again")]
+    #[error("connection is poisoned after a write failure — reconnect before writing to it again")]
     ConnectionPoisoned,
 }
 
