@@ -4,7 +4,7 @@
 //!
 //! - [`Error::Session`] — session is unusable; a new TCP session is the only
 //!   sound resolution of the resulting wire ambiguity.
-//! - [`Error::Wire`] — malformed / truncated data from the peer.
+//! - [`Error::Protocol`] — malformed / truncated data from the peer.
 //! - [`Error::Validation`] — the call is invalid for the current device
 //!   state; rejected before a single byte hits the wire. Session healthy.
 //! - [`Error::ServerRejected`] — server answered with a non-OK `Ack`.

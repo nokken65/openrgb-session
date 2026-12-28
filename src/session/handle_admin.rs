@@ -82,7 +82,7 @@ impl Client {
     /// Load a profile by name and re-sync the client state after the
     /// server has applied it.
     ///
-    /// Waits (up to [`PROFILE_LOAD_TIMEOUT`]) for the server's
+    /// Waits (up to a bounded 5-second timeout) for the server's
     /// `ProfileLoaded` / `ActiveProfileChanged` confirmation, then
     /// re-fetches all controller descriptors. Events consumed while
     /// waiting are already applied to the snapshot by the actor.
