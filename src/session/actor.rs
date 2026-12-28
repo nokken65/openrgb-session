@@ -473,8 +473,39 @@ impl Actor {
         self.reset_outbound();
 
         self.refresh_ids_internal().await?;
+
+        // C6: download every missing descriptor before the session is
+        // usable. Without this the cache is empty right after connect and
+        // the first geometry-dependent call (set_custom_mode, set_leds,
+        // …) fails with NoSuchDevice; the handle side also reads LED
+        // counts from the snapshot. A failed fetch is not fatal: the
+        // device falls back to lazy fetching (`ensure_layout_ready`).
+        self.fetch_missing_descriptors().await?;
+
         self.publish_snapshot();
         self.backoff = BACKOFF_MIN;
+        Ok(())
+    }
+
+    /// Fetch descriptors for listed devices missing from the cache.
+    ///
+    /// Individual fetch failures are logged and skipped (lazy fetching on
+    /// the handle side covers them); a *session* fault (timeout/EoF) is
+    /// returned as [`SessionFault::Shutdown`] so the caller retries the
+    /// whole connect/refresh.
+    async fn fetch_missing_descriptors(&mut self) -> Result<(), Error> {
+        let ids = self.ids.clone();
+        for id in ids {
+            if self.cache.contains_key(&id) {
+                continue;
+            }
+            if let Err(e) = self.fetch_controller_data(id).await {
+                log::warn!("failed to fetch descriptor for {id:?}: {e}");
+            }
+            if self.read.is_none() || self.write.is_none() {
+                return Err(Error::Session(SessionFault::Shutdown));
+            }
+        }
         Ok(())
     }
 
@@ -571,7 +602,13 @@ impl Actor {
             }
 
             Command::RefreshDeviceIds { reply } => {
-                let r = self.refresh_ids_internal().await;
+                // C6: a refresh guarantees the snapshot is *usable* —
+                // ids and their descriptors (live tests and examples
+                // read controller data straight after a refresh).
+                let r = match self.refresh_ids_internal().await {
+                    Ok(()) => self.fetch_missing_descriptors().await,
+                    Err(e) => Err(e),
+                };
                 self.publish_snapshot();
                 let _ = reply.send(r);
             }
@@ -611,13 +648,22 @@ impl Actor {
         LoopOutcome::Continue
     }
 
-    /// Validate a write against the cached geometry (invariant I6).
+    /// Validate a write against the device list and the cached geometry
+    /// (invariant I6).
     fn validate_write(
         &self,
         device: DeviceId,
         target: Target,
         color_count: Option<usize>,
     ) -> Result<(), Error> {
+        // A write to a device the server never listed is always wrong —
+        // even CustomMode, which needs no geometry (audit C6).
+        if !self.ids.contains(&device) {
+            return Err(Error::Validation(ValidationError::NoSuchDevice(device)));
+        }
+        if matches!(target, Target::CustomMode) {
+            return Ok(());
+        }
         let controller = self.cache.get(&device).map(Arc::clone);
         validate(device, controller.as_deref(), target, color_count).map_err(Error::Validation)
     }

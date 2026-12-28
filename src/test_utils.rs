@@ -521,7 +521,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "MockServer single-connection design incompatible with session actor's persistent connection lifecycle"]
     async fn mock_server_basic_flow() {
         let server = MockServer::start().await.unwrap();
         server
@@ -603,7 +602,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "MockServer single-connection design incompatible with session actor's persistent connection lifecycle"]
     async fn reconnect_accepts_new_connection() {
         let server = MockServer::start().await.unwrap();
         server
@@ -624,7 +622,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "MockServer single-connection design incompatible with session actor's persistent connection lifecycle"]
     async fn resync_detects_id_change() {
         let server = MockServer::start().await.unwrap();
         server
@@ -677,6 +674,70 @@ mod tests {
             matches!(err, SessionError::Session(SessionFault::Shutdown)),
             "expected Session(Shutdown), got {err:?}"
         );
+
+        server.shutdown().await;
+    }
+
+    /// C6 regression: connect downloads every descriptor, so the snapshot
+    /// is immediately usable — `set_leds` (count from the post-ensure
+    /// snapshot) and `set_custom_mode` (no geometry needed) work right
+    /// after connect, without a lazy-fetch round trip.
+    #[tokio::test]
+    async fn connect_fetches_descriptors_and_writes_work() {
+        let server = MockServer::start().await.unwrap();
+        server
+            .state()
+            .add_device(DeviceId(1), ControllerData::mock_simple("KB", 3))
+            .await;
+
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+
+        let snap = client.snapshot().await;
+        let c = snap
+            .controller(DeviceId(1))
+            .expect("descriptor must be fetched during connect");
+        assert_eq!(c.leds.len(), 3);
+        drop(snap);
+
+        // The old bug: count came from a pre-ensure snapshot → NoLeds.
+        client
+            .set_leds(DeviceId(1), &[Color::new(1, 2, 3); 3])
+            .await
+            .expect("set_leds right after connect");
+        // CustomMode: device existence is enough, no cache required.
+        client
+            .set_custom_mode(DeviceId(1))
+            .await
+            .expect("set_custom_mode right after connect");
+
+        server.shutdown().await;
+    }
+
+    /// C6 regression: `refresh_device_ids` guarantees descriptors too —
+    /// a device that appears after a server-side rescan is fully usable
+    /// once the refresh returns (live `synced_devices` relies on this).
+    #[tokio::test]
+    async fn refresh_device_ids_fetches_descriptors() {
+        let server = MockServer::start().await.unwrap();
+        server
+            .state()
+            .add_device(DeviceId(1), ControllerData::mock_simple("KB", 2))
+            .await;
+
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+
+        // Server-side "rescan": the old device is gone, a new one appeared.
+        server
+            .state()
+            .set_devices(vec![(DeviceId(7), ControllerData::mock_simple("New", 4))])
+            .await;
+        client.refresh_device_ids().await.unwrap();
+
+        let snap = client.snapshot().await;
+        let c = snap
+            .controller(DeviceId(7))
+            .expect("refresh must fetch the new descriptor");
+        assert_eq!(c.leds.len(), 4);
 
         server.shutdown().await;
     }

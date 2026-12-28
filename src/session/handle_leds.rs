@@ -27,11 +27,12 @@ impl Client {
     /// fails with [`crate::session::ValidationError`] and the session stays
     /// healthy.
     pub async fn set_leds(&self, device: DeviceId, colors: &[Color]) -> Result<(), Error> {
-        // Fast local check from the snapshot; the actor re-validates anyway.
-        let snap = self.snapshot().await;
-        let controller = snap.controller(device);
         ensure_layout_ready(self, device).await?;
-        let count = controller.map_or(0, |c| c.leds.len());
+        // C6: the descriptor may have been fetched by ensure_layout_ready
+        // (or refreshed by an event) — take the count from the snapshot
+        // *after* it, never from a stale pre-fetch one.
+        let snap = self.snapshot().await;
+        let count = snap.controller(device).map_or(0, |c| c.leds.len());
         if count == 0 {
             return Err(Error::Validation(
                 crate::session::errors::ValidationError::NoLeds(device),
@@ -77,8 +78,6 @@ impl Client {
         zone_idx: i32,
         colors: &[Color],
     ) -> Result<(), Error> {
-        let snap = self.snapshot().await;
-        let _controller = snap.controller(device);
         ensure_layout_ready(self, device).await?;
         let mut w = ByteWriter::new();
         UpdateZoneLeds::serialize(zone_idx, colors, &mut w).map_err(Error::Protocol)?;
@@ -105,10 +104,10 @@ impl Client {
     /// [`crate::session::ValidationError::LedIndex`] and never reaches
     /// the wire.
     pub async fn set_led(&self, device: DeviceId, led_idx: u32, color: Color) -> Result<(), Error> {
-        let snap = self.snapshot().await;
-        let controller = snap.controller(device);
         ensure_layout_ready(self, device).await?;
-        let count = controller.map_or(0, |c| c.leds.len());
+        // Count from the post-ensure snapshot (C6).
+        let snap = self.snapshot().await;
+        let count = snap.controller(device).map_or(0, |c| c.leds.len());
         if count == 0 {
             return Err(Error::Validation(
                 crate::session::errors::ValidationError::NoLeds(device),
@@ -140,10 +139,10 @@ impl Client {
     /// descriptor first when it is missing or stale — a packet sized against
     /// a stale layout would silently write the wrong number of colors.
     pub async fn set_all_leds(&self, device: DeviceId, color: Color) -> Result<(), Error> {
-        let snap = self.snapshot().await;
-        let controller = snap.controller(device);
         ensure_layout_ready(self, device).await?;
-        let count = controller.map_or(0, |c| c.leds.len());
+        // Count from the post-ensure snapshot (C6).
+        let snap = self.snapshot().await;
+        let count = snap.controller(device).map_or(0, |c| c.leds.len());
         if count == 0 {
             return Err(Error::Validation(
                 crate::session::errors::ValidationError::NoLeds(device),

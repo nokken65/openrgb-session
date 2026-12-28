@@ -77,6 +77,12 @@ pub fn validate(
     target: Target,
     color_count: Option<usize>,
 ) -> Result<(), ValidationError> {
+    // CustomMode needs no geometry at all: switching a controller into
+    // direct per-LED control is valid as long as the device exists — the
+    // caller checks device-list membership (audit C6).
+    if matches!(target, Target::CustomMode) {
+        return Ok(());
+    }
     let c = controller.ok_or(ValidationError::NoSuchDevice(device_id))?;
 
     match target {
@@ -440,6 +446,13 @@ mod tests {
         let c = mock_controller();
         // Mode(-1) is the "custom mode" sentinel — never an index error.
         assert!(validate(DeviceId(1), Some(&c), Target::Mode(-1), None).is_ok());
+    }
+
+    /// C6 regression: CustomMode needs no geometry — a missing descriptor
+    /// must not block switching a (known) controller into custom mode.
+    #[test]
+    fn validate_custom_mode_needs_no_cache() {
+        assert!(validate(DeviceId(999), None, Target::CustomMode, None).is_ok());
     }
 
     #[test]
