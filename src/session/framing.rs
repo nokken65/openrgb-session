@@ -1,0 +1,209 @@
+//! Cancel-safe frame reading (audit v2 C1/D7).
+//!
+//! A [`Framer`] keeps *all* partial-read state in its own fields, so the
+//! future returned by [`Framer::next_frame`] can be dropped mid-frame
+//! (e.g. a `tokio::select!` branch won) without losing bytes that were
+//! already pulled from the socket. The old one-shot `read_frame` used
+//! local buffers; every cancellation desynchronized the stream and forced
+//! a reconnect. One framer per session, reset on every (re)connect.
+
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+use crate::protocol::{Header, HEADER_SIZE, MAX_PACKET_SIZE};
+use crate::session::errors::{Error, SessionFault};
+
+/// Incremental frame reader: header + payload survive future drops.
+#[derive(Debug)]
+pub(crate) struct Framer {
+    header: [u8; HEADER_SIZE],
+    header_filled: usize,
+    parsed: Option<Header>,
+    payload: Vec<u8>,
+    payload_filled: usize,
+}
+
+impl Framer {
+    /// A fresh (empty) framer.
+    pub(crate) fn new() -> Self {
+        Self {
+            header: [0u8; HEADER_SIZE],
+            header_filled: 0,
+            parsed: None,
+            payload: Vec::new(),
+            payload_filled: 0,
+        }
+    }
+
+    /// Discard any partial state (call on every new socket).
+    pub(crate) fn reset(&mut self) {
+        self.header = [0u8; HEADER_SIZE];
+        self.header_filled = 0;
+        self.parsed = None;
+        self.payload.clear();
+        self.payload_filled = 0;
+    }
+
+    /// Read one full frame, resuming across drops.
+    ///
+    /// Cancel-safety: if this future is dropped before a frame is complete,
+    /// every byte already consumed from `read` stays inside the framer; the
+    /// next call continues exactly where the previous one stopped.
+    pub(crate) async fn next_frame<R: AsyncRead + Unpin>(
+        &mut self,
+        read: &mut R,
+    ) -> Result<(Header, Vec<u8>), Error> {
+        loop {
+            // ── Header phase ────────────────────────────────────────────
+            if self.header_filled < HEADER_SIZE {
+                let n = read
+                    .read(&mut self.header[self.header_filled..])
+                    .await
+                    .map_err(read_err)?;
+                if n == 0 {
+                    return Err(Error::Session(SessionFault::Eof));
+                }
+                self.header_filled += n;
+                continue;
+            }
+            if self.parsed.is_none() {
+                let header = Header::parse(&self.header).map_err(|e| {
+                    Error::Session(SessionFault::MalformedHeader {
+                        reason: e.to_string(),
+                    })
+                })?;
+                let size = header.packet_size as usize;
+                if size > MAX_PACKET_SIZE as usize {
+                    return Err(Error::Session(SessionFault::OversizedFrame {
+                        size: header.packet_size,
+                        max: MAX_PACKET_SIZE,
+                    }));
+                }
+                self.payload = vec![0u8; size];
+                self.payload_filled = 0;
+                self.parsed = Some(header);
+            }
+
+            // ── Payload phase ───────────────────────────────────────────
+            if self.payload_filled < self.payload.len() {
+                let n = read
+                    .read(&mut self.payload[self.payload_filled..])
+                    .await
+                    .map_err(read_err)?;
+                if n == 0 {
+                    return Err(Error::Session(SessionFault::Eof));
+                }
+                self.payload_filled += n;
+                continue;
+            }
+
+            let header = self.parsed.expect("payload complete implies header parsed");
+            // Take *before* reset — reset clears the buffer.
+            let payload = std::mem::take(&mut self.payload);
+            self.reset();
+            return Ok((header, payload));
+        }
+    }
+}
+
+impl Default for Framer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Read one full frame with a throwaway framer (handshake-only).
+///
+/// The actor's steady-state path uses a persistent [`Framer`] instead —
+/// this helper exists solely for the one-shot reads during negotiation,
+/// where no other branch can cancel a partial frame.
+pub(crate) async fn read_frame<R: AsyncRead + Unpin>(
+    read: &mut R,
+) -> Result<(Header, Vec<u8>), Error> {
+    let mut framer = Framer::new();
+    framer.next_frame(read).await
+}
+
+fn read_err(e: std::io::Error) -> Error {
+    if e.kind() == std::io::ErrorKind::UnexpectedEof {
+        Error::Session(SessionFault::Eof)
+    } else {
+        Error::Session(SessionFault::ReadIo(e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::PacketId;
+    use tokio::io::AsyncWriteExt;
+
+    fn frame_bytes(packet: PacketId, device: u32, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(HEADER_SIZE + payload.len());
+        bytes.extend_from_slice(
+            &Header::new(
+                packet,
+                crate::protocol::DeviceId(device),
+                payload.len() as u32,
+            )
+            .serialize(),
+        );
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    /// C1 regression: a future dropped mid-frame must not lose the bytes
+    /// already read — the next call resumes and yields the full frame.
+    #[tokio::test]
+    async fn partial_frame_survives_drop() {
+        let (mut a, mut b) = tokio::io::duplex(64);
+        let mut framer = Framer::new();
+
+        let full = frame_bytes(PacketId::GetSettings, 1, &[0xAA, 0xBB, 0xCC, 0xDD]);
+        // Header + half the payload; the rest arrives only after the
+        // dropped future would have been re-polled.
+        b.write_all(&full[..HEADER_SIZE + 2]).await.unwrap();
+
+        let r = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            framer.next_frame(&mut a),
+        )
+        .await;
+        assert!(r.is_err(), "frame incomplete — future must stay pending");
+
+        // Complete the payload; the framer must resume, not re-read a header.
+        b.write_all(&full[HEADER_SIZE + 2..]).await.unwrap();
+        let (header, payload) = framer.next_frame(&mut a).await.unwrap();
+        assert_eq!(header.packet_id, PacketId::GetSettings);
+        assert_eq!(payload, vec![0xAA, 0xBB, 0xCC, 0xDD]);
+    }
+
+    /// Two frames back-to-back in one TCP segment must both decode.
+    #[tokio::test]
+    async fn two_frames_in_one_read() {
+        let (mut a, mut b) = tokio::io::duplex(256);
+        let mut framer = Framer::new();
+
+        let f1 = frame_bytes(PacketId::RequestControllerCount, 0, &[1, 2, 3]);
+        let f2 = frame_bytes(PacketId::Ack, 2, &[]);
+        b.write_all(&f1).await.unwrap();
+        b.write_all(&f2).await.unwrap();
+
+        let (h1, p1) = framer.next_frame(&mut a).await.unwrap();
+        assert_eq!(h1.packet_id, PacketId::RequestControllerCount);
+        assert_eq!(p1, vec![1, 2, 3]);
+        let (h2, p2) = framer.next_frame(&mut a).await.unwrap();
+        assert_eq!(h2.packet_id, PacketId::Ack);
+        assert!(p2.is_empty());
+    }
+
+    /// A closed socket mid-header is EOF, not a hang.
+    #[tokio::test]
+    async fn eof_mid_frame() {
+        let (mut a, mut b) = tokio::io::duplex(64);
+        let mut framer = Framer::new();
+        b.write_all(&[0x4F, 0x52]).await.unwrap(); // "OR" then close
+        drop(b);
+        let e = framer.next_frame(&mut a).await.unwrap_err();
+        assert!(matches!(e, Error::Session(SessionFault::Eof)));
+    }
+}

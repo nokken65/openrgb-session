@@ -38,6 +38,7 @@ pub mod snapshot;
 pub mod validation;
 
 mod actor;
+mod framing;
 mod handle;
 mod handle_admin;
 mod handle_config;

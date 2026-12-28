@@ -10,15 +10,16 @@
 
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
 use crate::consts::client_flag;
 use crate::error::ProtocolError;
 use crate::protocol::{
-    ByteReader, ByteWriter, DeviceId, Header, PacketId, HEADER_SIZE, MAX_PACKET_SIZE,
+    write_packet_vectored, ByteReader, ByteWriter, DeviceId, Header, PacketId, MAX_PACKET_SIZE,
 };
-use crate::session::errors::{Error, SessionFault};
+use crate::session::errors::Error;
+use crate::session::framing;
 
 /// The OpenRGB protocol version this crate speaks (v6).
 pub const PROTOCOL_VERSION: u32 = 6;
@@ -82,10 +83,10 @@ pub(crate) async fn run_handshake(
 
 /// Write one full frame (header + payload) to the socket.
 ///
-/// Partial writes resume; only real I/O errors surface — a stall blocks
-/// (the write deadline belongs to the steady-state drain loop, not the
-/// handshake, which has its own overall budget implicitly via the request
-/// path).
+/// A single vectored write (header + payload in one `writev`); partial
+/// writes resume inside [`write_packet_vectored`]. Only real I/O errors
+/// surface — a stall blocks (the write deadline belongs to the
+/// steady-state drain loop, not the handshake).
 pub(crate) async fn write_frame(
     write: &mut OwnedWriteHalf,
     packet: PacketId,
@@ -99,11 +100,7 @@ pub(crate) async fn write_frame(
         })
     })?;
     let header = Header::new(packet, device, size);
-    let header_bytes = header.serialize();
-    write.write_all(&header_bytes).await?;
-    if !payload.is_empty() {
-        write.write_all(payload).await?;
-    }
+    write_packet_vectored(write, &header, payload).await?;
     write.flush().await?;
     Ok(())
 }
@@ -124,7 +121,7 @@ pub(crate) async fn request_raw(
 ) -> Result<Vec<u8>, Error> {
     write_frame(write, packet, device, payload).await?;
     loop {
-        let (header, body) = read_frame(read).await?;
+        let (header, body) = framing::read_frame(read).await?;
         if header.packet_id == packet && header.device_id == device {
             return Ok(body);
         }
@@ -144,7 +141,7 @@ async fn wait_for_server_flags(read: &mut OwnedReadHalf) -> Result<u32, Error> {
     tokio::pin!(deadline);
     loop {
         tokio::select! {
-            frame = read_frame(read) => {
+            frame = framing::read_frame(read) => {
                 let (header, body) = frame?;
                 if header.packet_id == PacketId::SetServerFlags {
                     if body.len() != 4 {
@@ -166,37 +163,4 @@ async fn wait_for_server_flags(read: &mut OwnedReadHalf) -> Result<u32, Error> {
             }
         }
     }
-}
-
-/// Read one full frame (header + payload), with diagnosed failures.
-pub(crate) async fn read_frame(read: &mut OwnedReadHalf) -> Result<(Header, Vec<u8>), Error> {
-    let mut header_buf = [0u8; HEADER_SIZE];
-    read.read_exact(&mut header_buf).await.map_err(|e| {
-        if e.kind() == std::io::ErrorKind::UnexpectedEof {
-            Error::Session(SessionFault::Eof)
-        } else {
-            Error::Session(SessionFault::ReadIo(e))
-        }
-    })?;
-    let header = Header::parse(&header_buf).map_err(|e| {
-        Error::Session(SessionFault::MalformedHeader {
-            reason: e.to_string(),
-        })
-    })?;
-    let size = header.packet_size as usize;
-    if size > MAX_PACKET_SIZE as usize {
-        return Err(Error::Session(SessionFault::OversizedFrame {
-            size: header.packet_size,
-            max: MAX_PACKET_SIZE,
-        }));
-    }
-    let mut payload = vec![0u8; size];
-    read.read_exact(&mut payload).await.map_err(|e| {
-        if e.kind() == std::io::ErrorKind::UnexpectedEof {
-            Error::Session(SessionFault::Eof)
-        } else {
-            Error::Session(SessionFault::ReadIo(e))
-        }
-    })?;
-    Ok((header, payload))
 }
