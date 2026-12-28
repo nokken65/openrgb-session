@@ -23,15 +23,10 @@ impl UpdateMode {
         mode: &ModeData,
         w: &mut ByteWriter,
     ) -> Result<(), ProtocolError> {
-        let mut mw = ByteWriter::new();
-        mode.serialize(&mut mw)?;
-        let mode_bytes = mw.into_bytes();
-
-        let data_size = 4 + 4 + mode_bytes.len() as u32;
-        w.write_u32(data_size);
-        w.write_i32(mode_idx);
-        w.write_bytes(&mode_bytes);
-        Ok(())
+        w.write_data_size_prefixed(|w| {
+            w.write_i32(mode_idx);
+            mode.serialize(w)
+        })
     }
 }
 
@@ -71,16 +66,11 @@ impl UpdateZoneMode {
         mode: &ModeData,
         w: &mut ByteWriter,
     ) -> Result<(), ProtocolError> {
-        let mut mw = ByteWriter::new();
-        mode.serialize(&mut mw)?;
-        let mode_bytes = mw.into_bytes();
-
-        let data_size = 4 + 4 + 4 + mode_bytes.len() as u32;
-        w.write_u32(data_size);
-        w.write_i32(zone_idx);
-        w.write_i32(mode_idx);
-        w.write_bytes(&mode_bytes);
-        Ok(())
+        w.write_data_size_prefixed(|w| {
+            w.write_i32(zone_idx);
+            w.write_i32(mode_idx);
+            mode.serialize(w)
+        })
     }
 }
 

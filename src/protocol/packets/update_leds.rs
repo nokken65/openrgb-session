@@ -31,20 +31,15 @@ impl UpdateLeds {
     /// Returns [`ProtocolError::TooManyItems`] if `colors` exceeds the
     /// `u16` wire counter instead of silently truncating the count.
     pub fn serialize_colors(colors: &[Color], w: &mut ByteWriter) -> Result<(), ProtocolError> {
-        let n = colors.len();
-        // Validate the counter *before* writing anything: a wrapped u16
-        // would produce a corrupt packet whose data_size lies.
-        u16::try_from(n).map_err(|_| ProtocolError::TooManyItems {
-            count: n,
-            max: u16::MAX as u32,
-        })?;
-        // data_size = payload total = 4 (self) + 2 (num_colors) + 4*n.
-        // Fits a u32 because n is now bounded by u16::MAX.
-        let data_size = 4 + 2 + 4 * n;
-        w.write_u32(data_size as u32);
-        w.write_u16(n as u16);
-        w.write_colors(colors);
-        Ok(())
+        // data_size (back-filled by the helper) = 4 (self) + 2
+        // (num_colors) + 4*n. The u16 counter bound is validated inside
+        // the closure; a failure truncates the writer back, so no corrupt
+        // prefix is left behind.
+        w.write_data_size_prefixed(|w| {
+            w.write_u16_count(colors.len())?;
+            w.write_colors(colors);
+            Ok(())
+        })
     }
 
     /// Serialize a repeated color `count` times without materializing the
@@ -56,17 +51,13 @@ impl UpdateLeds {
         count: usize,
         w: &mut ByteWriter,
     ) -> Result<(), ProtocolError> {
-        u16::try_from(count).map_err(|_| ProtocolError::TooManyItems {
-            count,
-            max: u16::MAX as u32,
-        })?;
-        let data_size = 4 + 2 + 4 * count;
-        w.write_u32(data_size as u32);
-        w.write_u16(count as u16);
-        for _ in 0..count {
-            w.write_color(color);
-        }
-        Ok(())
+        w.write_data_size_prefixed(|w| {
+            w.write_u16_count(count)?;
+            for _ in 0..count {
+                w.write_color(color);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -93,21 +84,17 @@ impl UpdateZoneLeds {
         colors: &[Color],
         w: &mut ByteWriter,
     ) -> Result<(), ProtocolError> {
-        let zone_idx =
-            u32::try_from(zone_idx).map_err(|_| ProtocolError::InvalidZoneIndex(zone_idx))?;
-        let n = colors.len();
-        // Validate before writing — wire order is data_size, zone_idx,
-        // num_colors, colors.
-        u16::try_from(n).map_err(|_| ProtocolError::TooManyItems {
-            count: n,
-            max: u16::MAX as u32,
-        })?;
-        let data_size = 4 + 4 + 2 + 4 * n;
-        w.write_u32(data_size as u32);
-        w.write_u32(zone_idx);
-        w.write_u16(n as u16);
-        w.write_colors(colors);
-        Ok(())
+        // Wire order: data_size (back-filled), zone_idx, num_colors,
+        // colors. Validation errors inside the closure truncate the
+        // writer back, so nothing half-written survives.
+        w.write_data_size_prefixed(|w| {
+            let zone_idx =
+                u32::try_from(zone_idx).map_err(|_| ProtocolError::InvalidZoneIndex(zone_idx))?;
+            w.write_u32(zone_idx);
+            w.write_u16_count(colors.len())?;
+            w.write_colors(colors);
+            Ok(())
+        })
     }
 }
 

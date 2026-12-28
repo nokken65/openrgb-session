@@ -136,51 +136,45 @@ impl ControllerData {
 
     /// Serialize the full `RequestControllerData` payload (prepends `data_size`).
     pub fn serialize(&self, w: &mut ByteWriter) -> Result<(), ProtocolError> {
-        // Build device_data separately so we can prepend its size.
-        let mut dw = ByteWriter::new();
-        dw.write_i32(self.device_type);
-        dw.write_string(&self.name)?;
-        dw.write_string(&self.vendor)?;
-        dw.write_string(&self.description)?;
-        dw.write_string(&self.version)?;
-        dw.write_string(&self.serial)?;
-        dw.write_string(&self.location)?;
+        // Full payload: [data_size] + [device_data]; data_size includes
+        // itself and is back-filled by the helper (audit v3 §5.1).
+        w.write_data_size_prefixed(|w| {
+            w.write_i32(self.device_type);
+            w.write_string(&self.name)?;
+            w.write_string(&self.vendor)?;
+            w.write_string(&self.description)?;
+            w.write_string(&self.version)?;
+            w.write_string(&self.serial)?;
+            w.write_string(&self.location)?;
 
-        dw.write_u16_count(self.modes.len())?;
-        dw.write_i32(self.active_mode);
-        for m in &self.modes {
-            m.serialize(&mut dw)?;
-        }
+            w.write_u16_count(self.modes.len())?;
+            w.write_i32(self.active_mode);
+            for m in &self.modes {
+                m.serialize(w)?;
+            }
 
-        dw.write_u16_count(self.zones.len())?;
-        for z in &self.zones {
-            z.serialize(&mut dw)?;
-        }
+            w.write_u16_count(self.zones.len())?;
+            for z in &self.zones {
+                z.serialize(w)?;
+            }
 
-        dw.write_u16_count(self.leds.len())?;
-        for l in &self.leds {
-            l.serialize(&mut dw)?;
-        }
+            w.write_u16_count(self.leds.len())?;
+            for l in &self.leds {
+                l.serialize(w)?;
+            }
 
-        dw.write_u16_count(self.colors.len())?;
-        dw.write_colors(&self.colors);
+            w.write_u16_count(self.colors.len())?;
+            w.write_colors(&self.colors);
 
-        dw.write_u16_count(self.led_display_names.len())?;
-        for n in &self.led_display_names {
-            dw.write_string(n)?;
-        }
-        dw.write_u32(self.flags);
+            w.write_u16_count(self.led_display_names.len())?;
+            for n in &self.led_display_names {
+                w.write_string(n)?;
+            }
+            w.write_u32(self.flags);
 
-        dw.write_string(&self.display_name)?;
-        dw.write_string_u32(&self.configuration)?;
-
-        let device_bytes = dw.into_bytes();
-
-        // Full payload: [data_size] + [device_data]. data_size includes itself.
-        let data_size = 4 + device_bytes.len() as u32;
-        w.write_u32(data_size);
-        w.write_bytes(&device_bytes);
-        Ok(())
+            w.write_string(&self.display_name)?;
+            w.write_string_u32(&self.configuration)
+        })
     }
 
     /// Find a mode by exact name.

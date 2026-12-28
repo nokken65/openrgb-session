@@ -150,6 +150,39 @@ impl ByteWriter {
         Ok(())
     }
 
+    /// Write a `u32 data_size` (which **includes the size field itself**)
+    /// followed by the payload produced by `body`.
+    ///
+    /// `body` writes everything that follows the size field — including
+    /// any intermediate fields (e.g. `mode_idx` in `UpdateMode`) — and
+    /// the size is back-filled afterwards. This removes the hand-computed
+    /// `data_size = 4 + ... + len` arithmetic that a whole class of bugs
+    /// came from when a field was added but the size was not updated
+    /// (audit v3 §5.1).
+    ///
+    /// Error-atomic: if `body` fails, the writer is truncated back to its
+    /// pre-call state (no corrupt placeholder prefix left behind) and the
+    /// error is returned. A body larger than `u32::MAX` bytes fails with
+    /// [`ProtocolError::TooManyItems`] instead of truncating the size.
+    pub fn write_data_size_prefixed<F>(&mut self, body: F) -> Result<(), ProtocolError>
+    where
+        F: FnOnce(&mut ByteWriter) -> Result<(), ProtocolError>,
+    {
+        let size_pos = self.buf.len();
+        self.write_u32(0); // placeholder, back-filled below
+        if let Err(e) = body(self) {
+            self.buf.truncate(size_pos);
+            return Err(e);
+        }
+        let size = self.buf.len() - size_pos;
+        let size = u32::try_from(size).map_err(|_| ProtocolError::TooManyItems {
+            count: size,
+            max: u32::MAX,
+        })?;
+        self.buf[size_pos..size_pos + 4].copy_from_slice(&size.to_le_bytes());
+        Ok(())
+    }
+
     /// Write a single color packed as `u32 = 0x00BBGGRR` (OpenRGB RGBColor format).
     pub fn write_u32_color(&mut self, c: Color) {
         self.write_u32(c.to_u32());
@@ -186,6 +219,54 @@ impl ByteWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// §5.1: the size is back-filled and includes the size field itself.
+    #[test]
+    fn write_data_size_prefixed_backfills() {
+        let mut w = ByteWriter::new();
+        w.write_data_size_prefixed(|w| {
+            w.write_u32(0xAABBCCDD);
+            w.write_u16(0x1122);
+            Ok(())
+        })
+        .unwrap();
+        // body = 4 + 2 = 6 bytes; data_size includes its own 4 bytes → 10.
+        let mut expected = vec![0x0A, 0x00, 0x00, 0x00];
+        expected.extend_from_slice(&0xAABBCCDDu32.to_le_bytes());
+        expected.extend_from_slice(&0x1122u16.to_le_bytes());
+        assert_eq!(w.into_bytes(), expected);
+    }
+
+    /// §5.1: a failing body leaves the writer exactly as it was — no
+    /// corrupt placeholder prefix.
+    #[test]
+    fn write_data_size_prefixed_error_is_atomic() {
+        let mut w = ByteWriter::new();
+        w.write_u8(0x42);
+        let err = w
+            .write_data_size_prefixed(|w| {
+                w.write_u32(1);
+                Err(ProtocolError::StringContainsNul)
+            })
+            .unwrap_err();
+        assert!(matches!(err, ProtocolError::StringContainsNul));
+        assert_eq!(w.len(), 1, "writer must be truncated back");
+        assert_eq!(w.into_bytes(), vec![0x42]);
+    }
+
+    /// §5.1: the prefix composes — existing content stays before it.
+    #[test]
+    fn write_data_size_prefixed_offsets() {
+        let mut w = ByteWriter::new();
+        w.write_u16(0x0102);
+        w.write_data_size_prefixed(|w| {
+            w.write_u8(0xFF);
+            Ok(())
+        })
+        .unwrap();
+        // size field at offset 2 counts from there: 4 (self) + 1 = 5.
+        assert_eq!(w.into_bytes(), [0x02, 0x01, 0x05, 0x00, 0x00, 0x00, 0xFF]);
+    }
 
     #[test]
     fn write_primitives_layout() {
