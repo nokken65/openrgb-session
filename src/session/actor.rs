@@ -34,7 +34,7 @@
 //! queued reply and the actor reconnects (audit A1). LED frames coalesce
 //! latest-wins per device; control frames are FIFO and never dropped.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,12 +44,14 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::consts::client_flag;
 use crate::events::{parse_event, AckStatus, Event};
 use crate::fingerprint::{DeviceChanges, DeviceFingerprint};
 use crate::protocol::packets::ControllerData;
 use crate::protocol::{
     write_packet_vectored, ByteReader, ByteWriter, ControllerList, DeviceId, Header, PacketId,
 };
+use crate::session::addr::Addr;
 use crate::session::errors::{Error, Op, SessionFault, ValidationError};
 use crate::session::framing::{self, Framer};
 use crate::session::handshake;
@@ -69,10 +71,22 @@ const BACKOFF_MAX: Duration = Duration::from_secs(8);
 /// Configuration for a session.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
-    /// Server address (re-resolved on every reconnect).
-    pub addr: String,
+    /// Server address (audit A9: accepts `&str`, `String` or
+    /// [`std::net::SocketAddr`] via `Into`). Re-resolved on every
+    /// (re)connect, so DNS changes are picked up without rebuilding the
+    /// config.
+    pub addr: Addr,
     /// Client name shown in the OpenRGB UI.
     pub client_name: String,
+    /// Client capability flags sent in `SetClientFlags` during the
+    /// handshake (audit A9). Defaults to
+    /// [`client_flag::DEFAULT`](crate::consts::client_flag::DEFAULT):
+    /// every supported API + `REQUEST_LOCAL_CLIENT`. Narrowing the
+    /// set disables the corresponding server APIs; clearing
+    /// `REQUEST_LOCAL_CLIENT` makes OpenRGB never grant `LOCAL_CLIENT`,
+    /// so profile/settings writes fail fast with
+    /// [`ValidationError::NotLocalClient`](crate::session::ValidationError::NotLocalClient).
+    pub client_flags: u32,
     /// Deadline for the TCP connect attempt (audit C7: a server that
     /// accepts but never answers must not hang the actor forever).
     pub connect_timeout: Duration,
@@ -101,8 +115,9 @@ pub struct SessionConfig {
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
-            addr: "127.0.0.1:6742".to_string(),
+            addr: Addr::new("127.0.0.1:6742"),
             client_name: "openrgb-v6".to_string(),
+            client_flags: client_flag::DEFAULT,
             connect_timeout: Duration::from_secs(5),
             handshake_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(5),
@@ -380,7 +395,10 @@ struct Actor {
     control_queue: VecDeque<PendingFrame>,
 
     ids: Vec<DeviceId>,
-    cache: HashMap<DeviceId, Arc<ControllerData>>,
+    /// Device descriptors — a `BTreeMap` mirroring
+    /// [`Snapshot::controllers`](crate::Snapshot) so the published
+    /// snapshot iterates in `DeviceId` order (audit A10).
+    cache: BTreeMap<DeviceId, Arc<ControllerData>>,
     /// Fingerprint → IDs. Collisions (identical serials from bad firmware)
     /// keep both entries — dropping one would silently lose a device.
     fingerprints: HashMap<DeviceFingerprint, Vec<DeviceId>>,
@@ -450,7 +468,7 @@ impl Actor {
             led_frames: HashMap::new(),
             control_queue: VecDeque::new(),
             ids: Vec::new(),
-            cache: HashMap::new(),
+            cache: BTreeMap::new(),
             fingerprints: HashMap::new(),
             freshness: HashMap::new(),
             server_flags: 0,
@@ -567,6 +585,26 @@ impl Actor {
         framer.next_frame(read).await
     }
 
+    /// Enable TCP keepalive on a freshly connected stream (audit A9).
+    ///
+    /// tokio doesn't expose `SO_KEEPALIVE`, so the stream makes a short
+    /// round trip through `std::net::TcpStream` and socket2 (which
+    /// encapsulates the `setsockopt` call — no `unsafe` in this crate).
+    /// OS default probe timings apply; the timing knobs would need
+    /// socket2's `all` feature plus per-platform `cfg` mirrors, which
+    /// isn't worth the portability burden for a localhost-oriented SDK.
+    ///
+    /// Callers must set `TCP_NODELAY` *after* this: the round trip can
+    /// reset other socket options (the pre-actor client hit exactly
+    /// that — see commit `6885bee`).
+    fn enable_keepalive(stream: TcpStream) -> Result<TcpStream, Error> {
+        let std_stream = stream.into_std()?;
+        let socket = socket2::Socket::from(std_stream);
+        socket.set_keepalive(true)?;
+        let std_stream: std::net::TcpStream = socket.into();
+        Ok(TcpStream::from_std(std_stream)?)
+    }
+
     /// Connect, handshake, sync IDs, publish snapshot.
     async fn connect_and_sync(&mut self) -> Result<(), Error> {
         // Audit C7: every connect step is deadline-bounded — a server that
@@ -587,6 +625,9 @@ impl Actor {
                 })
             }
         };
+        // A9: keepalive first, NODELAY second — the std round-trip
+        // inside enable_keepalive can reset other socket options.
+        let stream = Self::enable_keepalive(stream)?;
         stream.set_nodelay(true)?;
         let (read, write) = stream.into_split();
         let mut read = read;
@@ -597,7 +638,12 @@ impl Actor {
 
         let (flags, skipped) = match tokio::time::timeout(
             self.cfg.handshake_timeout,
-            handshake::run_handshake(&mut read, &mut write, &self.cfg.client_name),
+            handshake::run_handshake(
+                &mut read,
+                &mut write,
+                &self.cfg.client_name,
+                self.cfg.client_flags,
+            ),
         )
         .await
         {
@@ -1707,6 +1753,31 @@ mod tests {
             .is_none());
     }
 
+    /// A9 regression: freshly connected streams carry SO_KEEPALIVE, and
+    /// TCP_NODELAY — set *after* the keepalive round trip (the round trip
+    /// can reset other socket options; the pre-actor client hit exactly
+    /// that, commit `6885bee`) — survives.
+    #[tokio::test]
+    async fn enable_keepalive_sets_so_keepalive() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Connect completes via the listener backlog; no accept needed —
+        // enable_keepalive performs no I/O on the peer.
+        let stream = TcpStream::connect(addr).await.unwrap();
+
+        let stream = Actor::enable_keepalive(stream).unwrap();
+        stream.set_nodelay(true).unwrap();
+
+        // Inspect through a duplicated fd (socket2 takes ownership).
+        let std_stream = stream.into_std().unwrap();
+        let dup = std_stream.try_clone().unwrap();
+        let sock = socket2::Socket::from(dup);
+        assert!(sock.keepalive().unwrap(), "SO_KEEPALIVE must be set");
+        assert!(sock.tcp_nodelay().unwrap(), "TCP_NODELAY must survive");
+    }
+
     // (The old `serialize_pending_rejects_oversized_led_frame` test is
     // gone with F2: oversize is now impossible by construction — the
     // inlet serializes through `UpdateLeds::serialize_colors`, which
@@ -1824,7 +1895,7 @@ mod tests {
         drop(listener); // port closed: connect is refused
 
         let cfg = SessionConfig {
-            addr: addr.to_string(),
+            addr: addr.into(),
             auto_reconnect: true, // old behaviour: retry forever in background
             ..Default::default()
         };
@@ -1861,7 +1932,7 @@ mod tests {
 
         fn cfg_for(server: &MockServer) -> SessionConfig {
             SessionConfig {
-                addr: server.addr().to_string(),
+                addr: server.addr().into(),
                 request_timeout: Duration::from_secs(2),
                 ..Default::default()
             }
@@ -2245,7 +2316,7 @@ mod tests {
             });
 
             let cfg = SessionConfig {
-                addr: addr.to_string(),
+                addr: addr.into(),
                 ..Default::default()
             };
             let _client = Client::connect_with(cfg).await.unwrap();
@@ -2262,7 +2333,7 @@ mod tests {
         async fn command_channel_is_bounded() {
             let server = MockServer::start().await.unwrap();
             let cfg = SessionConfig {
-                addr: server.addr().to_string(),
+                addr: server.addr().into(),
                 command_capacity: 1,
                 ..Default::default()
             };

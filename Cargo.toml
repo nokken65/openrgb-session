@@ -19,6 +19,9 @@ thiserror = "2"
 # `macros` is needed for `tokio::select!` in the session actor.
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "rt", "macros"] }
 log = "0.4"
+# A9: TCP keepalive on connected sockets — tokio doesn't expose
+# SO_KEEPALIVE, socket2 encapsulates the setsockopt (no unsafe).
+socket2 = "0.6"
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 
@@ -26,9 +29,6 @@ serde_json = { version = "1", optional = true }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
 proptest = "1"
 serde_json = "1"
-# D9: test-only — the write-deadline regression test needs a tiny send
-# buffer (std's setter is unstable). The library itself never uses it.
-socket2 = "0.6"
 
 [features]
 default = []

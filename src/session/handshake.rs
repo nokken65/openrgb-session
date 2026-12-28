@@ -13,7 +13,6 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
-use crate::consts::client_flag;
 use crate::error::ProtocolError;
 use crate::protocol::{write_packet_vectored, ByteReader, ByteWriter, DeviceId, Header, PacketId};
 use crate::session::errors::Error;
@@ -37,6 +36,7 @@ pub(crate) async fn run_handshake(
     read: &mut OwnedReadHalf,
     write: &mut OwnedWriteHalf,
     client_name: &str,
+    client_flags: u32,
 ) -> Result<(u32, Vec<(Header, Vec<u8>)>), Error> {
     // Frames skipped while waiting for the expected replies — replayed
     // by the actor after the handshake (audit A5).
@@ -74,14 +74,10 @@ pub(crate) async fn run_handshake(
     write_frame(write, PacketId::SetClientName, DeviceId(0), &payload).await?;
 
     // 3. Client flags + wait for SetServerFlags.
-    let flags = client_flag::SUPPORTS_RGBCONTROLLER
-        | client_flag::SUPPORTS_LOGMANAGER
-        | client_flag::SUPPORTS_PROFILEMANAGER
-        | client_flag::SUPPORTS_PLUGINMANAGER
-        | client_flag::SUPPORTS_SETTINGSMANAGER
-        | client_flag::REQUEST_LOCAL_CLIENT;
+    //    A9: the flag set comes from `SessionConfig::client_flags`
+    //    (default: `client_flag::DEFAULT`), not a hardcoded constant.
     let mut w = ByteWriter::new();
-    w.write_u32(flags);
+    w.write_u32(client_flags);
     let payload = w.into_bytes();
     write_frame(write, PacketId::SetClientFlags, DeviceId(0), &payload).await?;
 

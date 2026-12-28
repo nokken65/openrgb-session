@@ -325,6 +325,20 @@ pub mod client_flag {
     pub const SUPPORTS_SETTINGSMANAGER: u32 = 1 << 4;
     /// Ask the server to treat this client as local.
     pub const REQUEST_LOCAL_CLIENT: u32 = 1 << 16;
+
+    /// The flags this SDK client advertises by default (audit A9): every
+    /// `SUPPORTS_*` API it implements, plus `REQUEST_LOCAL_CLIENT`.
+    ///
+    /// `SessionConfig::client_flags` defaults to this. Clearing
+    /// `REQUEST_LOCAL_CLIENT` makes OpenRGB never grant
+    /// `LOCAL_CLIENT`, so profile/settings writes fail fast with
+    /// `ValidationError::NotLocalClient`.
+    pub const DEFAULT: u32 = SUPPORTS_RGBCONTROLLER
+        | SUPPORTS_LOGMANAGER
+        | SUPPORTS_PROFILEMANAGER
+        | SUPPORTS_PLUGINMANAGER
+        | SUPPORTS_SETTINGSMANAGER
+        | REQUEST_LOCAL_CLIENT;
 }
 
 /// Server flags (bitfield in `SetServerFlags` packet, ID 53).

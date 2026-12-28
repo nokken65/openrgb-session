@@ -35,7 +35,7 @@ use openrgb_rs_helper::Color;
 #[tokio::main]
 async fn main() -> Result<(), openrgb_rs_helper::session::Error> {
     let client = Client::connect_with(SessionConfig {
-        addr: "127.0.0.1:6742".to_string(),
+        addr: "127.0.0.1:6742".into(),
         ..Default::default()
     }).await?;
 
@@ -136,6 +136,11 @@ that sends commands via mpsc and receives replies via oneshot.
   the frame, so "not delivered" cannot be claimed — the actor reconnects
   instead of silently retrying (which could duplicate FLASH ops).
   High-FPS loops can queue frames with latest-wins coalescing per device.
+- **Keepalive on idle sessions.** Fresh connections enable TCP keepalive
+  (OS default probe timings), so a dead peer on an otherwise idle session
+  is eventually noticed even without traffic; auto-reconnect then takes
+  over. Client capability flags (including the local-client request) are
+  configurable via `SessionConfig::client_flags`.
 - **One in-flight request at a time.** The actor serializes requests, so
   concurrent requests cannot interleave. A request timeout invalidates the
   session (`SessionFault::RequestTimeout`) and triggers auto-reconnect.

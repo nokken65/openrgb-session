@@ -21,7 +21,7 @@ async fn main() -> Result<(), Error> {
 
     println!("Connecting to {addr}...");
     let client = Client::connect_with(SessionConfig {
-        addr,
+        addr: addr.into(),
         ..Default::default()
     })
     .await?;

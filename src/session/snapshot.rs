@@ -10,7 +10,7 @@
 //! - [`PendingWrite`](Freshness::PendingWrite) — write in flight, not yet confirmed
 //! - [`Stale`](Freshness::Stale) — needs re-fetch before layout-dependent ops
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::protocol::{ControllerData, DeviceId};
@@ -44,7 +44,13 @@ pub struct Snapshot {
     /// Controller data by device ID.
     ///
     /// Wrapped in `Arc` so cloning is O(1) even for large descriptors.
-    pub controllers: HashMap<DeviceId, Arc<ControllerData>>,
+    ///
+    /// A `BTreeMap` (audit A10): iteration is in ascending [`DeviceId`]
+    /// order regardless of insertion order, so snapshot scans, the
+    /// search helpers and any consumer that walks `controllers` get a
+    /// stable, reproducible result. On duplicate device names the
+    /// name-based searches return the *lowest* `DeviceId`.
+    pub controllers: BTreeMap<DeviceId, Arc<ControllerData>>,
 
     /// Freshness status per device.
     pub freshness: HashMap<DeviceId, Freshness>,
@@ -63,7 +69,7 @@ impl Snapshot {
     pub fn empty() -> Self {
         Self {
             ids: Arc::from([]),
-            controllers: HashMap::new(),
+            controllers: BTreeMap::new(),
             freshness: HashMap::new(),
             server_flags: 0,
             generation: 0,

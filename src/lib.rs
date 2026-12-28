@@ -38,7 +38,7 @@ pub use protocol::{
     UpdateZoneLeds, UpdateZoneMode, ZoneData, ZoneSegment, ZoneType,
 };
 pub use session::{
-    Client, FaultSnapshot, Freshness, LookupError, SessionConfig, SessionFault, Snapshot,
+    Addr, Client, FaultSnapshot, Freshness, LookupError, SessionConfig, SessionFault, Snapshot,
     StatsSnapshot, ValidationError,
 };
 

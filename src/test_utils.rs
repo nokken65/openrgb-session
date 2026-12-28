@@ -11,7 +11,7 @@
 //! let server = MockServer::start().await?;
 //! server.state().add_device(DeviceId(1), ControllerData::mock_simple("Keyboard", 10)).await;
 //!
-//! let cfg = SessionConfig { addr: server.addr().to_string(), ..Default::default() };
+//! let cfg = SessionConfig { addr: server.addr().into(), ..Default::default() };
 //! let client = Client::connect_with(cfg).await?;
 //! assert_eq!(client.device_ids().await.as_ref(), &[DeviceId(1)]);
 //!
@@ -217,6 +217,10 @@ struct MockStateInner {
     devices: Vec<(DeviceId, ControllerData)>,
     protocol_version: u32,
     server_flags: u32,
+    /// Capability flags the last connecting client sent in
+    /// `SetClientFlags` (audit A9 — lets tests assert what
+    /// `SessionConfig::client_flags` put on the wire).
+    client_flags: u32,
     received: Vec<(PacketId, DeviceId, usize)>,
 }
 
@@ -233,6 +237,7 @@ impl MockState {
                     | server_flag::SUPPORTS_SETTINGSMANAGER
                     | server_flag::SUPPORTS_DEVICE_INFO
                     | server_flag::LOCAL_CLIENT,
+                client_flags: 0,
                 received: Vec::new(),
             }),
         }
@@ -277,6 +282,13 @@ impl MockState {
     /// Set the flags reported in `SetServerFlags` response.
     pub async fn set_server_flags(&self, flags: u32) {
         self.inner.lock().await.server_flags = flags;
+    }
+
+    /// The capability flags the last connecting client sent in
+    /// `SetClientFlags` (audit A9). `0` until a client completes the
+    /// handshake.
+    pub async fn client_flags(&self) -> u32 {
+        self.inner.lock().await.client_flags
     }
 }
 
@@ -375,9 +387,9 @@ async fn read_packet(read: &mut OwnedReadHalf) -> Result<(Header, Vec<u8>), std:
 async fn handle_packet(
     state: &Arc<MockState>,
     header: &Header,
-    _payload: &[u8],
+    payload: &[u8],
 ) -> Option<(PacketId, DeviceId, Vec<u8>)> {
-    let inner = state.inner.lock().await;
+    let mut inner = state.inner.lock().await;
     match header.packet_id {
         PacketId::RequestProtocolVersion => {
             let mut w = ByteWriter::new();
@@ -389,6 +401,12 @@ async fn handle_packet(
             ))
         }
         PacketId::SetClientFlags => {
+            // A9: capture the client's capability flags so tests can
+            // assert what `SessionConfig::client_flags` put on the wire.
+            if payload.len() >= 4 {
+                inner.client_flags =
+                    u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            }
             let mut w = ByteWriter::new();
             w.write_u32(inner.server_flags);
             Some((PacketId::SetServerFlags, DeviceId(0), w.into_bytes()))
@@ -521,7 +539,7 @@ mod tests {
     /// Build a [`SessionConfig`] pointed at the mock server's address.
     fn cfg(server: &MockServer) -> SessionConfig {
         SessionConfig {
-            addr: server.addr().to_string(),
+            addr: server.addr().into(),
             ..Default::default()
         }
     }
@@ -530,7 +548,7 @@ mod tests {
     /// where we expect the connection to fail rather than hang).
     fn cfg_no_reconnect(server: &MockServer) -> SessionConfig {
         SessionConfig {
-            addr: server.addr().to_string(),
+            addr: server.addr().into(),
             request_timeout: Duration::from_millis(50),
             auto_reconnect: false,
             ..Default::default()
@@ -794,7 +812,7 @@ mod tests {
         });
 
         let cfg = SessionConfig {
-            addr: addr.to_string(),
+            addr: addr.into(),
             handshake_timeout: Duration::from_millis(100),
             ..Default::default()
         };
@@ -823,7 +841,7 @@ mod tests {
         drop(listener); // port closed: connect is refused
 
         let cfg = SessionConfig {
-            addr: addr.to_string(),
+            addr: addr.into(),
             ..Default::default()
         };
         let err = Client::connect_with(cfg).await.unwrap_err();
@@ -935,7 +953,7 @@ mod tests {
     async fn lagged_subscription_gets_marker() {
         let server = MockServer::start().await.unwrap();
         let cfg = SessionConfig {
-            addr: server.addr().to_string(),
+            addr: server.addr().into(),
             // One slot ⇒ any burst overflows immediately.
             event_capacity: 1,
             ..Default::default()
@@ -1077,6 +1095,37 @@ mod tests {
             .controller(DeviceId(7))
             .expect("refresh must fetch the new descriptor");
         assert_eq!(c.leds.len(), 4);
+
+        server.shutdown().await;
+    }
+
+    /// A9 regression: the handshake sends exactly the configured client
+    /// flags — MockServer captures them from `SetClientFlags`. The
+    /// default config carries [`client_flag::DEFAULT`](crate::consts::client_flag::DEFAULT).
+    #[tokio::test]
+    async fn client_flags_from_config_reach_server() {
+        let server = MockServer::start().await.unwrap();
+
+        // Default config: the documented default flag set.
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+        assert_eq!(
+            server.state().client_flags().await,
+            crate::consts::client_flag::DEFAULT
+        );
+        client.close().await.unwrap();
+
+        // Custom config: exactly what was configured — narrowing the
+        // set must reach the wire unchanged.
+        let cfg = SessionConfig {
+            client_flags: crate::consts::client_flag::SUPPORTS_RGBCONTROLLER,
+            ..cfg(&server)
+        };
+        let client = Client::connect_with(cfg).await.unwrap();
+        assert_eq!(
+            server.state().client_flags().await,
+            crate::consts::client_flag::SUPPORTS_RGBCONTROLLER
+        );
+        client.close().await.unwrap();
 
         server.shutdown().await;
     }

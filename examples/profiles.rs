@@ -16,7 +16,7 @@ async fn main() -> Result<(), Error> {
         .unwrap_or_else(|| "127.0.0.1:6742".to_string());
 
     let client = Client::connect_with(SessionConfig {
-        addr,
+        addr: addr.into(),
         ..Default::default()
     })
     .await?;

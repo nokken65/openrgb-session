@@ -43,6 +43,7 @@ pub mod snapshot;
 pub mod validation;
 
 mod actor;
+mod addr;
 mod framing;
 mod handle;
 mod handle_admin;
@@ -53,6 +54,7 @@ mod handle_search;
 mod handshake;
 
 pub use actor::{FaultSnapshot, FaultStats, SessionConfig, StatsSnapshot};
+pub use addr::Addr;
 pub use errors::{Error, Op, SessionFault, ValidationError};
 
 /// Type alias for backwards compatibility with old test code that imported

@@ -38,7 +38,7 @@ fn addr() -> String {
 
 async fn connect() -> Client {
     Client::connect_with(SessionConfig {
-        addr: addr(),
+        addr: addr().into(),
         ..Default::default()
     })
     .await

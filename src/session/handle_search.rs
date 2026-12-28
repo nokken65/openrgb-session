@@ -10,6 +10,12 @@
 //! round trips* (one in-flight request at a time is a deliberate design
 //! choice) — budget roughly `N × RTT` on a cold cache. Once the
 //! descriptors are cached, searches are pure snapshot scans with no I/O.
+//!
+//! **Determinism (audit A10):** the snapshot stores descriptors in a
+//! `BTreeMap` keyed by [`DeviceId`], so every scan runs in ascending
+//! ID order. When several devices share a name or serial, the
+//! single-result searches return the *lowest* `DeviceId` — stable
+//! across runs and independent of insertion order.
 
 use crate::protocol::DeviceId;
 use crate::session::errors::Error;
@@ -187,5 +193,53 @@ mod tests {
         snap.controllers.insert(DeviceId(3), std::sync::Arc::new(c));
         assert_eq!(search_by_name_contains(&snap, "g pr"), Some(DeviceId(3)));
         assert_eq!(search_by_name_contains(&snap, "zzz"), None);
+    }
+
+    /// A10 regression: `controllers` is a `BTreeMap`, so iteration order
+    /// follows `DeviceId` regardless of insertion order — every snapshot
+    /// scan (searches, fingerprint diffs, user code) is reproducible.
+    #[test]
+    fn controllers_iterate_in_device_id_order() {
+        let mut snap = Snapshot::empty();
+        // Deliberately insert out of order.
+        snap.controllers
+            .insert(DeviceId(9), std::sync::Arc::new(mock("A")));
+        snap.controllers
+            .insert(DeviceId(2), std::sync::Arc::new(mock("B")));
+        snap.controllers
+            .insert(DeviceId(7), std::sync::Arc::new(mock("C")));
+
+        let ids: Vec<DeviceId> = snap.controllers.keys().copied().collect();
+        assert_eq!(ids, vec![DeviceId(2), DeviceId(7), DeviceId(9)]);
+    }
+
+    /// A10 regression: with duplicate device names the name-based
+    /// searches resolve to the *lowest* `DeviceId` (BTreeMap iteration
+    /// order) instead of whichever entry the hash map happened to hit
+    /// first — the result no longer depends on insertion order.
+    #[test]
+    fn duplicate_names_resolve_to_lowest_device_id() {
+        let mut snap = Snapshot::empty();
+        snap.controllers
+            .insert(DeviceId(5), std::sync::Arc::new(mock("Twin")));
+        snap.controllers
+            .insert(DeviceId(2), std::sync::Arc::new(mock("Twin")));
+        snap.controllers
+            .insert(DeviceId(8), std::sync::Arc::new(mock("Twin")));
+
+        assert_eq!(search_by_name(&snap, "Twin"), Some(DeviceId(2)));
+        assert_eq!(search_by_name_contains(&snap, "twin"), Some(DeviceId(2)));
+        // Re-inserting in the opposite order must not change the answer.
+        let mut snap2 = Snapshot::empty();
+        snap2
+            .controllers
+            .insert(DeviceId(8), std::sync::Arc::new(mock("Twin")));
+        snap2
+            .controllers
+            .insert(DeviceId(2), std::sync::Arc::new(mock("Twin")));
+        snap2
+            .controllers
+            .insert(DeviceId(5), std::sync::Arc::new(mock("Twin")));
+        assert_eq!(search_by_name(&snap2, "Twin"), Some(DeviceId(2)));
     }
 }
