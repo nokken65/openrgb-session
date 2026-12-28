@@ -30,8 +30,10 @@
 //!    so the (packet_id, device_id) ambiguity between concurrent requests
 //!    cannot arise; a request timeout invalidates the session
 //!    ([`SessionFault::RequestTimeout`]) and the actor reconnects.
-//! 6. **Resumable writes** — the outbound buffer keeps its offset across
-//!    write deadlines; only real I/O errors kill the session.
+//! 6. **Bounded write deadlines** — a fired write deadline is a session
+//!    fault ([`SessionFault::WriteTimeout`]): the kernel may have taken
+//!    part of the frame, so "not delivered" cannot be claimed and
+//!    silently retrying would duplicate side effects.
 
 pub mod errors;
 pub mod snapshot;

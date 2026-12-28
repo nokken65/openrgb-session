@@ -61,7 +61,8 @@ impl Client {
             device,
             colors: colors.to_vec(),
             reply: tx,
-        })?;
+        })
+        .await?;
         rx.await.map_err(actor_gone)?
     }
 

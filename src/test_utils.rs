@@ -861,6 +861,55 @@ mod tests {
         server.shutdown().await;
     }
 
+    /// A6 regression: the resync diff is collision-safe — two devices
+    /// sharing a fingerprint (identical serials from bad firmware) must
+    /// not produce phantom `id_changed` entries (the old fp→id collapse
+    /// reported the same fingerprint twice) and `unchanged` must not
+    /// duplicate rows.
+    #[tokio::test]
+    async fn resync_diff_is_collision_safe() {
+        let server = MockServer::start().await.unwrap();
+        // Same name/type, empty serials → one shared fingerprint.
+        server
+            .state()
+            .set_devices(vec![
+                (DeviceId(1), ControllerData::mock_simple("KB", 2)),
+                (DeviceId(2), ControllerData::mock_simple("KB", 2)),
+            ])
+            .await;
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+
+        // Server-side id change for both devices.
+        server
+            .state()
+            .set_devices(vec![
+                (DeviceId(5), ControllerData::mock_simple("KB", 2)),
+                (DeviceId(6), ControllerData::mock_simple("KB", 2)),
+            ])
+            .await;
+        let changes = client.resync().await.unwrap();
+
+        assert!(changes.added.is_empty(), "got {:?}", changes.added);
+        assert!(changes.removed.is_empty(), "got {:?}", changes.removed);
+        assert!(
+            changes.id_changed.is_empty(),
+            "colliding fingerprints must not produce id_changed entries, got {:?}",
+            changes.id_changed
+        );
+        assert_eq!(
+            changes.unchanged.len(),
+            1,
+            "one fingerprint, two devices: {:?}",
+            changes.unchanged
+        );
+        assert_eq!(
+            changes.unchanged[0],
+            ControllerData::mock_simple("KB", 2).fingerprint()
+        );
+
+        server.shutdown().await;
+    }
+
     /// C6 regression: connect downloads every descriptor, so the snapshot
     /// is immediately usable — `set_leds` (count from the post-ensure
     /// snapshot) and `set_custom_mode` (no geometry needed) work right

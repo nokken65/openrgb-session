@@ -29,13 +29,21 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Run the full handshake over a freshly connected socket pair.
 ///
-/// Returns the server's capability flags on success. Any failure returns
-/// an [`Error`] — the caller drops the socket and retries with backoff.
+/// Returns the server's capability flags **and** every frame that was
+/// not the expected reply along the way (server pushes that arrived
+/// mid-negotiation, e.g. `SetServerName`). The caller replays them
+/// through the normal event path so no packet is ever lost (audit A5).
+/// Any failure returns an [`Error`] — the caller drops the socket and
+/// retries with backoff.
 pub(crate) async fn run_handshake(
     read: &mut OwnedReadHalf,
     write: &mut OwnedWriteHalf,
     client_name: &str,
-) -> Result<u32, Error> {
+) -> Result<(u32, Vec<(Header, Vec<u8>)>), Error> {
+    // Frames skipped while waiting for the expected replies — replayed
+    // by the actor after the handshake (audit A5).
+    let mut skipped: Vec<(Header, Vec<u8>)> = Vec::new();
+
     // 1. Protocol negotiation.
     let mut w = ByteWriter::new();
     w.write_u32(PROTOCOL_VERSION);
@@ -46,6 +54,7 @@ pub(crate) async fn run_handshake(
         PacketId::RequestProtocolVersion,
         DeviceId(0),
         &payload,
+        &mut skipped,
     )
     .await?;
     if reply.len() != 4 {
@@ -78,7 +87,8 @@ pub(crate) async fn run_handshake(
     let payload = w.into_bytes();
     write_frame(write, PacketId::SetClientFlags, DeviceId(0), &payload).await?;
 
-    wait_for_server_flags(read).await
+    let flags = wait_for_server_flags(read, &mut skipped).await?;
+    Ok((flags, skipped))
 }
 
 /// Write one full frame (header + payload) to the socket.
@@ -109,15 +119,16 @@ pub(crate) async fn write_frame(
 ///
 /// Handshake-only: the actor's steady-state request path lives in the
 /// actor loop itself (single in-flight slot). Frames that are *not* the
-/// expected reply (server pushes during negotiation) are skipped — the
-/// actor replays nothing, but their semantics are re-derived after the
-/// handshake via `refresh_device_ids`.
+/// expected reply (server pushes during negotiation) are collected into
+/// `skipped` — the actor replays them through `handle_frame` after the
+/// handshake so nothing is lost (audit A5).
 pub(crate) async fn request_raw(
     read: &mut OwnedReadHalf,
     write: &mut OwnedWriteHalf,
     packet: PacketId,
     device: DeviceId,
     payload: &[u8],
+    skipped: &mut Vec<(Header, Vec<u8>)>,
 ) -> Result<Vec<u8>, Error> {
     write_frame(write, packet, device, payload).await?;
     loop {
@@ -125,18 +136,17 @@ pub(crate) async fn request_raw(
         if header.packet_id == packet && header.device_id == device {
             return Ok(body);
         }
-        // Not the reply we're waiting for (a push packet). Surface it as
-        // an event later; for the handshake we only need the version.
-        log::debug!(
-            "handshake: skipping non-reply packet {:?} for device {:?}",
-            header.packet_id,
-            header.device_id
-        );
+        // Not the reply we're waiting for (a push packet) — keep it for
+        // the actor to replay after the handshake (audit A5).
+        skipped.push((header, body));
     }
 }
 
 /// Wait for the server's `SetServerFlags` event within the handshake budget.
-async fn wait_for_server_flags(read: &mut OwnedReadHalf) -> Result<u32, Error> {
+async fn wait_for_server_flags(
+    read: &mut OwnedReadHalf,
+    skipped: &mut Vec<(Header, Vec<u8>)>,
+) -> Result<u32, Error> {
     let deadline = tokio::time::sleep(HANDSHAKE_TIMEOUT);
     tokio::pin!(deadline);
     loop {
@@ -152,8 +162,9 @@ async fn wait_for_server_flags(read: &mut OwnedReadHalf) -> Result<u32, Error> {
                     }
                     return Ok(ByteReader::new(&body).read_u32()?);
                 }
-                // Other packets during handshake: ignore (the actor will
-                // re-sync state after the handshake completes).
+                // Other packets during handshake: keep them for the
+                // actor to replay after the handshake completes (A5).
+                skipped.push((header, body));
             }
             _ = &mut deadline => {
                 return Err(Error::Timeout {

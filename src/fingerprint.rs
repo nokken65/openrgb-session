@@ -150,12 +150,20 @@ pub struct DeviceChanges {
     pub removed: Vec<DeviceFingerprint>,
 
     /// Fingerprints of devices whose `DeviceId` changed (same physical
-    /// device, new handle — typical after `rescan_devices`).
+    /// device, new handle — typical after `rescan_devices`). Only
+    /// unambiguous cases are reported: a fingerprint shared by several
+    /// devices (identical serials from bad firmware) makes per-device id
+    /// changes ambiguous, so it stays in [`unchanged`](Self::unchanged)
+    /// instead (audit A6).
     pub id_changed: Vec<(DeviceFingerprint, DeviceId, DeviceId)>,
 
-    /// Fingerprints of devices that were present before and after with
-    /// the same `DeviceId`. Their `ControllerData` may still have
-    /// changed — re-read from cache if you need the latest.
+    /// Fingerprints that were present before and after the resync, minus
+    /// those reported in [`id_changed`](Self::id_changed). For most
+    /// devices this means "same `DeviceId`"; their `ControllerData` may
+    /// still have changed — re-read from cache if you need the latest.
+    /// A colliding fingerprint (several devices sharing it) whose id set
+    /// changed also lands here: the device physically survived, but its
+    /// identity mapping is ambiguous.
     pub unchanged: Vec<DeviceFingerprint>,
 }
 

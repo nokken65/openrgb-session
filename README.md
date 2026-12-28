@@ -129,9 +129,11 @@ that sends commands via mpsc and receives replies via oneshot.
   [`validation::validate`](src/session/validation.rs) against the cached
   geometry before serialization. Wrong color counts, out-of-range zone/mode
   indices are caught before any bytes hit the wire.
-- **Resumable writes.** The outbound buffer keeps its offset across write
-  deadlines; only real I/O errors kill the session. High-FPS loops can queue
-  frames with latest-wins coalescing per device.
+- **Bounded writes, honest errors.** A fired write deadline is a session
+  fault (`SessionFault::WriteTimeout`): the kernel may have taken part of
+  the frame, so "not delivered" cannot be claimed — the actor reconnects
+  instead of silently retrying (which could duplicate FLASH ops).
+  High-FPS loops can queue frames with latest-wins coalescing per device.
 - **One in-flight request at a time.** The actor serializes requests, so
   concurrent requests cannot interleave. A request timeout invalidates the
   session (`SessionFault::RequestTimeout`) and triggers auto-reconnect.
@@ -170,9 +172,10 @@ that sends commands via mpsc and receives replies via oneshot.
 - **Auto-reconnect with backoff.** On connection loss, the actor retries with
   exponential backoff (configurable via `SessionConfig::auto_reconnect`).
   The `generation` counter increments on every reconnect.
-- **Resumable writes.** The outbound buffer keeps its offset across write
-  deadlines; only real I/O errors kill the session. Write deadlines return
-  `Error::Timeout` but the session stays healthy.
+- **Bounded write deadlines.** A fired write deadline is a session fault
+  (`SessionFault::WriteTimeout`) and triggers auto-reconnect: the kernel
+  may have taken part of the frame, so the session cannot honestly claim
+  "not delivered" (audit A1).
 - **Event overflow.** The broadcast channel is bounded (`event_capacity`,
   default 1024); on overflow the oldest events are dropped and
   `next_event()` resolves with an `Event::Lagged { count }` marker

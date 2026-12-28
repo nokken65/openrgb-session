@@ -27,11 +27,12 @@
 //!
 //! # Write model
 //!
-//! Writes are resumable: the actor keeps `out_buf`/`out_off` and a write
-//! deadline that, when it fires, *preserves the offset* — the next drain
-//! continues the same frame (invariant I3). Only real I/O errors are
-//! session faults. LED frames coalesce latest-wins per device; control
-//! frames are FIFO and never dropped.
+//! Writes are deadline-bounded: a fired write deadline is a
+//! [`SessionFault::WriteTimeout`] — the kernel may have accepted part of
+//! the frame, so delivered bytes cannot be un-sent and silently retrying
+//! them would duplicate side effects (FLASH ops). The fault fails every
+//! queued reply and the actor reconnects (audit A1). LED frames coalesce
+//! latest-wins per device; control frames are FIFO and never dropped.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,7 +42,7 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::events::{parse_event, AckStatus, Event};
 use crate::fingerprint::{DeviceChanges, DeviceFingerprint};
@@ -57,6 +58,9 @@ use crate::session::validation::{validate, Target};
 
 /// Default event broadcast capacity.
 const DEFAULT_EVENT_CAPACITY: usize = 1024;
+
+/// Default command-channel capacity (audit A8).
+const DEFAULT_COMMAND_CAPACITY: usize = 256;
 
 /// Reconnect backoff bounds.
 const BACKOFF_MIN: Duration = Duration::from_millis(250);
@@ -77,11 +81,19 @@ pub struct SessionConfig {
     pub handshake_timeout: Duration,
     /// Per-request reply deadline.
     pub request_timeout: Duration,
-    /// Per-drain write deadline; expiry preserves the offset (session stays
-    /// healthy) — see the module docs.
+    /// Per-drain write deadline. Expiry is a *session fault*
+    /// ([`SessionFault::WriteTimeout`](crate::session::SessionFault::WriteTimeout)):
+    /// the kernel may have taken part of the frame, so "not delivered"
+    /// cannot be claimed and silently retrying would duplicate side
+    /// effects (audit A1).
     pub write_timeout: Duration,
     /// Broadcast capacity for event notifications.
     pub event_capacity: usize,
+    /// Command-channel capacity (audit A8). The channel is bounded: a
+    /// slow or busy actor applies backpressure to senders instead of
+    /// accumulating commands without limit. LED frames still coalesce
+    /// latest-wins inside the actor.
+    pub command_capacity: usize,
     /// Automatically reconnect after a session fault.
     pub auto_reconnect: bool,
 }
@@ -96,6 +108,7 @@ impl Default for SessionConfig {
             request_timeout: Duration::from_secs(5),
             write_timeout: Duration::from_secs(5),
             event_capacity: DEFAULT_EVENT_CAPACITY,
+            command_capacity: DEFAULT_COMMAND_CAPACITY,
             auto_reconnect: true,
         }
     }
@@ -193,7 +206,13 @@ pub enum Command {
 /// The sender lives in [`Client`](crate::session::Client) itself.
 pub struct SessionShared {
     /// Published snapshot (COW: the actor swaps the `Arc`, readers clone).
-    pub snapshot: RwLock<Arc<Snapshot>>,
+    ///
+    /// `std::sync::RwLock` (audit A7): the critical sections are an Arc
+    /// clone / swap — nanoseconds — so a blocking lock is cheaper than
+    /// the old try-write-and-spin, and publication can never be silently
+    /// skipped (the old code dropped the update after 64 failed spins
+    /// and the snapshot lagged behind).
+    pub snapshot: std::sync::RwLock<Arc<Snapshot>>,
     /// Best-effort event notifications (semantics already applied by the actor).
     pub events: broadcast::Sender<Event>,
     /// Persistent subscription backing `Client::next_event`: created at
@@ -215,7 +234,7 @@ pub struct Stats {
     pub reconnects: AtomicU64,
     /// Session faults, keyed by variant (see [`fault_index`]).
     pub faults: [AtomicU64; 8],
-    /// Write deadlines that expired (offset preserved; session healthy).
+    /// Write deadlines that expired (session fault; audit A1).
     pub write_timeouts: AtomicU64,
     /// LED frames replaced by a newer one before being sent.
     pub frames_coalesced: AtomicU64,
@@ -235,6 +254,7 @@ fn fault_index(f: &SessionFault) -> usize {
         SessionFault::ReadIo(_) => 4,
         SessionFault::RequestTimeout(_) => 5,
         SessionFault::Shutdown => 6,
+        SessionFault::WriteTimeout(_) => 7,
     }
 }
 
@@ -343,14 +363,18 @@ pub fn spawn(
     cfg: SessionConfig,
 ) -> (
     Arc<SessionShared>,
-    mpsc::UnboundedSender<Command>,
+    mpsc::Sender<Command>,
     oneshot::Receiver<Result<(), Error>>,
 ) {
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    // A8: bounded command channel — a slow or busy actor applies
+    // backpressure to senders instead of accumulating commands without
+    // limit (the old unbounded channel let a 60 FPS × N-device loop
+    // pile up thousands of commands during a 5s inline request).
+    let (cmd_tx, cmd_rx) = mpsc::channel(cfg.command_capacity.max(1));
     let (first_tx, first_rx) = oneshot::channel();
     let (events, first_events_rx) = broadcast::channel(cfg.event_capacity.max(1));
     let shared = Arc::new(SessionShared {
-        snapshot: RwLock::new(Arc::new(Snapshot::empty())),
+        snapshot: std::sync::RwLock::new(Arc::new(Snapshot::empty())),
         events,
         events_rx: tokio::sync::Mutex::new(first_events_rx),
         dead: AtomicBool::new(false),
@@ -400,7 +424,7 @@ impl Actor {
     /// reconnect or a fault can never be overwritten by stale locals. The
     /// `select!` yields an owned [`Tick`] because the frame future borrows
     /// `self`; all state mutation happens after it resolves.
-    async fn run(&mut self, mut cmd_rx: mpsc::UnboundedReceiver<Command>) {
+    async fn run(&mut self, mut cmd_rx: mpsc::Receiver<Command>) {
         loop {
             // ── Phase 1: ensure a live session ────────────────────────────
             if self.read.is_none() || self.write.is_none() {
@@ -413,6 +437,11 @@ impl Actor {
                                 let _ = tx.send(Ok(()));
                             }
                         }
+                        // Flush frames queued during connect (A5: the
+                        // replayed handshake pushes may have queued
+                        // auto-ACKs — they must not wait for the next
+                        // select! tick).
+                        self.drain_outbound().await;
                     }
                     Err(e) => {
                         if is_first {
@@ -524,7 +553,7 @@ impl Actor {
         // New socket ⇒ new stream: any partial frame state is stale (C1).
         self.framer.reset();
 
-        let flags = match tokio::time::timeout(
+        let (flags, skipped) = match tokio::time::timeout(
             self.cfg.handshake_timeout,
             handshake::run_handshake(&mut read, &mut write, &self.cfg.client_name),
         )
@@ -550,6 +579,21 @@ impl Actor {
         self.cache.clear();
         self.freshness.clear();
         self.reset_outbound();
+
+        // A5: frames the handshake had to skip (server pushes that
+        // arrived mid-negotiation — SetServerName, a device-list update,
+        // even a ProfileAboutToLoad awaiting our auto-ACK) are replayed
+        // through the normal event path instead of being dropped forever.
+        // Queued auto-ACKs flush with the regular drain.
+        for (header, body) in skipped {
+            if let Some(ack) = self.handle_frame(header, body) {
+                let (tx, _rx) = oneshot::channel();
+                self.control_queue.push_back(PendingFrame {
+                    bytes: ack,
+                    reply: tx,
+                });
+            }
+        }
 
         self.refresh_ids_internal().await?;
 
@@ -599,6 +643,10 @@ impl Actor {
         };
         log::warn!("session fault: {fault}");
         self.shared.stats.faults[fault_index(&fault)].fetch_add(1, Ordering::Relaxed);
+        // Fail everything already dequeued into `out_buf` *with the
+        // fault* — dropping those senders would leave their callers
+        // waiting on a dead oneshot (audit A1 cleanup).
+        self.fail_outbound(Error::Session(fault.clone_fault()));
         self.reset_outbound();
         self.read = None;
         self.write = None;
@@ -935,8 +983,10 @@ impl Actor {
 
         match parse_event(header.packet_id, header.device_id, &payload) {
             Some(Ok(event)) => {
-                self.apply_event(&event);
-                self.publish_snapshot();
+                // A7: publish only when the event actually changed state.
+                if self.apply_event(&event) {
+                    self.publish_snapshot();
+                }
                 // Best-effort notification (semantics already applied).
                 let _ = self.shared.events.send(event);
             }
@@ -956,9 +1006,13 @@ impl Actor {
 
     /// Serialize queued frames into `out_buf` and write with a deadline.
     ///
-    /// # Resumability (invariant I3)
-    /// A fired deadline keeps `out_off` — the next call continues the same
-    /// frame. Only real I/O errors are session faults.
+    /// # Write deadlines (audit A1)
+    /// A fired deadline is a *session fault*
+    /// ([`SessionFault::WriteTimeout`](crate::session::SessionFault::WriteTimeout)):
+    /// the kernel may have accepted part of the frame, so the bytes cannot
+    /// be un-sent and silently retrying them would duplicate side effects
+    /// (FLASH ops). The fault fails every queued reply and the actor
+    /// reconnects.
     async fn drain_outbound(&mut self) {
         loop {
             // Serialize pending work into out_buf when exhausted.
@@ -1005,20 +1059,21 @@ impl Actor {
                     return;
                 }
                 Err(_) => {
-                    // Write deadline: offset preserved, session healthy.
-                    // The batch's replies get the timeout; the bytes stay
-                    // queued and the next drain continues from `out_off`.
+                    // A1: write deadline fired — the kernel may have taken
+                    // part of the frame, so the delivery question cannot
+                    // be answered in place. Fault the session: every
+                    // queued reply gets the fault, the socket is dropped
+                    // and the actor reconnects. The old behaviour (keep
+                    // `out_off`, retry behind the caller's back) broke
+                    // the "error means not delivered" contract and could
+                    // duplicate FLASH-mutating operations.
                     self.shared
                         .stats
                         .write_timeouts
                         .fetch_add(1, Ordering::Relaxed);
-                    let e = Error::Timeout {
-                        op: Op::Write,
-                        after: self.cfg.write_timeout,
-                    };
-                    for tx in self.out_replies.drain(..) {
-                        let _ = tx.send(Err(e.clone_err()));
-                    }
+                    self.on_fault(Error::Session(SessionFault::WriteTimeout(
+                        self.cfg.write_timeout,
+                    )));
                     return;
                 }
             }
@@ -1118,50 +1173,91 @@ impl Actor {
     }
 
     /// Resync: refresh IDs + re-fetch all descriptors; diff by fingerprint.
+    ///
+    /// A6: **all-or-nothing** — if the refresh or any descriptor fetch
+    /// fails, the previous state (ids, cache, fingerprints, freshness) is
+    /// restored and the error is returned; a partially resynced session
+    /// is never committed (the old code logged fetch errors and skipped,
+    /// so a live device whose fetch failed landed in `removed` and the
+    /// cache kept a partial state).
+    ///
+    /// The diff is built over fingerprint *sets*, not a collapsed
+    /// `fp → id` map: colliding fingerprints (identical serials from bad
+    /// firmware) can no longer produce phantom `added`/`id_changed`
+    /// entries or duplicate `unchanged` rows.
     async fn resync_internal(&mut self) -> Result<DeviceChanges, Error> {
-        let before_fps: HashMap<DeviceFingerprint, DeviceId> = self
-            .fingerprints
-            .iter()
-            .flat_map(|(fp, ids)| ids.iter().map(move |id| (fp.clone(), *id)))
-            .collect();
+        let before_ids = self.ids.clone();
+        let before_cache = self.cache.clone();
+        let before_fps = self.fingerprints.clone();
+        let before_freshness = self.freshness.clone();
 
-        self.refresh_ids_internal().await?;
+        if let Err(e) = self.resync_fetch_all().await {
+            log::warn!("resync failed, rolling back to the previous state: {e}");
+            self.ids = before_ids;
+            self.cache = before_cache;
+            self.fingerprints = before_fps;
+            self.freshness = before_freshness;
+            return Err(e);
+        }
 
-        let mut added: Vec<DeviceFingerprint> = Vec::new();
+        // Fingerprint → ids, built from the caches themselves (the
+        // `fingerprints` index can carry entries for devices that are
+        // gone; the cache is the truth). Sorted for determinism.
+        let mut before_map: HashMap<DeviceFingerprint, Vec<DeviceId>> = HashMap::new();
+        for (id, data) in &before_cache {
+            before_map.entry(data.fingerprint()).or_default().push(*id);
+        }
+        let mut after_map: HashMap<DeviceFingerprint, Vec<DeviceId>> = HashMap::new();
+        for (id, data) in &self.cache {
+            after_map.entry(data.fingerprint()).or_default().push(*id);
+        }
+        for ids in before_map.values_mut() {
+            ids.sort();
+        }
+        for ids in after_map.values_mut() {
+            ids.sort();
+        }
+
+        let before_set: HashSet<DeviceFingerprint> = before_map.keys().cloned().collect();
+        let after_set: HashSet<DeviceFingerprint> = after_map.keys().cloned().collect();
+
+        let mut added: Vec<DeviceFingerprint> =
+            after_set.difference(&before_set).cloned().collect();
+        added.sort();
+        let mut removed: Vec<DeviceFingerprint> =
+            before_set.difference(&after_set).cloned().collect();
+        removed.sort();
+
         let mut id_changed: Vec<(DeviceFingerprint, DeviceId, DeviceId)> = Vec::new();
-
-        let ids = self.ids.clone();
-        for id in ids {
-            match self.fetch_controller_data(id).await {
-                Ok(data) => {
-                    let fp = data.fingerprint();
-                    match before_fps.get(&fp) {
-                        Some(old) if *old != id => id_changed.push((fp, *old, id)),
-                        None => added.push(fp),
-                        _ => {}
-                    }
-                }
-                Err(e) => {
-                    log::warn!("resync: failed to fetch device {id:?}: {e}");
-                }
+        for fp in before_set.intersection(&after_set) {
+            let old = &before_map[fp];
+            let new = &after_map[fp];
+            if old == new {
+                continue;
+            }
+            if old.len() == 1 && new.len() == 1 {
+                id_changed.push((fp.clone(), old[0], new[0]));
+            } else {
+                // Colliding fingerprint: per-device id changes are
+                // ambiguous — the set-level diff (present before and
+                // after) is the honest answer, and the fingerprint
+                // stays in `unchanged`.
+                log::warn!(
+                    "resync: fingerprint collision ({fp}) changed ids {old:?} → {new:?}; \
+                     reporting as unchanged (identity ambiguous)"
+                );
             }
         }
+        id_changed.sort();
 
-        let after_fps: HashSet<DeviceFingerprint> =
-            self.cache.values().map(|c| c.fingerprint()).collect();
-        let mut removed: Vec<DeviceFingerprint> = Vec::new();
-        for (fp, _old_id) in before_fps {
-            if !after_fps.contains(&fp) {
-                removed.push(fp);
-            }
-        }
-
-        let unchanged: Vec<DeviceFingerprint> = self
-            .cache
-            .values()
-            .map(|c| c.fingerprint())
-            .filter(|fp| !added.contains(fp) && !id_changed.iter().any(|(f, _, _)| f == fp))
+        let changed_ids: HashSet<&DeviceFingerprint> =
+            id_changed.iter().map(|(fp, _, _)| fp).collect();
+        let mut unchanged: Vec<DeviceFingerprint> = before_set
+            .intersection(&after_set)
+            .filter(|fp| !changed_ids.contains(fp))
+            .cloned()
             .collect();
+        unchanged.sort();
 
         Ok(DeviceChanges {
             added,
@@ -1169,6 +1265,17 @@ impl Actor {
             id_changed,
             unchanged,
         })
+    }
+
+    /// Refresh IDs + fetch every descriptor; any failure aborts the whole
+    /// resync (the caller rolls back — A6).
+    async fn resync_fetch_all(&mut self) -> Result<(), Error> {
+        self.refresh_ids_internal().await?;
+        let ids = self.ids.clone();
+        for id in ids {
+            self.fetch_controller_data(id).await?;
+        }
+        Ok(())
     }
 
     /// Cache one controller descriptor, keeping the fingerprint index in sync.
@@ -1190,7 +1297,11 @@ impl Actor {
     }
 
     /// Apply event semantics to state (the actor is the sole writer).
-    fn apply_event(&mut self, event: &Event) {
+    ///
+    /// Returns whether any state changed — the caller publishes the
+    /// snapshot only then (audit A7: no pointless map clones for events
+    /// that touch nothing, e.g. an OK Ack or an unknown-device push).
+    fn apply_event(&mut self, event: &Event) -> bool {
         match event {
             Event::SignalUpdate {
                 device_id,
@@ -1206,14 +1317,16 @@ impl Actor {
                 // colors only.
                 let Some(colors) = event.signal_update_colors() else {
                     log::warn!("unparseable UPDATELEDS payload for {device_id:?}");
-                    return;
+                    return false;
                 };
-                if let Some(entry) = self.cache.get_mut(device_id) {
-                    Arc::make_mut(entry).colors = colors;
-                    if self.freshness.get(device_id) == Some(&Freshness::PendingWrite) {
-                        self.freshness.insert(*device_id, Freshness::Confirmed);
-                    }
+                let Some(entry) = self.cache.get_mut(device_id) else {
+                    return false; // device not cached — nothing to apply to
+                };
+                Arc::make_mut(entry).colors = colors;
+                if self.freshness.get(device_id) == Some(&Freshness::PendingWrite) {
+                    self.freshness.insert(*device_id, Freshness::Confirmed);
                 }
+                true
             }
             Event::SignalUpdate {
                 device_id,
@@ -1222,7 +1335,7 @@ impl Actor {
             } => {
                 if !self.ids.contains(device_id) {
                     log::debug!("ignoring SignalUpdate for unknown device {device_id:?}");
-                    return;
+                    return false;
                 }
                 let mut r = ByteReader::new(payload);
                 match ControllerData::parse_body(&mut r) {
@@ -1234,9 +1347,11 @@ impl Actor {
                             );
                         }
                         self.cache_controller_data(*device_id, Arc::new(data));
+                        true
                     }
                     Err(e) => {
                         log::warn!("unparseable SignalUpdate payload for {device_id:?}: {e}");
+                        false
                     }
                 }
             }
@@ -1251,25 +1366,33 @@ impl Actor {
                     );
                     self.cache.remove(device_id);
                     self.freshness.insert(*device_id, Freshness::Stale);
+                    return true;
                 }
+                false
             }
             Event::ServerFlags(flags) => {
+                if self.server_flags == *flags {
+                    return false;
+                }
                 self.server_flags = *flags;
+                true
             }
             // `Event::Lagged` never arrives here: lag is a *receiver-side*
             // condition, and `Client::next_event` delivers the marker to
             // the lagging caller itself (audit A4). Subscriber lag does
             // not affect the actor's cache.
-            _ => {}
+            _ => false,
         }
     }
 
     /// Publish the current state as a new snapshot (COW swap).
     ///
-    /// Sync by design: the actor is the only writer and holds the lock for
-    /// nanoseconds (swap only). Readers clone an `Arc` and never block the
-    /// actor. A `std`-side `try_write` with spin fallback would add
-    /// complexity for zero measurable gain at this critical-section size.
+    /// A7: blocking `std` write lock with a nanosecond critical section —
+    /// the actor is the only writer and readers only clone an `Arc`. The
+    /// old tokio try-write-and-spin could *silently skip* the publication
+    /// after 64 failed spins, leaving the snapshot behind; a blocking lock
+    /// cannot. Poison is ignored: a panicked reader must not wedge the
+    /// publisher.
     fn publish_snapshot(&self) {
         let snap = Snapshot {
             ids: self.ids.clone().into_boxed_slice().into(),
@@ -1278,17 +1401,12 @@ impl Actor {
             server_flags: self.server_flags,
             generation: self.generation,
         };
-        // The tokio RwLock's blocking_write_lock is not available on the
-        // sync path; use try_write with a bounded spin (the only contention
-        // is a reader cloning an Arc — nanoseconds).
-        for _ in 0..64 {
-            if let Ok(mut guard) = self.shared.snapshot.try_write() {
-                *guard = Arc::new(snap);
-                return;
-            }
-            std::hint::spin_loop();
-        }
-        log::warn!("snapshot publish: write lock contended after 64 spins; skipping");
+        let mut guard = self
+            .shared
+            .snapshot
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Arc::new(snap);
     }
 
     /// Graceful close: bounded write flush, then drop the socket.
@@ -1411,6 +1529,7 @@ impl CloneFault for SessionFault {
                 SessionFault::ReadIo(std::io::Error::new(e.kind(), e.to_string()))
             }
             SessionFault::RequestTimeout(d) => SessionFault::RequestTimeout(*d),
+            SessionFault::WriteTimeout(d) => SessionFault::WriteTimeout(*d),
             SessionFault::Shutdown => SessionFault::Shutdown,
         }
     }
@@ -1450,7 +1569,7 @@ mod tests {
     fn test_shared() -> Arc<SessionShared> {
         let (events, rx) = broadcast::channel(4);
         Arc::new(SessionShared {
-            snapshot: RwLock::new(Arc::new(Snapshot::empty())),
+            snapshot: std::sync::RwLock::new(Arc::new(Snapshot::empty())),
             events,
             events_rx: tokio::sync::Mutex::new(rx),
             dead: AtomicBool::new(false),
@@ -1705,6 +1824,7 @@ mod tests {
     #[cfg(feature = "test-utils")]
     mod mock {
         use super::*;
+        use crate::session::Client;
         use crate::test_utils::MockServer;
 
         fn cfg_for(server: &MockServer) -> SessionConfig {
@@ -1719,7 +1839,13 @@ mod tests {
         async fn wait_generation(shared: &Arc<SessionShared>, gen: u64) {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             loop {
-                if shared.snapshot.read().await.generation >= gen {
+                if shared
+                    .snapshot
+                    .read()
+                    .expect("snapshot lock poisoned")
+                    .generation
+                    >= gen
+                {
                     return;
                 }
                 assert!(
@@ -1749,7 +1875,7 @@ mod tests {
             wait_generation(&shared, 1).await;
 
             let (tx, rx) = oneshot::channel();
-            cmd_tx.send(Command::Reconnect { reply: tx }).unwrap();
+            cmd_tx.send(Command::Reconnect { reply: tx }).await.unwrap();
             let r = tokio::time::timeout(Duration::from_secs(5), rx)
                 .await
                 .expect("reconnect hung")
@@ -1768,6 +1894,7 @@ mod tests {
                     payload: w.into_bytes(),
                     reply: tx,
                 })
+                .await
                 .unwrap();
             let r = tokio::time::timeout(Duration::from_secs(5), rx)
                 .await
@@ -1787,7 +1914,7 @@ mod tests {
             wait_generation(&shared, 1).await;
 
             let (tx, rx) = oneshot::channel();
-            cmd_tx.send(Command::Close { reply: tx }).unwrap();
+            cmd_tx.send(Command::Close { reply: tx }).await.unwrap();
             let reply = tokio::time::timeout(Duration::from_secs(5), rx)
                 .await
                 .expect("close hung")
@@ -1938,6 +2065,173 @@ mod tests {
 
             assert_eq!(actor.cache[&DeviceId(1)].colors.len(), 1);
             assert_eq!(actor.freshness[&DeviceId(1)], Freshness::Stale);
+        }
+
+        /// A1 regression: a fired write deadline faults the session — the
+        /// kernel may have taken part of the frame, so the old "keep the
+        /// offset and retry silently" behaviour broke the "error means
+        /// not delivered" contract (a FLASH duplicate hazard). The queued
+        /// reply gets the fault and the socket is dropped.
+        #[tokio::test]
+        async fn write_timeout_faults_session() {
+            // Real TCP pair with a tiny send buffer; the server side
+            // accepts and never reads, so the write parks and the
+            // deadline fires. (std's buffer setter is unstable —
+            // socket2 does the job; this is the dependency's one use.)
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = std::net::TcpStream::connect(addr).unwrap();
+            let sock = socket2::Socket::from(client.try_clone().unwrap());
+            sock.set_send_buffer_size(4096).unwrap();
+            drop(sock);
+            let _server = listener.accept().unwrap(); // hold, never read
+            client.set_nonblocking(true).unwrap();
+            let stream = tokio::net::TcpStream::from_std(client).unwrap();
+            let (read, write) = stream.into_split();
+
+            let mut actor = test_actor();
+            actor.cfg.write_timeout = Duration::from_millis(100);
+            actor.read = Some(read);
+            actor.write = Some(write);
+            let (tx, mut rx) = oneshot::channel();
+            actor.control_queue.push_back(PendingFrame {
+                bytes: vec![0u8; 256 * 1024], // far beyond the send buffer
+                reply: tx,
+            });
+
+            actor.drain_outbound().await;
+
+            assert!(actor.read.is_none(), "fault must drop the socket");
+            assert!(actor.write.is_none());
+            match rx.try_recv() {
+                Ok(Err(Error::Session(SessionFault::WriteTimeout(_)))) => {}
+                other => panic!("expected a WriteTimeout fault on the reply, got {other:?}"),
+            }
+            assert_eq!(actor.shared.stats.write_timeouts.load(Ordering::Relaxed), 1);
+        }
+
+        /// A5 regression: server pushes that arrive *during* the handshake
+        /// are replayed through the event path instead of being dropped
+        /// forever. Observable via the auto-ACK: the server pushes
+        /// ProfileAboutToLoad mid-negotiation; the old code skipped the
+        /// frame and no ACK would ever arrive.
+        #[tokio::test]
+        async fn handshake_pushes_are_replayed() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+
+                // Push ProfileAboutToLoad immediately — before answering
+                // the protocol request.
+                let header = Header::new(PacketId::ProfileAboutToLoad, DeviceId(0), 0);
+                stream.write_all(&header.serialize()).await.unwrap();
+
+                // Complete the handshake: answer the protocol request,
+                // then wait for SetClientFlags and send the server flags.
+                loop {
+                    let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                        .await
+                        .unwrap();
+                    match header.packet_id {
+                        PacketId::RequestProtocolVersion => {
+                            let mut w = ByteWriter::new();
+                            w.write_u32(handshake::PROTOCOL_VERSION);
+                            let payload = w.into_bytes();
+                            let h = Header::new(
+                                PacketId::RequestProtocolVersion,
+                                DeviceId(0),
+                                payload.len() as u32,
+                            );
+                            stream.write_all(&h.serialize()).await.unwrap();
+                            stream.write_all(&payload).await.unwrap();
+                        }
+                        PacketId::SetClientFlags => {
+                            let mut w = ByteWriter::new();
+                            w.write_u32(0);
+                            let payload = w.into_bytes();
+                            let h = Header::new(
+                                PacketId::SetServerFlags,
+                                DeviceId(0),
+                                payload.len() as u32,
+                            );
+                            stream.write_all(&h.serialize()).await.unwrap();
+                            stream.write_all(&payload).await.unwrap();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Wait (bounded) for the replayed auto-ACK, answering the
+                // controller-count request with an empty list on the way.
+                let got = tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        let (header, body) = crate::session::framing::read_frame(&mut stream)
+                            .await
+                            .unwrap();
+                        if header.packet_id == PacketId::RequestControllerCount {
+                            let payload = [0u8; 4]; // empty list
+                            let h =
+                                Header::new(PacketId::RequestControllerCount, header.device_id, 4);
+                            stream.write_all(&h.serialize()).await.unwrap();
+                            stream.write_all(&payload).await.unwrap();
+                            continue;
+                        }
+                        if header.packet_id == PacketId::Ack {
+                            return (header, body);
+                        }
+                    }
+                })
+                .await;
+                assert!(
+                    got.is_ok(),
+                    "auto-ACK for the replayed push never arrived (A5 regression)"
+                );
+
+                let (header, body) = got.unwrap();
+                assert_eq!(header.device_id, DeviceId(0));
+                // Payload: acked 159 (ProfileAboutToLoad) + status ok.
+                assert_eq!(body, vec![0x9F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+            });
+
+            let cfg = SessionConfig {
+                addr: addr.to_string(),
+                ..Default::default()
+            };
+            let _client = Client::connect_with(cfg).await.unwrap();
+
+            // The server task carries the assertions; awaiting it fails
+            // the test on a panic.
+            server.await.unwrap();
+        }
+
+        /// A8 regression: the command channel is bounded — with capacity
+        /// 1 one command fits and the second is rejected (backpressure
+        /// instead of unbounded accumulation while the actor is busy).
+        #[tokio::test]
+        async fn command_channel_is_bounded() {
+            let server = MockServer::start().await.unwrap();
+            let cfg = SessionConfig {
+                addr: server.addr().to_string(),
+                command_capacity: 1,
+                ..Default::default()
+            };
+            let (shared, cmd_tx, _first) = spawn(cfg);
+            wait_generation(&shared, 1).await;
+
+            // No await between the two sends: the actor cannot have
+            // drained the channel, so the second send must hit the bound.
+            let (tx, _rx) = oneshot::channel();
+            assert!(cmd_tx.try_send(Command::Rescan { reply: tx }).is_ok());
+            let (tx2, _rx2) = oneshot::channel();
+            assert!(
+                cmd_tx.try_send(Command::Rescan { reply: tx2 }).is_err(),
+                "channel must be bounded at command_capacity"
+            );
+
+            server.shutdown().await;
         }
     }
 }

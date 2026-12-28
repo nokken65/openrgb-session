@@ -8,8 +8,9 @@
 //! - [`Error::Validation`] — the call is invalid for the current device
 //!   state; rejected before a single byte hits the wire. Session healthy.
 //! - [`Error::ServerRejected`] — server answered with a non-OK `Ack`.
-//! - [`Error::Timeout`] — a deadline expired. Write timeouts leave the
-//!   session healthy (offset preserved); request timeouts invalidate it.
+//! - [`Error::Timeout`] — a deadline expired. Request *and* write
+//!   timeouts invalidate the session: delivered bytes cannot be un-sent,
+//!   so silently retrying them would duplicate side effects (audit A1).
 //! - [`Error::Io`] — anything else.
 //!
 //! The machine-readable [`SessionFault`] enum replaces the old
@@ -68,10 +69,12 @@ pub enum Error {
 
     /// A deadline expired.
     ///
-    /// For [`Op::Write`] the session stays healthy — the write offset is
-    /// preserved and the next drain continues the same frame. For every
-    /// other operation the session is invalidated and the actor reconnects
-    /// (see [`SessionFault::RequestTimeout`]).
+    /// A [`Op::Request`] timeout invalidates the session and the actor
+    /// reconnects (see [`SessionFault::RequestTimeout`]); a [`Op::Write`]
+    /// timeout does the same (see [`SessionFault::WriteTimeout`]) — the
+    /// kernel may have taken part of the frame, so "not delivered" cannot
+    /// be claimed. Validation and rejection errors leave the session
+    /// healthy.
     #[error("operation timed out after {after:?}")]
     Timeout {
         /// Which operation timed out.
@@ -124,8 +127,8 @@ pub enum SessionFault {
 
     /// Write I/O error (connection reset, broken pipe, ...).
     ///
-    /// Note: a write *deadline* is not a fault — the offset is preserved
-    /// and the write resumes. Only a real I/O error kills the session.
+    /// Note: a write *deadline* expiry is [`SessionFault::WriteTimeout`] —
+    /// also a fault, because partial delivery cannot be ruled out.
     #[error("write failed: {0}")]
     WriteIo(#[source] std::io::Error),
 
@@ -141,6 +144,18 @@ pub enum SessionFault {
     /// mechanism entirely).
     #[error("request timed out after {0:?}")]
     RequestTimeout(Duration),
+
+    /// The outbound write deadline expired.
+    ///
+    /// The kernel may have accepted part (or all) of the frame before the
+    /// socket stalled, so the delivered-bytes question cannot be answered
+    /// in place: the session is invalidated and reconnects (audit A1).
+    /// The old behaviour — keep the offset and silently retry behind the
+    /// caller's back — broke the "error means not delivered" contract and
+    /// could duplicate FLASH-mutating operations (save_profile,
+    /// save_mode, configure).
+    #[error("write timed out after {0:?}")]
+    WriteTimeout(Duration),
 
     /// Session was shut down explicitly.
     #[error("session shutdown")]

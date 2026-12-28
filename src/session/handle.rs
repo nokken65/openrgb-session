@@ -27,8 +27,10 @@ use crate::session::validation::Target;
 pub struct Client {
     shared: Arc<SessionShared>,
     /// Command inlet; held *here* (never by the actor) so dropping every
-    /// handle closes the channel and stops the actor.
-    cmd_tx: mpsc::UnboundedSender<Command>,
+    /// handle closes the channel and stops the actor. Bounded (audit A8):
+    /// a busy actor applies backpressure instead of accumulating
+    /// commands without limit.
+    cmd_tx: mpsc::Sender<Command>,
     /// Kept for `Debug` output and potential future per-handle options.
     _cfg: SessionConfig,
 }
@@ -75,34 +77,44 @@ impl Client {
 
     // ── Reads (no actor round-trip) ─────────────────────────────────────
 
+    /// Borrow the current snapshot (A7: `std` RwLock — the critical
+    /// section is an Arc clone, so a blocking lock is fine; poison is
+    /// ignored so a panicked reader can never wedge the API).
+    fn snap(&self) -> std::sync::RwLockReadGuard<'_, Arc<Snapshot>> {
+        self.shared
+            .snapshot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Current snapshot (O(1) `Arc` clone).
     pub async fn snapshot(&self) -> Arc<Snapshot> {
-        self.shared.snapshot.read().await.clone()
+        self.snap().clone()
     }
 
     /// Known device IDs (from the latest snapshot).
     pub async fn device_ids(&self) -> Arc<[DeviceId]> {
-        self.shared.snapshot.read().await.ids.clone()
+        self.snap().ids.clone()
     }
 
     /// Cached controller descriptor, if present.
     pub async fn cached_controller(&self, id: DeviceId) -> Option<Arc<ControllerData>> {
-        self.shared.snapshot.read().await.controller(id)
+        self.snap().controller(id)
     }
 
     /// Freshness of a device's cached layout.
     pub async fn freshness(&self, id: DeviceId) -> Option<Freshness> {
-        self.shared.snapshot.read().await.freshness(id)
+        self.snap().freshness(id)
     }
 
     /// Server capability flags from the latest snapshot.
     pub async fn server_flags(&self) -> u32 {
-        self.shared.snapshot.read().await.server_flags
+        self.snap().server_flags
     }
 
     /// Session generation (bumped on every reconnect).
     pub async fn generation(&self) -> u64 {
-        self.shared.snapshot.read().await.generation
+        self.snap().generation
     }
 
     /// Operation counters.
@@ -170,7 +182,8 @@ impl Client {
             payload,
             target,
             reply: tx,
-        })?;
+        })
+        .await?;
         rx.await.map_err(actor_gone)?
     }
 
@@ -192,28 +205,31 @@ impl Client {
             device,
             payload: payload.to_vec(),
             reply: tx,
-        })?;
+        })
+        .await?;
         rx.await.map_err(actor_gone)?
     }
 
     /// Fetch a controller descriptor (wire fetch + cache update).
     pub async fn controller_data(&self, device: DeviceId) -> Result<Arc<ControllerData>, Error> {
         let (tx, rx) = oneshot::channel();
-        self.send_cmd(Command::ControllerData { device, reply: tx })?;
+        self.send_cmd(Command::ControllerData { device, reply: tx })
+            .await?;
         rx.await.map_err(actor_gone)?
     }
 
     /// Refresh the device list from the server.
     pub async fn refresh_device_ids(&self) -> Result<(), Error> {
         let (tx, rx) = oneshot::channel();
-        self.send_cmd(Command::RefreshDeviceIds { reply: tx })?;
+        self.send_cmd(Command::RefreshDeviceIds { reply: tx })
+            .await?;
         rx.await.map_err(actor_gone)?
     }
 
     /// Resync: refresh IDs + re-fetch descriptors; report changes.
     pub async fn resync(&self) -> Result<DeviceChanges, Error> {
         let (tx, rx) = oneshot::channel();
-        self.send_cmd(Command::Resync { reply: tx })?;
+        self.send_cmd(Command::Resync { reply: tx }).await?;
         rx.await.map_err(actor_gone)?
     }
 
@@ -227,14 +243,14 @@ impl Client {
     /// the new device set.
     pub async fn rescan_devices(&self) -> Result<(), Error> {
         let (tx, rx) = oneshot::channel();
-        self.send_cmd(Command::Rescan { reply: tx })?;
+        self.send_cmd(Command::Rescan { reply: tx }).await?;
         rx.await.map_err(actor_gone)?
     }
 
     /// Force a reconnect (new session, generation bump).
     pub async fn reconnect(&self) -> Result<(), Error> {
         let (tx, rx) = oneshot::channel();
-        self.send_cmd(Command::Reconnect { reply: tx })?;
+        self.send_cmd(Command::Reconnect { reply: tx }).await?;
         rx.await.map_err(actor_gone)?
     }
 
@@ -244,7 +260,7 @@ impl Client {
     /// `Ok` means the session is gone — no lying, no leaked task (audit C3).
     pub async fn close(self) -> Result<(), Error> {
         let (tx, rx) = oneshot::channel();
-        if self.cmd_tx.send(Command::Close { reply: tx }).is_ok() {
+        if self.cmd_tx.send(Command::Close { reply: tx }).await.is_ok() {
             // The actor replies after its bounded flush; an `Err` here just
             // means it already died.
             let _ = rx.await;
@@ -305,18 +321,23 @@ impl Client {
         }
     }
 
-    /// Send a command, mapping a dead actor to a session fault.
-    fn send_cmd(&self, cmd: Command) -> Result<(), Error> {
+    /// Send a command with backpressure (audit A8): the channel is
+    /// bounded (`SessionConfig::command_capacity`), so a slow or busy
+    /// actor parks the caller instead of accumulating commands without
+    /// limit. `send` never loses or duplicates a command — dropping the
+    /// future mid-send leaves the channel untouched.
+    async fn send_cmd(&self, cmd: Command) -> Result<(), Error> {
         self.cmd_tx
             .send(cmd)
+            .await
             .map_err(|_| Error::Session(SessionFault::Shutdown))
     }
 }
 
 /// Crate-internal command dispatch (used by sibling `handle_*` modules).
 impl Client {
-    pub(crate) fn send_cmd_pub(&self, cmd: Command) -> Result<(), Error> {
-        self.send_cmd(cmd)
+    pub(crate) async fn send_cmd_pub(&self, cmd: Command) -> Result<(), Error> {
+        self.send_cmd(cmd).await
     }
 }
 
