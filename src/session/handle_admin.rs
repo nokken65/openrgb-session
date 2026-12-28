@@ -144,7 +144,8 @@ impl Client {
                         }
                         Ok(_) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
-                        // Lagged: the actor already applied semantics; keep waiting.
+                        // This private subscription lagged; a lagged slot
+                        // is not a confirmation — keep waiting.
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     }
                 }

@@ -828,6 +828,39 @@ mod tests {
         server.shutdown().await;
     }
 
+    /// A4 regression: a subscription that fell behind the broadcast buffer
+    /// resolves with the documented `Event::Lagged` marker — not an I/O
+    /// error (the old code mapped `RecvError::Lagged` to `Error::Io`, and
+    /// `next_event`'s per-call subscription could never lag at all).
+    #[tokio::test]
+    async fn lagged_subscription_gets_marker() {
+        let server = MockServer::start().await.unwrap();
+        let cfg = SessionConfig {
+            addr: server.addr().to_string(),
+            // One slot ⇒ any burst overflows immediately.
+            event_capacity: 1,
+            ..Default::default()
+        };
+        let client = Client::connect_with(cfg).await.unwrap();
+
+        // Push a burst through the one-slot channel: the persistent
+        // next_event subscription is guaranteed to lag behind.
+        for _ in 0..3 {
+            server.emit_device_list_updated().await.unwrap();
+        }
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), client.next_event())
+            .await
+            .expect("next_event must not hang on a lagged subscription")
+            .expect("lag must surface as Ok(Event::Lagged), not an error");
+        assert!(
+            matches!(ev, Event::Lagged { count } if count >= 1),
+            "expected a Lagged marker, got {ev:?}"
+        );
+
+        server.shutdown().await;
+    }
+
     /// C6 regression: connect downloads every descriptor, so the snapshot
     /// is immediately usable — `set_leds` (count from the post-ensure
     /// snapshot) and `set_custom_mode` (no geometry needed) work right

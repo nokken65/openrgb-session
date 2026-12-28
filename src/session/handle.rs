@@ -122,11 +122,31 @@ impl Client {
     }
 
     /// Wait for the next event notification.
+    ///
+    /// Uses the session's persistent subscription (created at connect,
+    /// shared by all `Client` handles): events queue up from the first
+    /// moment of the session, and each event is delivered to exactly one
+    /// caller. A subscription that falls behind the broadcast buffer
+    /// resolves with the documented [`Event::Lagged`] marker instead of
+    /// an I/O error — the caller's view may be incomplete and should
+    /// re-sync (audit A4). For independent views of the stream use
+    /// [`Client::subscribe`].
     pub async fn next_event(&self) -> Result<Event, Error> {
-        let mut rx = self.subscribe();
-        rx.recv()
-            .await
-            .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))
+        // The guard is held across the await on purpose: this is the
+        // single consumer of the persistent stream. Dropping the future
+        // mid-wait drops the guard too — both the mutex and the broadcast
+        // recv are cancel-safe, so nothing is lost (README: cancellation
+        // is harmless).
+        let mut rx = self.shared.events_rx.lock().await;
+        match rx.recv().await {
+            Ok(ev) => Ok(ev),
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
+                Ok(Event::Lagged { count })
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                Err(Error::Io(std::io::Error::other("event channel closed")))
+            }
+        }
     }
 
     // ── Writes (validated in the actor) ────────────────────────────────

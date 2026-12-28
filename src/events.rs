@@ -22,7 +22,9 @@
 //!             println!("{} device(s)", snap.ids.len());
 //!         }
 //!         Ok(Event::SignalUpdate { device_id, .. }) => {
-//!             // The actor applied the new descriptor already.
+//!             // The actor applied the new state already: a full
+//!             // descriptor for most reasons, or the new LED colors
+//!             // for UPDATELEDS.
 //!             if let Some(data) = client.cached_controller(device_id).await {
 //!                 println!("{device_id}: {} modes", data.modes.len());
 //!             }
@@ -208,6 +210,10 @@ pub enum Event {
     /// after each overflow burst so consumers know their view may be
     /// incomplete and should re-sync (e.g. call [`refresh_device_ids`] or
     /// re-fetch controller data).
+    ///
+    /// The marker is delivered by `Client::next_event()`; callers reading
+    /// the raw [`Client::subscribe`](crate::session::Client::subscribe)
+    /// channel get tokio's `RecvError::Lagged` instead.
     ///
     /// [`refresh_device_ids`]: crate::session::Client::refresh_device_ids
     Lagged {

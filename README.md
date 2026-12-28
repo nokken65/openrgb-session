@@ -174,10 +174,12 @@ that sends commands via mpsc and receives replies via oneshot.
   deadlines; only real I/O errors kill the session. Write deadlines return
   `Error::Timeout` but the session stays healthy.
 - **Event overflow.** The broadcast channel is bounded (`event_capacity`,
-  default 1024); on overflow the oldest events are dropped and an
-  `Event::Lagged { count }` marker reports how many were lost. Because the
-  actor applies event *semantics* to the snapshot before broadcasting, a
-  missed notification never means a missed state change.
+  default 1024); on overflow the oldest events are dropped and
+  `next_event()` resolves with an `Event::Lagged { count }` marker
+  reporting how many were lost (raw `subscribe()` callers see tokio's
+  `RecvError::Lagged` instead). Because the actor applies event
+  *semantics* to the snapshot before broadcasting, a missed notification
+  never means a missed state change.
 - **Shutdown is bounded.** `close()` bounds the write half-close with a short
   deadline so a wedged socket cannot hang cleanup.
 

@@ -196,6 +196,12 @@ pub struct SessionShared {
     pub snapshot: RwLock<Arc<Snapshot>>,
     /// Best-effort event notifications (semantics already applied by the actor).
     pub events: broadcast::Sender<Event>,
+    /// Persistent subscription backing `Client::next_event`: created at
+    /// spawn so the stream starts from the first event of the session,
+    /// and shared by all `Client` handles (queue semantics — each event
+    /// is delivered to exactly one caller). A caller that falls behind
+    /// sees the documented [`Event::Lagged`] marker (audit A4).
+    pub events_rx: tokio::sync::Mutex<broadcast::Receiver<Event>>,
     /// Set once the actor has exited (graceful close or fatal error).
     pub dead: AtomicBool,
     /// Atomic operation counters for [`Stats`].
@@ -342,10 +348,11 @@ pub fn spawn(
 ) {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (first_tx, first_rx) = oneshot::channel();
-    let (events, _) = broadcast::channel(cfg.event_capacity.max(1));
+    let (events, first_events_rx) = broadcast::channel(cfg.event_capacity.max(1));
     let shared = Arc::new(SessionShared {
         snapshot: RwLock::new(Arc::new(Snapshot::empty())),
         events,
+        events_rx: tokio::sync::Mutex::new(first_events_rx),
         dead: AtomicBool::new(false),
         stats: Stats::default(),
     });
@@ -620,6 +627,14 @@ impl Actor {
                     let _ = reply.send(Err(e));
                     return LoopOutcome::Continue;
                 }
+                // A2: the frame is queued but not yet confirmed — the
+                // cached colors are about to diverge from the server
+                // state. PendingWrite keeps the layout usable (see
+                // `Freshness`); the UPDATELEDS echo (apply_event)
+                // confirms it. Not published: both Confirmed and
+                // PendingWrite are usable, and high-FPS loops must not
+                // pay a snapshot swap per frame.
+                self.freshness.insert(device, Freshness::PendingWrite);
                 if self.led_frames.insert(device, (colors, reply)).is_some() {
                     self.shared
                         .stats
@@ -656,6 +671,16 @@ impl Actor {
                 bytes.extend_from_slice(&header.serialize());
                 bytes.extend_from_slice(&payload);
                 self.control_queue.push_back(PendingFrame { bytes, reply });
+                // A2: cache-mutating packets (resize/configure/…) change
+                // the server-side structure; mark the descriptor Stale
+                // *before* the write lands so the next layout-dependent
+                // call re-fetches instead of acting on a possibly wrong
+                // cached layout. The old code stayed Confirmed through a
+                // zone resize and then sent wrong-sized LED packets.
+                if is_cache_mutating_packet(packet.as_raw()) {
+                    self.freshness.insert(device, Freshness::Stale);
+                    self.publish_snapshot();
+                }
             }
 
             Command::Request {
@@ -735,6 +760,16 @@ impl Actor {
         }
         if matches!(target, Target::CustomMode) {
             return Ok(());
+        }
+        // A2: the geometry may have changed server-side (resize/config/…)
+        // and the cache has not been re-fetched yet — refuse instead of
+        // validating against a possibly wrong layout. The handle side
+        // re-fetches on Stale (`ensure_layout_ready`), so this is a
+        // backstop for direct `send_control` callers.
+        if self.freshness.get(&device) == Some(&Freshness::Stale) {
+            return Err(Error::Validation(ValidationError::LayoutUnavailable(
+                device,
+            )));
         }
         let controller = self.cache.get(&device).map(Arc::clone);
         validate(device, controller.as_deref(), target, color_count).map_err(Error::Validation)
@@ -1160,11 +1195,31 @@ impl Actor {
             Event::SignalUpdate {
                 device_id,
                 reason,
+                payload: _,
+            } if *reason == crate::events::signal_reason::UPDATELEDS => {
+                // A3: the server pushes the new LED colors — both for our
+                // own writes and for other clients'. Apply them to the
+                // cached descriptor (the old code returned here and left
+                // `colors` frozen forever) and confirm a pending LED
+                // write. Geometry is *not* blessed: a Stale descriptor
+                // (e.g. after a resize) stays Stale — the payload carries
+                // colors only.
+                let Some(colors) = event.signal_update_colors() else {
+                    log::warn!("unparseable UPDATELEDS payload for {device_id:?}");
+                    return;
+                };
+                if let Some(entry) = self.cache.get_mut(device_id) {
+                    Arc::make_mut(entry).colors = colors;
+                    if self.freshness.get(device_id) == Some(&Freshness::PendingWrite) {
+                        self.freshness.insert(*device_id, Freshness::Confirmed);
+                    }
+                }
+            }
+            Event::SignalUpdate {
+                device_id,
+                reason: _,
                 payload,
             } => {
-                if *reason == crate::events::signal_reason::UPDATELEDS {
-                    return;
-                }
                 if !self.ids.contains(device_id) {
                     log::debug!("ignoring SignalUpdate for unknown device {device_id:?}");
                     return;
@@ -1190,19 +1245,7 @@ impl Actor {
                 acked_packet_id,
                 status,
             } if *status != AckStatus::Ok => {
-                let cache_mutating = [
-                    PacketId::ResizeZone,
-                    PacketId::ClearSegments,
-                    PacketId::AddSegment,
-                    PacketId::ConfigureZone,
-                    PacketId::ConfigureDevice,
-                    PacketId::SetHidden,
-                    PacketId::SetDeviceSpecificConfiguration,
-                    PacketId::SetDeviceSpecificZoneConfiguration,
-                ]
-                .iter()
-                .any(|id| id.as_raw() == *acked_packet_id);
-                if cache_mutating {
+                if is_cache_mutating_packet(*acked_packet_id) {
                     log::warn!(
                         "server rejected cache-mutating packet {acked_packet_id:#x} for {device_id:?}: {status:?}; dropping optimistic cache entry"
                     );
@@ -1213,13 +1256,10 @@ impl Actor {
             Event::ServerFlags(flags) => {
                 self.server_flags = *flags;
             }
-            Event::Lagged { count } => {
-                log::warn!("event queue lagged ({count}); marking all cached devices stale");
-                let ids: Vec<DeviceId> = self.cache.keys().copied().collect();
-                for id in ids {
-                    self.freshness.insert(id, Freshness::Stale);
-                }
-            }
+            // `Event::Lagged` never arrives here: lag is a *receiver-side*
+            // condition, and `Client::next_event` delivers the marker to
+            // the lagging caller itself (audit A4). Subscriber lag does
+            // not affect the actor's cache.
             _ => {}
         }
     }
@@ -1294,6 +1334,26 @@ enum LoopOutcome {
     Reconnect,
     /// Exit the loop.
     Exit,
+}
+
+/// Packets whose server-side effect changes the cached controller
+/// structure (zones, segments, configuration). A successful send makes
+/// the optimistic cache entry suspect until it is re-fetched (audit A2):
+/// the actor marks the descriptor `Stale`, and the rejecting-Ack path in
+/// [`Actor::apply_event`] drops the entry altogether.
+fn is_cache_mutating_packet(packet_raw: u32) -> bool {
+    [
+        PacketId::ResizeZone,
+        PacketId::ClearSegments,
+        PacketId::AddSegment,
+        PacketId::ConfigureZone,
+        PacketId::ConfigureDevice,
+        PacketId::SetHidden,
+        PacketId::SetDeviceSpecificConfiguration,
+        PacketId::SetDeviceSpecificZoneConfiguration,
+    ]
+    .iter()
+    .any(|id| id.as_raw() == packet_raw)
 }
 
 /// Parse an `Ack` packet payload: u32 acked_packet_id + u32 status.
@@ -1388,10 +1448,11 @@ mod tests {
     use super::*;
 
     fn test_shared() -> Arc<SessionShared> {
-        let (events, _rx) = broadcast::channel(4);
+        let (events, rx) = broadcast::channel(4);
         Arc::new(SessionShared {
             snapshot: RwLock::new(Arc::new(Snapshot::empty())),
             events,
+            events_rx: tokio::sync::Mutex::new(rx),
             dead: AtomicBool::new(false),
             stats: Stats::default(),
         })
@@ -1748,6 +1809,135 @@ mod tests {
             drop(cmd_tx);
             wait_dead(&shared).await;
             server.shutdown().await;
+        }
+
+        /// A2 regression: a cache-mutating packet marks the descriptor
+        /// Stale, and the next layout-dependent write is refused with
+        /// LayoutUnavailable until the descriptor is re-fetched
+        /// (Confirmed). An accepted `SetLeds` marks PendingWrite.
+        #[tokio::test]
+        async fn cache_mutating_write_marks_stale_and_gates_next_write() {
+            let mut actor = test_actor();
+            actor.ids = vec![DeviceId(1)];
+            actor
+                .cache_controller_data(DeviceId(1), Arc::new(ControllerData::mock_simple("KB", 2)));
+            assert_eq!(actor.freshness[&DeviceId(1)], Freshness::Confirmed);
+
+            // SetHidden changes server-side state; the cached entry is
+            // suspect from now on (published Stale for the handle side).
+            let (tx, _rx) = oneshot::channel();
+            actor
+                .handle_command(Command::SendControl {
+                    packet: PacketId::SetHidden,
+                    device: DeviceId(1),
+                    payload: vec![0],
+                    target: None,
+                    reply: tx,
+                })
+                .await;
+            assert_eq!(actor.freshness[&DeviceId(1)], Freshness::Stale);
+
+            // A geometry-dependent write is refused until re-fetch.
+            let (tx, mut rx) = oneshot::channel();
+            actor
+                .handle_command(Command::SetLeds {
+                    device: DeviceId(1),
+                    colors: vec![crate::protocol::Color::new(1, 2, 3); 2],
+                    reply: tx,
+                })
+                .await;
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Err(Error::Validation(ValidationError::LayoutUnavailable(
+                    DeviceId(1)
+                ))))
+            ));
+
+            // Re-fetch the descriptor (Confirmed) → the write goes
+            // through and is marked PendingWrite until the UPDATELEDS
+            // echo arrives (A3).
+            actor
+                .cache_controller_data(DeviceId(1), Arc::new(ControllerData::mock_simple("KB", 2)));
+            let (tx, mut rx) = oneshot::channel();
+            actor
+                .handle_command(Command::SetLeds {
+                    device: DeviceId(1),
+                    colors: vec![crate::protocol::Color::new(1, 2, 3); 2],
+                    reply: tx,
+                })
+                .await;
+            assert!(
+                matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+                "accepted write resolves the reply after the flush"
+            );
+            assert!(actor.led_frames.contains_key(&DeviceId(1)));
+            assert_eq!(actor.freshness[&DeviceId(1)], Freshness::PendingWrite);
+        }
+
+        /// A3 regression: an UPDATELEDS SignalUpdate applies the new colors
+        /// to the cached descriptor and confirms a pending LED write — the
+        /// old code returned here early and left `colors` frozen forever.
+        #[test]
+        fn updateleds_signal_update_applies_colors_and_confirms() {
+            let mut actor = test_actor();
+            actor
+                .cache
+                .insert(DeviceId(1), Arc::new(ControllerData::mock_simple("KB", 2)));
+            actor.freshness.insert(DeviceId(1), Freshness::PendingWrite);
+
+            // Color Description payload: u16 count + [r,g,b,0] × n —
+            // exactly what `Event::signal_update_colors` parses.
+            let mut w = ByteWriter::new();
+            w.write_u16(2);
+            w.write_colors(&[
+                crate::protocol::Color::new(1, 2, 3),
+                crate::protocol::Color::new(4, 5, 6),
+            ]);
+            let event = Event::SignalUpdate {
+                device_id: DeviceId(1),
+                reason: crate::events::signal_reason::UPDATELEDS,
+                payload: w.into_bytes(),
+            };
+            actor.apply_event(&event);
+
+            let cached = Arc::clone(&actor.cache[&DeviceId(1)]);
+            assert_eq!(
+                cached.colors,
+                vec![
+                    crate::protocol::Color::new(1, 2, 3),
+                    crate::protocol::Color::new(4, 5, 6),
+                ]
+            );
+            assert_eq!(
+                actor.freshness[&DeviceId(1)],
+                Freshness::Confirmed,
+                "the UPDATELEDS echo confirms a pending LED write"
+            );
+        }
+
+        /// A3: colors apply, but geometry is *not* blessed — a Stale
+        /// descriptor (e.g. after a resize) stays Stale through a
+        /// color-only update.
+        #[test]
+        fn updateleds_does_not_confirm_stale_geometry() {
+            let mut actor = test_actor();
+            actor
+                .cache
+                .insert(DeviceId(1), Arc::new(ControllerData::mock_simple("KB", 2)));
+            actor.freshness.insert(DeviceId(1), Freshness::Stale);
+
+            let mut w = ByteWriter::new();
+            w.write_u16(1);
+            w.write_colors(&[crate::protocol::Color::new(9, 9, 9)]);
+            let event = Event::SignalUpdate {
+                device_id: DeviceId(1),
+                reason: crate::events::signal_reason::UPDATELEDS,
+                payload: w.into_bytes(),
+            };
+            actor.apply_event(&event);
+
+            assert_eq!(actor.cache[&DeviceId(1)].colors.len(), 1);
+            assert_eq!(actor.freshness[&DeviceId(1)], Freshness::Stale);
         }
     }
 }
