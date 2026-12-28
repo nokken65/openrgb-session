@@ -81,7 +81,7 @@ async fn main() -> Result<(), openrgb_rs_helper::session::Error> {
 # Basic: connect, list devices, paint them red
 cargo run --example basic
 
-# Rainbow: high-FPS animated effect using Command batches
+# Rainbow: high-FPS animated effect using coalescing writes
 cargo run --example rainbow
 
 # Events: react to server-initiated notifications (profile changes, hotplug)
@@ -128,7 +128,9 @@ that sends commands via mpsc and receives replies via oneshot.
 - **Single validation point.** Every write (LED, mode, config) passes through
   [`validation::validate`](src/session/validation.rs) against the cached
   geometry before serialization. Wrong color counts, out-of-range zone/mode
-  indices are caught before any bytes hit the wire.
+  indices are caught before any bytes hit the wire; a write against a
+  `Stale` layout is refused (`LayoutUnavailable`) until the descriptor is
+  re-fetched.
 - **Bounded writes, honest errors.** A fired write deadline is a session
   fault (`SessionFault::WriteTimeout`): the kernel may have taken part of
   the frame, so "not delivered" cannot be claimed — the actor reconnects
@@ -261,8 +263,9 @@ async fn reconnect_with_backoff(client: &Client) {
 }
 ~~~
 
-For a clean teardown use `client.close().await` — it shuts the actor down
-and sends FIN deterministically.
+For a clean teardown use `client.close().await` — it queues a bounded
+flush of the pending writes, closes the socket and *waits for the actor
+task to actually finish*: a returned `Ok` means the session is gone.
 
 ## Testing
 

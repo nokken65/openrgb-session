@@ -10,7 +10,7 @@
 //!          │                           │  • freshness / Outbound writer  │
 //!          │ snapshot (Arc clone)      │  • single writer of state       │
 //!          ▼                           └─────────────────────────────────┘
-//!   RwLock<Arc<Snapshot>>  ◄──────────────── publish on every change
+//!   RwLock<Arc<Snapshot>>  ◄──────────────── publish on real change (A7)
 //! ```
 //!
 //! What this gives *by construction*:
@@ -18,8 +18,11 @@
 //! 1. **Cancellation is harmless** — the caller's future only parks on a
 //!    oneshot; dropping it never cancels a network operation or mutates
 //!    session state. No poison guards, no tombstones.
-//! 2. **Single writer** — no mutexes around the cache; no guards held
-//!    across awaits.
+//! 2. **Single writer** — cache/ids/freshness belong to the actor task
+//!    alone; no guards are held across any await. Readers borrow the COW
+//!    snapshot through a `std::sync::RwLock` whose critical section is
+//!    only an `Arc` clone/swap (nanoseconds), and publication can never
+//!    be skipped (audit A7).
 //! 3. **Consistency without the app reading events** — `SignalUpdate`,
 //!    `Ack`, `DeviceListUpdated` are applied to state *inside the actor*;
 //!    the broadcast stream is best-effort notification only.
@@ -49,7 +52,7 @@ mod handle_modes;
 mod handle_search;
 mod handshake;
 
-pub use actor::{SessionConfig, StatsSnapshot};
+pub use actor::{FaultSnapshot, FaultStats, SessionConfig, StatsSnapshot};
 pub use errors::{Error, Op, SessionFault, ValidationError};
 
 /// Type alias for backwards compatibility with old test code that imported

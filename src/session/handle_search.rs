@@ -5,6 +5,11 @@
 //! cache is incomplete (fewer descriptors than device IDs), the device
 //! list is synced first so searches don't miss devices just because their
 //! descriptor hasn't been fetched yet.
+//!
+//! **Latency (audit F3):** the completeness sync costs *N sequential
+//! round trips* (one in-flight request at a time is a deliberate design
+//! choice) — budget roughly `N × RTT` on a cold cache. Once the
+//! descriptors are cached, searches are pure snapshot scans with no I/O.
 
 use crate::protocol::DeviceId;
 use crate::session::errors::Error;

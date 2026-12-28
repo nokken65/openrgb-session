@@ -46,7 +46,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::events::{parse_event, AckStatus, Event};
 use crate::fingerprint::{DeviceChanges, DeviceFingerprint};
-use crate::protocol::packets::{ControllerData, UpdateLeds};
+use crate::protocol::packets::ControllerData;
 use crate::protocol::{
     write_packet_vectored, ByteReader, ByteWriter, ControllerList, DeviceId, Header, PacketId,
 };
@@ -121,8 +121,11 @@ pub enum Command {
     SetLeds {
         /// Target device.
         device: DeviceId,
-        /// Colors to send.
-        colors: Vec<crate::protocol::Color>,
+        /// Pre-serialized `UpdateLeds` payload (`u32 data_size`, `u16
+        /// num_colors`, colors). F2: the inlet serializes once, so the
+        /// drain pass is a pure memcpy and the queue never holds a
+        /// `Vec<Color>`.
+        payload: Vec<u8>,
         /// Resolves once the frame is accepted by the kernel (or the frame
         /// was coalesced away — then it resolves `Ok(())` immediately).
         reply: oneshot::Sender<Result<(), Error>>,
@@ -232,10 +235,8 @@ pub struct SessionShared {
 pub struct Stats {
     /// Successful (re)connects.
     pub reconnects: AtomicU64,
-    /// Session faults, keyed by variant (see [`fault_index`]).
-    pub faults: [AtomicU64; 8],
-    /// Write deadlines that expired (session fault; audit A1).
-    pub write_timeouts: AtomicU64,
+    /// Session faults, one named counter per [`SessionFault`] variant.
+    pub faults: FaultStats,
     /// LED frames replaced by a newer one before being sent.
     pub frames_coalesced: AtomicU64,
     /// Bytes written to the socket.
@@ -244,17 +245,42 @@ pub struct Stats {
     pub bytes_rx: AtomicU64,
 }
 
-/// Map a fault variant to its stats slot.
-fn fault_index(f: &SessionFault) -> usize {
+/// Session-fault counters, one per [`SessionFault`] variant (audit D5:
+/// named fields replace the old anonymous `[AtomicU64; 8]` slots).
+#[derive(Debug, Default)]
+pub struct FaultStats {
+    /// Peer closed the connection ([`SessionFault::Eof`]).
+    pub eof: AtomicU64,
+    /// Bad header magic or malformed header ([`SessionFault::MalformedHeader`]).
+    pub malformed_header: AtomicU64,
+    /// Frame claimed a size beyond the safety limit
+    /// ([`SessionFault::OversizedFrame`]).
+    pub oversized_frame: AtomicU64,
+    /// Write I/O error ([`SessionFault::WriteIo`]).
+    pub write_io: AtomicU64,
+    /// Read I/O error ([`SessionFault::ReadIo`]).
+    pub read_io: AtomicU64,
+    /// Request reply deadline expired ([`SessionFault::RequestTimeout`]).
+    pub request_timeout: AtomicU64,
+    /// Explicit shutdown ([`SessionFault::Shutdown`]).
+    pub shutdown: AtomicU64,
+    /// Write deadline expired ([`SessionFault::WriteTimeout`], audit A1 —
+    /// a session fault, not a retry).
+    pub write_timeout: AtomicU64,
+}
+
+/// Map a fault to its counter (D5: the named replacement for the old
+/// positional `fault_index`).
+fn fault_cell<'a>(stats: &'a FaultStats, f: &SessionFault) -> &'a AtomicU64 {
     match f {
-        SessionFault::Eof => 0,
-        SessionFault::MalformedHeader { .. } => 1,
-        SessionFault::OversizedFrame { .. } => 2,
-        SessionFault::WriteIo(_) => 3,
-        SessionFault::ReadIo(_) => 4,
-        SessionFault::RequestTimeout(_) => 5,
-        SessionFault::Shutdown => 6,
-        SessionFault::WriteTimeout(_) => 7,
+        SessionFault::Eof => &stats.eof,
+        SessionFault::MalformedHeader { .. } => &stats.malformed_header,
+        SessionFault::OversizedFrame { .. } => &stats.oversized_frame,
+        SessionFault::WriteIo(_) => &stats.write_io,
+        SessionFault::ReadIo(_) => &stats.read_io,
+        SessionFault::RequestTimeout(_) => &stats.request_timeout,
+        SessionFault::Shutdown => &stats.shutdown,
+        SessionFault::WriteTimeout(_) => &stats.write_timeout,
     }
 }
 
@@ -263,20 +289,19 @@ impl Stats {
     pub fn snapshot(&self) -> StatsSnapshot {
         StatsSnapshot {
             reconnects: self.reconnects.load(Ordering::Relaxed),
-            write_timeouts: self.write_timeouts.load(Ordering::Relaxed),
             frames_coalesced: self.frames_coalesced.load(Ordering::Relaxed),
             bytes_tx: self.bytes_tx.load(Ordering::Relaxed),
             bytes_rx: self.bytes_rx.load(Ordering::Relaxed),
-            faults: [
-                self.faults[0].load(Ordering::Relaxed),
-                self.faults[1].load(Ordering::Relaxed),
-                self.faults[2].load(Ordering::Relaxed),
-                self.faults[3].load(Ordering::Relaxed),
-                self.faults[4].load(Ordering::Relaxed),
-                self.faults[5].load(Ordering::Relaxed),
-                self.faults[6].load(Ordering::Relaxed),
-                self.faults[7].load(Ordering::Relaxed),
-            ],
+            faults: FaultSnapshot {
+                eof: self.faults.eof.load(Ordering::Relaxed),
+                malformed_header: self.faults.malformed_header.load(Ordering::Relaxed),
+                oversized_frame: self.faults.oversized_frame.load(Ordering::Relaxed),
+                write_io: self.faults.write_io.load(Ordering::Relaxed),
+                read_io: self.faults.read_io.load(Ordering::Relaxed),
+                request_timeout: self.faults.request_timeout.load(Ordering::Relaxed),
+                shutdown: self.faults.shutdown.load(Ordering::Relaxed),
+                write_timeout: self.faults.write_timeout.load(Ordering::Relaxed),
+            },
         }
     }
 }
@@ -286,16 +311,35 @@ impl Stats {
 pub struct StatsSnapshot {
     /// Successful (re)connects.
     pub reconnects: u64,
-    /// Write deadlines that expired.
-    pub write_timeouts: u64,
     /// Coalesced LED frames.
     pub frames_coalesced: u64,
     /// Bytes written.
     pub bytes_tx: u64,
     /// Bytes read.
     pub bytes_rx: u64,
-    /// Fault counts by slot (see `fault_index`).
-    pub faults: [u64; 8],
+    /// Fault counts, named per variant (audit D5).
+    pub faults: FaultSnapshot,
+}
+
+/// Plain-data view of [`FaultStats`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FaultSnapshot {
+    /// [`SessionFault::Eof`] count.
+    pub eof: u64,
+    /// [`SessionFault::MalformedHeader`] count.
+    pub malformed_header: u64,
+    /// [`SessionFault::OversizedFrame`] count.
+    pub oversized_frame: u64,
+    /// [`SessionFault::WriteIo`] count.
+    pub write_io: u64,
+    /// [`SessionFault::ReadIo`] count.
+    pub read_io: u64,
+    /// [`SessionFault::RequestTimeout`] count.
+    pub request_timeout: u64,
+    /// [`SessionFault::Shutdown`] count.
+    pub shutdown: u64,
+    /// [`SessionFault::WriteTimeout`] count.
+    pub write_timeout: u64,
 }
 
 /// One pending frame in the outbound buffer.
@@ -306,11 +350,9 @@ struct PendingFrame {
     reply: oneshot::Sender<Result<(), Error>>,
 }
 
-/// A queued LED frame: colors + the caller's reply slot.
-type LedFrame = (
-    Vec<crate::protocol::Color>,
-    oneshot::Sender<Result<(), Error>>,
-);
+/// A queued LED frame: the pre-serialized wire payload + the caller's
+/// reply slot (F2: no `Vec<Color>` retained, no serialization at drain).
+type LedFrame = (Vec<u8>, oneshot::Sender<Result<(), Error>>);
 
 /// The actor's mutable state.
 struct Actor {
@@ -642,7 +684,7 @@ impl Actor {
             }
         };
         log::warn!("session fault: {fault}");
-        self.shared.stats.faults[fault_index(&fault)].fetch_add(1, Ordering::Relaxed);
+        fault_cell(&self.shared.stats.faults, &fault).fetch_add(1, Ordering::Relaxed);
         // Fail everything already dequeued into `out_buf` *with the
         // fault* — dropping those senders would leave their callers
         // waiting on a dead oneshot (audit A1 cleanup).
@@ -668,10 +710,25 @@ impl Actor {
         match cmd {
             Command::SetLeds {
                 device,
-                colors,
+                payload,
                 reply,
             } => {
-                if let Err(e) = self.validate_write(device, Target::AllLeds, Some(colors.len())) {
+                // F2: the color count lives in the payload itself — the
+                // UpdateLeds wire format is `u32 data_size`, `u16
+                // num_colors`, colors, and the inlet serializes via
+                // `UpdateLeds::serialize_colors`, so the offset is
+                // guaranteed. Validation stays authoritative in the actor.
+                let Some(count_bytes) = payload.get(4..6) else {
+                    let _ = reply.send(Err(Error::Protocol(
+                        crate::error::ProtocolError::UnexpectedEof {
+                            needed: 6,
+                            got: payload.len(),
+                        },
+                    )));
+                    return LoopOutcome::Continue;
+                };
+                let count = u16::from_le_bytes([count_bytes[0], count_bytes[1]]) as usize;
+                if let Err(e) = self.validate_write(device, Target::AllLeds, Some(count)) {
                     let _ = reply.send(Err(e));
                     return LoopOutcome::Continue;
                 }
@@ -683,7 +740,7 @@ impl Actor {
                 // PendingWrite are usable, and high-FPS loops must not
                 // pay a snapshot swap per frame.
                 self.freshness.insert(device, Freshness::PendingWrite);
-                if self.led_frames.insert(device, (colors, reply)).is_some() {
+                if self.led_frames.insert(device, (payload, reply)).is_some() {
                     self.shared
                         .stats
                         .frames_coalesced
@@ -1062,11 +1119,9 @@ impl Actor {
                     // and the actor reconnects. The old behaviour (keep
                     // `out_off`, retry behind the caller's back) broke
                     // the "error means not delivered" contract and could
-                    // duplicate FLASH-mutating operations.
-                    self.shared
-                        .stats
-                        .write_timeouts
-                        .fetch_add(1, Ordering::Relaxed);
+                    // duplicate FLASH-mutating operations. The counter
+                    // lives in `faults.write_timeout` — on_fault counts
+                    // it (D5: one counter per fault variant).
                     self.on_fault(Error::Session(SessionFault::WriteTimeout(
                         self.cfg.write_timeout,
                     )));
@@ -1095,30 +1150,15 @@ impl Actor {
         // Then LED frames (latest state wins; older queued frames for the
         // same device were already replaced at insert time).
         //
-        // P5 note: no explicit size check needed here — `num_colors` is
-        // a `u16` wire counter (`serialize_colors` rejects more), so a
-        // frame is bounded by ~256 KB, far below `MAX_PACKET_SIZE`.
-        for (device, (colors, tx)) in self.led_frames.drain() {
-            // UpdateLeds wire format (see `UpdateLeds::serialize_colors`):
-            //   u32 data_size (= 4 + 2 + 4*n), u16 num_colors, [r,g,b,0]*n
-            // The header's device id is the *target* device — the payload
-            // carries no device field of its own.
-            let mut w = ByteWriter::with_capacity(6 + colors.len() * 4);
-            match UpdateLeds::serialize_colors(&colors, &mut w) {
-                Ok(()) => {
-                    let bytes = w.into_bytes();
-                    let header = Header::new(PacketId::UpdateLeds, device, bytes.len() as u32);
-                    self.out_buf.extend_from_slice(&header.serialize());
-                    self.out_buf.extend_from_slice(&bytes);
-                    self.out_replies.push(tx);
-                }
-                Err(e) => {
-                    // e.g. TooManyItems (n > u16::MAX). Reject just this
-                    // frame and keep draining the rest of the batch.
-                    log::warn!("skipping LED frame for {device:?}: {e}");
-                    let _ = tx.send(Err(Error::Protocol(e)));
-                }
-            }
+        // F2: frames are pre-serialized at the inlet
+        // (`set_leds_unchecked` → `UpdateLeds::serialize_colors`), so
+        // this is a pure memcpy — and P5's size bound came with it: the
+        // `u16` counter was validated there, far below `MAX_PACKET_SIZE`.
+        for (device, (payload, tx)) in self.led_frames.drain() {
+            let header = Header::new(PacketId::UpdateLeds, device, payload.len() as u32);
+            self.out_buf.extend_from_slice(&header.serialize());
+            self.out_buf.extend_from_slice(&payload);
+            self.out_replies.push(tx);
         }
 
         true
@@ -1585,20 +1625,24 @@ mod tests {
         Actor::new(SessionConfig::default(), test_shared(), ftx)
     }
 
-    /// Golden-wire regression (audit C4): the actor-built `UpdateLeds` frame
-    /// must match `UpdateLeds::serialize_colors` — u32 data_size, u16
-    /// num_colors, [r,g,b,0]*n — with the *target* device in the header.
-    /// The old (wrong) layout was u32 1 + u32 device + u32 count + colors
-    /// with a hardcoded DeviceId(0) header.
+    /// Golden-wire regression (audit C4, reshaped by F2): the actor-spliced
+    /// `UpdateLeds` frame must be the wire payload (u32 data_size, u16
+    /// num_colors, [r,g,b,0]*n — produced at the inlet by
+    /// `UpdateLeds::serialize_colors`) behind a header carrying the
+    /// *target* device. The old (wrong) layout was u32 1 + u32 device +
+    /// u32 count + colors with a hardcoded DeviceId(0) header.
     #[test]
     fn golden_update_leds_frame() {
         let mut actor = test_actor();
         let (tx, mut rx) = oneshot::channel();
-        let colors = vec![
-            crate::protocol::Color::new(0xFF, 0x00, 0x00),
-            crate::protocol::Color::new(0x00, 0xFF, 0x00),
+        // The inlet-serialized payload for two colors (red, green).
+        let payload: Vec<u8> = vec![
+            0x0E, 0x00, 0x00, 0x00, // data_size = 14
+            0x02, 0x00, // 2 colors
+            0xFF, 0x00, 0x00, 0x00, // red
+            0x00, 0xFF, 0x00, 0x00, // green
         ];
-        actor.led_frames.insert(DeviceId(1), (colors, tx));
+        actor.led_frames.insert(DeviceId(1), (payload, tx));
 
         assert!(actor.serialize_pending());
 
@@ -1607,12 +1651,10 @@ mod tests {
             0x4F, 0x52, 0x47, 0x42, 0x01, 0x00, 0x00, 0x00, 0x1A, 0x04, 0x00, 0x00, 0x0E, 0x00,
             0x00, 0x00,
         ];
-        // payload: data_size 14 | 2 colors | red | green
-        let payload: Vec<u8> = vec![
-            0x0E, 0x00, 0x00, 0x00, 0x02, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00,
-        ];
         let mut expected = header;
-        expected.extend_from_slice(&payload);
+        expected.extend_from_slice(&[
+            0x0E, 0x00, 0x00, 0x00, 0x02, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00,
+        ]);
         assert_eq!(actor.out_buf, expected);
         // The caller's reply slot is queued for post-write resolution.
         assert_eq!(actor.out_replies.len(), 1);
@@ -1665,23 +1707,11 @@ mod tests {
             .is_none());
     }
 
-    /// An LED frame with more colors than the u16 wire counter allows must
-    /// be rejected with `TooManyItems` on *its* reply channel, leaving the
-    /// rest of the batch (and the session) intact.
-    #[test]
-    fn serialize_pending_rejects_oversized_led_frame() {
-        let mut actor = test_actor();
-        let (tx, mut rx) = oneshot::channel();
-        let colors = vec![crate::protocol::Color::new(0, 0, 0); 65_537]; // > u16::MAX
-        actor.led_frames.insert(DeviceId(2), (colors, tx));
-
-        assert!(actor.serialize_pending());
-        assert!(actor.out_buf.is_empty(), "nothing may be serialized");
-        match rx.try_recv() {
-            Ok(Err(Error::Protocol(crate::error::ProtocolError::TooManyItems { .. }))) => {}
-            other => panic!("expected TooManyItems on the reply channel, got {other:?}"),
-        }
-    }
+    // (The old `serialize_pending_rejects_oversized_led_frame` test is
+    // gone with F2: oversize is now impossible by construction — the
+    // inlet serializes through `UpdateLeds::serialize_colors`, which
+    // rejects > u16::MAX colors with `TooManyItems` before a command is
+    // ever queued; see `protocol::packets::update_leds` tests.)
 
     /// C1 regression: a frame read future dropped mid-frame (the `select!`
     /// cmd branch won) must not lose the bytes already consumed — a command
@@ -1758,10 +1788,11 @@ mod tests {
         actor.write = Some(write);
 
         let (ltx, mut lrx) = oneshot::channel();
-        actor.led_frames.insert(
-            DeviceId(1),
-            (vec![crate::protocol::Color::new(1, 2, 3)], ltx),
-        );
+        // Minimal valid UpdateLeds payload (0 colors) — content is
+        // irrelevant, the fault must fail the reply anyway.
+        actor
+            .led_frames
+            .insert(DeviceId(1), (vec![6, 0, 0, 0, 0, 0], ltx));
         let (ctx, mut crx) = oneshot::channel();
         actor.control_queue.push_back(PendingFrame {
             bytes: vec![0; 16],
@@ -1970,7 +2001,11 @@ mod tests {
             actor
                 .handle_command(Command::SetLeds {
                     device: DeviceId(1),
-                    colors: vec![crate::protocol::Color::new(1, 2, 3); 2],
+                    payload: vec![
+                        0x0E, 0x00, 0x00, 0x00, // data_size 14
+                        0x02, 0x00, // 2 colors
+                        0x01, 0x02, 0x03, 0x00, 0x01, 0x02, 0x03, 0x00,
+                    ],
                     reply: tx,
                 })
                 .await;
@@ -1990,7 +2025,11 @@ mod tests {
             actor
                 .handle_command(Command::SetLeds {
                     device: DeviceId(1),
-                    colors: vec![crate::protocol::Color::new(1, 2, 3); 2],
+                    payload: vec![
+                        0x0E, 0x00, 0x00, 0x00, // data_size 14
+                        0x02, 0x00, // 2 colors
+                        0x01, 0x02, 0x03, 0x00, 0x01, 0x02, 0x03, 0x00,
+                    ],
                     reply: tx,
                 })
                 .await;
@@ -2108,7 +2147,15 @@ mod tests {
                 Ok(Err(Error::Session(SessionFault::WriteTimeout(_)))) => {}
                 other => panic!("expected a WriteTimeout fault on the reply, got {other:?}"),
             }
-            assert_eq!(actor.shared.stats.write_timeouts.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                actor
+                    .shared
+                    .stats
+                    .faults
+                    .write_timeout
+                    .load(Ordering::Relaxed),
+                1
+            );
         }
 
         /// A5 regression: server pushes that arrive *during* the handshake

@@ -87,10 +87,15 @@ jobs:
     runs-on: ubuntu-latest
     # Known-RUSTSEC advisories in the dependency tree must fail CI.
     # cargo-audit is the standard tool; the advisory DB is fetched fresh
+    # on every run. D9: a prebuilt binary via taiki-e/install-action
+    # (cached across runs) instead of compiling cargo-audit from source
     # on every run.
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
       - name: cargo audit
-        run: cargo install cargo-audit --locked && cargo audit
+        run: cargo audit

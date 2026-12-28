@@ -38,8 +38,8 @@ pub use protocol::{
     UpdateZoneLeds, UpdateZoneMode, ZoneData, ZoneSegment, ZoneType,
 };
 pub use session::{
-    Client, Freshness, LookupError, SessionConfig, SessionFault, Snapshot, StatsSnapshot,
-    ValidationError,
+    Client, FaultSnapshot, Freshness, LookupError, SessionConfig, SessionFault, Snapshot,
+    StatsSnapshot, ValidationError,
 };
 
 #[cfg(feature = "test-utils")]

@@ -159,10 +159,13 @@ pub enum Event {
 
     /// A profile is about to load.
     ///
-    /// The connection's reader task ACKs this packet **immediately** on
-    /// arrival (before the event is queued), so the server is never
-    /// blocked on a slow consumer. The event is still surfaced for
-    /// observability — consumers don't need to ACK anything themselves.
+    /// The session actor auto-ACKs this packet **immediately** on
+    /// arrival (the ACK bytes are queued for the drain pass, before the
+    /// event is broadcast), so the server is never blocked on a slow
+    /// consumer. The event is still surfaced for observability —
+    /// consumers don't need to ACK anything themselves. Even a push that
+    /// lands *during* the handshake is replayed through the same path
+    /// once the session is up (audit A5).
     ProfileAboutToLoad,
 
     /// Profile list changed; payload is the new list.
@@ -182,16 +185,19 @@ pub enum Event {
         text: String,
     },
 
-    /// A response packet that matched no in-flight request and isn't an
-    /// event — e.g. a late reply to a request that already timed out
-    /// *after* its tombstone expired or was reset, or an unsolicited
-    /// server packet.
+    /// A response packet that matched no in-flight request and isn't a
+    /// known event — e.g. an unsolicited server packet, or an `Ack` that
+    /// matches no queued request.
     ///
-    /// Replies arriving while a tombstone is still live (before the TTL
-    /// expires) are absorbed by the connection and never surface here.
-    /// Surfaced instead of failing the request/event loop, so one stray
-    /// packet can't kill a long-running consumer. Inspect `packet_id`/
-    /// `payload` if you care to correlate it.
+    /// A late reply to a *timed-out* request no longer surfaces here: a
+    /// request timeout invalidates the session
+    /// ([`SessionFault::RequestTimeout`](crate::session::SessionFault::RequestTimeout))
+    /// and the socket is dropped, so the old reply physically cannot
+    /// arrive on the live one (the tombstone/TTL machinery this variant
+    /// used to describe is gone). Surfaced instead of failing the
+    /// event stream, so one stray packet can't kill a long-running
+    /// consumer. Inspect `packet_id`/`payload` if you care to correlate
+    /// it.
     UnknownResponse {
         /// Device the packet was addressed to.
         device_id: DeviceId,
@@ -201,18 +207,16 @@ pub enum Event {
         payload: Vec<u8>,
     },
 
-    /// The connection's event queue overflowed and `count` events were
-    /// dropped to make room for newer ones.
+    /// A subscriber fell behind the event broadcast and `count` events
+    /// were dropped for it.
     ///
-    /// The queue uses a drop-*oldest* policy (the newest state always wins,
-    /// which matters for animation frames and `DeviceListUpdated`), so the
-    /// dropped events are the *oldest* ones. A `Lagged` marker is queued
-    /// after each overflow burst so consumers know their view may be
-    /// incomplete and should re-sync (e.g. call [`refresh_device_ids`] or
-    /// re-fetch controller data).
-    ///
-    /// The marker is delivered by `Client::next_event()`; callers reading
-    /// the raw [`Client::subscribe`](crate::session::Client::subscribe)
+    /// The broadcast channel uses a drop-*oldest* policy for lagging
+    /// receivers (the newest state always wins, which matters for
+    /// animation frames and `DeviceListUpdated`). `Client::next_event()`
+    /// resolves with this marker instead of an I/O error so consumers
+    /// know their view may be incomplete and should re-sync (e.g. call
+    /// [`refresh_device_ids`] or re-fetch controller data). Callers
+    /// reading the raw [`Client::subscribe`](crate::session::Client::subscribe)
     /// channel get tokio's `RecvError::Lagged` instead.
     ///
     /// [`refresh_device_ids`]: crate::session::Client::refresh_device_ids

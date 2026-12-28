@@ -52,16 +52,27 @@ async fn connect() -> Client {
 }
 
 /// Fetch all controllers and return cloned data for convenience.
+///
+/// T2: after the C6 fix (`refresh_device_ids` guarantees *usable* state —
+/// ids **and** their descriptors), every id must have a cached descriptor;
+/// a missing one means the guarantee regressed.
 async fn synced_devices(client: &Client) -> Vec<(DeviceId, Arc<ControllerData>)> {
     client
         .refresh_device_ids()
         .await
         .expect("refresh_device_ids");
     let snap = client.snapshot().await;
-    snap.ids
+    let devices: Vec<(DeviceId, Arc<ControllerData>)> = snap
+        .ids
         .iter()
         .filter_map(|id| snap.controller(*id).map(|d| (*id, d)))
-        .collect()
+        .collect();
+    assert_eq!(
+        devices.len(),
+        snap.ids.len(),
+        "refresh must leave every device id with a descriptor"
+    );
+    devices
 }
 
 /// Restore a controller to its pre-test colors and active mode (best-effort).

@@ -56,10 +56,16 @@ impl Client {
         device: DeviceId,
         colors: &[Color],
     ) -> Result<(), Error> {
+        // F2: serialize once, at the inlet — the actor queues the wire
+        // payload directly (no `Vec<Color>` copy, no serialization in the
+        // drain pass). An over-large color list fails here, before the
+        // command is even sent.
+        let mut w = ByteWriter::with_capacity(6 + colors.len() * 4);
+        UpdateLeds::serialize_colors(colors, &mut w).map_err(Error::Protocol)?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.send_cmd_pub(crate::session::actor::Command::SetLeds {
             device,
-            colors: colors.to_vec(),
+            payload: w.into_bytes(),
             reply: tx,
         })
         .await?;

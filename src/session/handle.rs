@@ -227,6 +227,18 @@ impl Client {
     }
 
     /// Resync: refresh IDs + re-fetch descriptors; report changes.
+    ///
+    /// **Latency (audit F3):** one in-flight request at a time is a
+    /// deliberate design choice, so a resync costs *N+1 sequential round
+    /// trips* (the ID list + one descriptor fetch per device) — budget
+    /// roughly `N × RTT` on top of the localhost baseline. For 10+
+    /// devices prefer reacting to [`Event::DeviceListUpdated`] /
+    /// `DetectionComplete` and resyncing only when the set actually
+    /// changed.
+    ///
+    /// The resync is **all-or-nothing**: if the refresh or any descriptor
+    /// fetch fails, the previous state is restored intact and the error
+    /// is returned (audit A6).
     pub async fn resync(&self) -> Result<DeviceChanges, Error> {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(Command::Resync { reply: tx }).await?;

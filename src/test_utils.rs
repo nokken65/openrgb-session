@@ -302,6 +302,21 @@ async fn handle_connection(
     let (mut read, write) = stream.into_split();
     *current_write.lock().await = Some(write);
 
+    // D8: a real OpenRGB server announces its name right after the
+    // connection (SetServerName, NUL-terminated) — often *before* the
+    // client finishes its handshake. Push it here so the mock exercises
+    // the production path: the frame lands in the handshake's `skipped`
+    // list and must come back through the A5 replay.
+    let name = b"MockServer\0";
+    let header = Header::new(PacketId::SetServerName, DeviceId(0), name.len() as u32);
+    {
+        let mut w = current_write.lock().await;
+        if let Some(w) = w.as_mut() {
+            let _ = w.write_all(&header.serialize()).await;
+            let _ = w.write_all(name).await;
+        }
+    }
+
     loop {
         match read_packet(&mut read).await {
             Ok((header, payload)) => {
@@ -933,10 +948,18 @@ mod tests {
             server.emit_device_list_updated().await.unwrap();
         }
 
-        let ev = tokio::time::timeout(Duration::from_secs(2), client.next_event())
-            .await
-            .expect("next_event must not hang on a lagged subscription")
-            .expect("lag must surface as Ok(Event::Lagged), not an error");
+        // MockServer announces SetServerName on connect (D8, like a real
+        // server), so the first buffered event may be that one — drain
+        // until the burst's Lagged marker shows up (bounded).
+        let ev = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), client.next_event())
+                .await
+                .expect("next_event must not hang on a lagged subscription")
+                .expect("lag must surface as Ok(Event::Lagged), not an error");
+            if matches!(ev, Event::Lagged { .. }) {
+                break ev;
+            }
+        };
         assert!(
             matches!(ev, Event::Lagged { count } if count >= 1),
             "expected a Lagged marker, got {ev:?}"

@@ -38,12 +38,11 @@ async fn main() -> Result<(), Error> {
 
     let mut rx = client.subscribe();
     loop {
-        let event = tokio::select! {
-            ev = rx.recv() => match ev {
-                Ok(ev) => ev,
-                // All Client handles dropped: nothing left to watch.
-                Err(_) => break,
-            },
+        // D9: a single-branch `select!` is just an `await` — the only
+        // exit is the channel closing (all Client handles dropped).
+        let event = match rx.recv().await {
+            Ok(ev) => ev,
+            Err(_) => break,
         };
         handle(&client, event).await?;
     }
