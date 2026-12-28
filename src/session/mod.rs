@@ -10,7 +10,7 @@
 //!          │                           │  • freshness / Outbound writer  │
 //!          │ snapshot (Arc clone)      │  • single writer of state       │
 //!          ▼                           └─────────────────────────────────┘
-//!   RwLock<Arc<Snapshot>>  ◄──────────────── publish on real change (A7)
+//!   ArcSwap<Snapshot>  ◄──────────────── publish on real change (A7)
 //! ```
 //!
 //! What this gives *by construction*:
@@ -19,10 +19,10 @@
 //!    oneshot; dropping it never cancels a network operation or mutates
 //!    session state. No poison guards, no tombstones.
 //! 2. **Single writer** — cache/ids/freshness belong to the actor task
-//!    alone; no guards are held across any await. Readers borrow the COW
-//!    snapshot through a `std::sync::RwLock` whose critical section is
-//!    only an `Arc` clone/swap (nanoseconds), and publication can never
-//!    be skipped (audit A7).
+//!    alone; no guards are held across any await. Readers load the COW
+//!    snapshot through an `arc_swap::ArcSwap` — a wait-free atomic load
+//!    (no lock, no poison; audit v3 §3.1/§3.2) — and publication can
+//!    never be skipped (audit A7).
 //! 3. **Consistency without the app reading events** — `SignalUpdate`,
 //!    `Ack`, `DeviceListUpdated` are applied to state *inside the actor*;
 //!    the broadcast stream is best-effort notification only.

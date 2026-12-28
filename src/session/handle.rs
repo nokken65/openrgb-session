@@ -77,19 +77,19 @@ impl Client {
 
     // ── Reads (no actor round-trip) ─────────────────────────────────────
 
-    /// Borrow the current snapshot (A7: `std` RwLock — the critical
-    /// section is an Arc clone, so a blocking lock is fine; poison is
-    /// ignored so a panicked reader can never wedge the API).
-    fn snap(&self) -> std::sync::RwLockReadGuard<'_, Arc<Snapshot>> {
-        self.shared
-            .snapshot
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+    /// Current snapshot — a wait-free atomic `Arc` load (audit v3
+    /// §3.1/§3.2: `ArcSwap` replaced the old `RwLock<Arc<Snapshot>>`, so
+    /// there is no lock, no cache-line bouncing between readers, and no
+    /// poison to tolerate). `Guard::into_inner` converts the load guard
+    /// into the owned `Arc` (arc-swap 1.9: `ArcSwap<T>` wraps `Arc<T>`,
+    /// so `load()` yields a guard over it).
+    fn snap(&self) -> Arc<Snapshot> {
+        arc_swap::Guard::into_inner(self.shared.snapshot.load())
     }
 
     /// Current snapshot (O(1) `Arc` clone).
     pub async fn snapshot(&self) -> Arc<Snapshot> {
-        self.snap().clone()
+        self.snap()
     }
 
     /// Known device IDs (from the latest snapshot).

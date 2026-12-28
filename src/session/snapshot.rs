@@ -34,8 +34,10 @@ pub enum Freshness {
 
 /// Immutable snapshot of session state.
 ///
-/// Published by the actor via `RwLock<Arc<Snapshot>>`. Readers clone the Arc
-/// (O(1)) and get a consistent view without blocking writers.
+/// Published by the actor via [`arc_swap::ArcSwap`](https://docs.rs/arc-swap)
+/// (audit v3 §3.1: wait-free reader loads, no lock, no poison). Readers
+/// clone the `Arc` (O(1)) and get a consistent view without blocking
+/// writers.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     /// Ordered list of known device IDs.

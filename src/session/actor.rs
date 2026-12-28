@@ -225,12 +225,14 @@ pub enum Command {
 pub struct SessionShared {
     /// Published snapshot (COW: the actor swaps the `Arc`, readers clone).
     ///
-    /// `std::sync::RwLock` (audit A7): the critical sections are an Arc
-    /// clone / swap — nanoseconds — so a blocking lock is cheaper than
-    /// the old try-write-and-spin, and publication can never be silently
-    /// skipped (the old code dropped the update after 64 failed spins
-    /// and the snapshot lagged behind).
-    pub snapshot: std::sync::RwLock<Arc<Snapshot>>,
+    /// `arc_swap::ArcSwap` (audit v3 §3.1/§3.2): readers do a wait-free
+    /// atomic `load()` — no lock, no cache-line bouncing between readers,
+    /// and no poison to ignore (the old `RwLock<Arc<Snapshot>>` needed an
+    /// `unwrap_or_else(into_inner)` everywhere just to survive a panicked
+    /// reader). Publication can never be silently skipped — the old
+    /// try-write-and-spin dropped the update after 64 failed spins and the
+    /// snapshot lagged behind.
+    pub snapshot: arc_swap::ArcSwap<Snapshot>,
     /// Best-effort event notifications (semantics already applied by the actor).
     pub events: broadcast::Sender<Event>,
     /// Persistent subscription backing `Client::next_event`: created at
@@ -434,7 +436,7 @@ pub fn spawn(
     let (first_tx, first_rx) = oneshot::channel();
     let (events, first_events_rx) = broadcast::channel(cfg.event_capacity.max(1));
     let shared = Arc::new(SessionShared {
-        snapshot: std::sync::RwLock::new(Arc::new(Snapshot::empty())),
+        snapshot: arc_swap::ArcSwap::from_pointee(Snapshot::empty()),
         events,
         events_rx: tokio::sync::Mutex::new(first_events_rx),
         dead: AtomicBool::new(false),
@@ -1477,12 +1479,12 @@ impl Actor {
 
     /// Publish the current state as a new snapshot (COW swap).
     ///
-    /// A7: blocking `std` write lock with a nanosecond critical section —
-    /// the actor is the only writer and readers only clone an `Arc`. The
-    /// old tokio try-write-and-spin could *silently skip* the publication
-    /// after 64 failed spins, leaving the snapshot behind; a blocking lock
-    /// cannot. Poison is ignored: a panicked reader must not wedge the
-    /// publisher.
+    /// A7: wait-free `ArcSwap` store — the actor is the only writer and
+    /// readers only clone an `Arc` on `load()`. The old tokio
+    /// try-write-and-spin could *silently skip* the publication after 64
+    /// failed spins, leaving the snapshot behind; a store cannot. And
+    /// unlike the `RwLock` it replaced, there is no poison to ignore: a
+    /// panicked reader can never wedge the publisher (audit v3 §3.2).
     fn publish_snapshot(&self) {
         let snap = Snapshot {
             ids: self.ids.clone().into_boxed_slice().into(),
@@ -1491,12 +1493,7 @@ impl Actor {
             server_flags: self.server_flags,
             generation: self.generation,
         };
-        let mut guard = self
-            .shared
-            .snapshot
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        *guard = Arc::new(snap);
+        self.shared.snapshot.store(Arc::new(snap));
     }
 
     /// Graceful close: bounded write flush, then drop the socket.
@@ -1639,7 +1636,7 @@ mod tests {
     fn test_shared() -> Arc<SessionShared> {
         let (events, rx) = broadcast::channel(4);
         Arc::new(SessionShared {
-            snapshot: std::sync::RwLock::new(Arc::new(Snapshot::empty())),
+            snapshot: arc_swap::ArcSwap::from_pointee(Snapshot::empty()),
             events,
             events_rx: tokio::sync::Mutex::new(rx),
             dead: AtomicBool::new(false),
@@ -1925,13 +1922,7 @@ mod tests {
         async fn wait_generation(shared: &Arc<SessionShared>, gen: u64) {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             loop {
-                if shared
-                    .snapshot
-                    .read()
-                    .expect("snapshot lock poisoned")
-                    .generation
-                    >= gen
-                {
+                if shared.snapshot.load().generation >= gen {
                     return;
                 }
                 assert!(
