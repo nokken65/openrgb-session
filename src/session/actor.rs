@@ -38,7 +38,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
 
 use crate::events::{parse_event, AckStatus, Event};
 use crate::fingerprint::{DeviceChanges, DeviceFingerprint};
-use crate::protocol::packets::ControllerData;
+use crate::protocol::packets::{ControllerData, UpdateLeds};
 use crate::protocol::{
     write_packet_vectored, ByteReader, ByteWriter, ControllerList, DeviceId, Header, PacketId,
 };
@@ -236,7 +236,7 @@ impl Stats {
     }
 }
 
-/// Plain-data view of [`Stats`].
+/// Plain-data view of the actor's atomic operation counters.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StatsSnapshot {
     /// Successful (re)connects.
@@ -382,7 +382,15 @@ impl Actor {
                                 (header.packet_size as u64) + 16,
                                 Ordering::Relaxed,
                             );
-                            self.handle_frame(header, payload);
+                            if let Some(ack) = self.handle_frame(header, payload) {
+                                // Queue with the other outbound frames; the
+                                // post-iteration drain flushes them in order.
+                                let (tx, _rx) = oneshot::channel();
+                                self.control_queue.push_back(PendingFrame {
+                                    bytes: ack,
+                                    reply: tx,
+                                });
+                            }
                             LoopOutcome::Continue
                         }
                         Err(e) => {
@@ -642,7 +650,21 @@ impl Actor {
                         return Ok(body);
                     }
                     // Not the reply — route as event/push.
-                    self.handle_frame(header, body);
+                    if let Some(ack) = self.handle_frame(header, body) {
+                        // Flush the ACK immediately: the server may block on
+                        // it before sending the reply we're awaiting, so
+                        // queueing it would deadlock until the request
+                        // deadline. A write failure is a session fault.
+                        if let Err(e) = write.write_all(&ack).await {
+                            let e = Error::Session(SessionFault::WriteIo(e));
+                            self.on_fault(e.clone_err());
+                            return Err(e);
+                        }
+                        self.shared
+                            .stats
+                            .bytes_tx
+                            .fetch_add(ack.len() as u64, Ordering::Relaxed);
+                    }
                 }
                 _ = &mut deadline => {
                     let e = Error::Session(SessionFault::RequestTimeout(self.cfg.request_timeout));
@@ -654,20 +676,18 @@ impl Actor {
         }
     }
 
-    /// Route one inbound frame: auto-ACKs, then event semantics + broadcast.
-    fn handle_frame(&mut self, header: Header, payload: Vec<u8>) {
+    /// Route one inbound frame: event semantics + broadcast.
+    ///
+    /// Returns the serialized auto-ACK when the packet is a
+    /// [`ProfileAboutToLoad`](PacketId::ProfileAboutToLoad) (the server
+    /// blocks on it before continuing), or `None` for every other packet.
+    /// The *caller* flushes it: [`request_on_wire`](Self::request_on_wire)
+    /// writes it immediately (the awaited reply is gated on it), while the
+    /// main loop queues it with the other outbound frames.
+    fn handle_frame(&mut self, header: Header, payload: Vec<u8>) -> Option<Vec<u8>> {
         // Auto-ACK ProfileAboutToLoad so the server never blocks on us.
-        // Queued into the outbound buffer (ordered with other writes); a
-        // failed ACK surfaces through the normal write path.
-        if header.packet_id == PacketId::ProfileAboutToLoad {
-            let (tx, _rx) = oneshot::channel();
-            self.control_queue.push_back(PendingFrame {
-                bytes: Header::new(PacketId::Ack, header.device_id, 0)
-                    .serialize()
-                    .to_vec(),
-                reply: tx,
-            });
-        }
+        let ack = (header.packet_id == PacketId::ProfileAboutToLoad)
+            .then(|| auto_ack_bytes(header.packet_id, header.device_id));
 
         match parse_event(header.packet_id, header.device_id, &payload) {
             Some(Ok(event)) => {
@@ -687,6 +707,7 @@ impl Actor {
                 );
             }
         }
+        ack
     }
 
     /// Serialize queued frames into `out_buf` and write with a deadline.
@@ -779,23 +800,26 @@ impl Actor {
         // Then LED frames (latest state wins; older queued frames for the
         // same device were already replaced at insert time).
         for (device, (colors, tx)) in self.led_frames.drain() {
-            // UpdateLeds payload: u32 num_devices + per-device
-            // (u32 id, u32 count, colors...). Single device here.
-            // Wire format is little-endian; ByteWriter handles packing.
-            let mut w = ByteWriter::with_capacity(12 + colors.len() * 4);
-            // num_devices = 1
-            w.write_u32(1);
-            // device id
-            w.write_u32(device.raw());
-            // color count
-            w.write_u32(colors.len() as u32);
-            // colors
-            w.write_colors(&colors);
-            let bytes = w.into_bytes();
-            let header = Header::new(PacketId::UpdateLeds, DeviceId(0), bytes.len() as u32);
-            self.out_buf.extend_from_slice(&header.serialize());
-            self.out_buf.extend_from_slice(&bytes);
-            self.out_replies.push(tx);
+            // UpdateLeds wire format (see `UpdateLeds::serialize_colors`):
+            //   u32 data_size (= 4 + 2 + 4*n), u16 num_colors, [r,g,b,0]*n
+            // The header's device id is the *target* device — the payload
+            // carries no device field of its own.
+            let mut w = ByteWriter::with_capacity(6 + colors.len() * 4);
+            match UpdateLeds::serialize_colors(&colors, &mut w) {
+                Ok(()) => {
+                    let bytes = w.into_bytes();
+                    let header = Header::new(PacketId::UpdateLeds, device, bytes.len() as u32);
+                    self.out_buf.extend_from_slice(&header.serialize());
+                    self.out_buf.extend_from_slice(&bytes);
+                    self.out_replies.push(tx);
+                }
+                Err(e) => {
+                    // e.g. TooManyItems (n > u16::MAX). Reject just this
+                    // frame and keep draining the rest of the batch.
+                    log::warn!("skipping LED frame for {device:?}: {e}");
+                    let _ = tx.send(Err(Error::Protocol(e)));
+                }
+            }
         }
 
         true
@@ -1093,6 +1117,23 @@ enum LoopOutcome {
     Exit,
 }
 
+/// Build the auto-ACK frame for a received packet.
+///
+/// Wire format (mirrors [`crate::events::parse_ack`]): `u32 acked_packet_id`
+/// followed by `u32 status`, where `0` means success. An empty Ack (the old
+/// behaviour) is a protocol violation — the peer reads two `u32`s and would
+/// run past the packet — so the payload is always 8 bytes.
+fn auto_ack_bytes(acked: PacketId, device: DeviceId) -> Vec<u8> {
+    let mut w = ByteWriter::with_capacity(8);
+    w.write_u32(acked.as_raw());
+    w.write_u32(0); // status: ok
+    let payload = w.into_bytes();
+    let mut bytes = Vec::with_capacity(crate::protocol::HEADER_SIZE + payload.len());
+    bytes.extend_from_slice(&Header::new(PacketId::Ack, device, payload.len() as u32).serialize());
+    bytes.extend_from_slice(&payload);
+    bytes
+}
+
 /// Read one full frame with diagnosed failures.
 async fn read_frame(read: &mut OwnedReadHalf) -> Result<(Header, Vec<u8>), Error> {
     let mut header_buf = [0u8; 16];
@@ -1179,6 +1220,121 @@ impl CloneFault for Error {
                 log::debug!("cloning non-clonable error as Io: {other}");
                 Error::Io(std::io::Error::other(other.to_string()))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_shared() -> Arc<SessionShared> {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (events, _rx) = broadcast::channel(4);
+        Arc::new(SessionShared {
+            snapshot: RwLock::new(Arc::new(Snapshot::empty())),
+            events,
+            cmd_tx,
+            dead: AtomicBool::new(false),
+            stats: Stats::default(),
+        })
+    }
+
+    /// Golden-wire regression (audit C4): the actor-built `UpdateLeds` frame
+    /// must match `UpdateLeds::serialize_colors` — u32 data_size, u16
+    /// num_colors, [r,g,b,0]*n — with the *target* device in the header.
+    /// The old (wrong) layout was u32 1 + u32 device + u32 count + colors
+    /// with a hardcoded DeviceId(0) header.
+    #[test]
+    fn golden_update_leds_frame() {
+        let mut actor = Actor::new(SessionConfig::default(), test_shared());
+        let (tx, mut rx) = oneshot::channel();
+        let colors = vec![
+            crate::protocol::Color::new(0xFF, 0x00, 0x00),
+            crate::protocol::Color::new(0x00, 0xFF, 0x00),
+        ];
+        actor.led_frames.insert(DeviceId(1), (colors, tx));
+
+        assert!(actor.serialize_pending());
+
+        // header: magic | device 1 | UpdateLeds (1050) | size 14
+        let header: Vec<u8> = vec![
+            0x4F, 0x52, 0x47, 0x42, 0x01, 0x00, 0x00, 0x00, 0x1A, 0x04, 0x00, 0x00, 0x0E, 0x00,
+            0x00, 0x00,
+        ];
+        // payload: data_size 14 | 2 colors | red | green
+        let payload: Vec<u8> = vec![
+            0x0E, 0x00, 0x00, 0x00, 0x02, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00,
+        ];
+        let mut expected = header;
+        expected.extend_from_slice(&payload);
+        assert_eq!(actor.out_buf, expected);
+        // The caller's reply slot is queued for post-write resolution.
+        assert_eq!(actor.out_replies.len(), 1);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+
+    /// Golden-wire regression (audit C5): the auto-ACK for
+    /// ProfileAboutToLoad must be a full 8-byte Ack payload — u32
+    /// acked_packet_id (159) + u32 status (0) — not an empty Ack (the old
+    /// behaviour made the peer read two u32s past the packet).
+    #[test]
+    fn golden_auto_ack_bytes() {
+        let bytes = auto_ack_bytes(PacketId::ProfileAboutToLoad, DeviceId(3));
+        // header: magic | device 3 | Ack (10) | size 8
+        let header: Vec<u8> = vec![
+            0x4F, 0x52, 0x47, 0x42, 0x03, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x08, 0x00,
+            0x00, 0x00,
+        ];
+        // payload: acked 159 (ProfileAboutToLoad) | status ok
+        let payload: Vec<u8> = vec![0x9F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let mut expected = header;
+        expected.extend_from_slice(&payload);
+        assert_eq!(bytes, expected);
+    }
+
+    /// `handle_frame` must return the ACK bytes for ProfileAboutToLoad (the
+    /// caller flushes them) and `None` for everything else.
+    #[test]
+    fn handle_frame_returns_ack_only_for_profile_about_to_load() {
+        let mut actor = Actor::new(SessionConfig::default(), test_shared());
+
+        let ack = actor.handle_frame(
+            Header::new(PacketId::ProfileAboutToLoad, DeviceId(1), 0),
+            Vec::new(),
+        );
+        assert_eq!(
+            ack,
+            Some(auto_ack_bytes(PacketId::ProfileAboutToLoad, DeviceId(1)))
+        );
+
+        // Unknown packets parse to no event and need no ACK.
+        assert!(actor
+            .handle_frame(
+                Header::new(PacketId::Unknown(9999), DeviceId(1), 0),
+                Vec::new()
+            )
+            .is_none());
+    }
+
+    /// An LED frame with more colors than the u16 wire counter allows must
+    /// be rejected with `TooManyItems` on *its* reply channel, leaving the
+    /// rest of the batch (and the session) intact.
+    #[test]
+    fn serialize_pending_rejects_oversized_led_frame() {
+        let mut actor = Actor::new(SessionConfig::default(), test_shared());
+        let (tx, mut rx) = oneshot::channel();
+        let colors = vec![crate::protocol::Color::new(0, 0, 0); 65_537]; // > u16::MAX
+        actor.led_frames.insert(DeviceId(2), (colors, tx));
+
+        assert!(actor.serialize_pending());
+        assert!(actor.out_buf.is_empty(), "nothing may be serialized");
+        match rx.try_recv() {
+            Ok(Err(Error::Protocol(crate::error::ProtocolError::TooManyItems { .. }))) => {}
+            other => panic!("expected TooManyItems on the reply channel, got {other:?}"),
         }
     }
 }
