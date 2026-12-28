@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::events::Event;
 use crate::fingerprint::{DeviceChanges, DeviceFingerprint};
@@ -19,9 +19,16 @@ use crate::session::validation::Target;
 /// Cloning is free (`Arc` bump) and every method takes `&self`. The heavy
 /// lifting happens in a single background *session actor* that owns the
 /// socket and all mutable state; this handle is a thin command inlet.
+///
+/// The handle also owns the command-channel sender. When the last clone
+/// drops, the channel closes and the actor shuts down — the session never
+/// outlives its handles (audit C3).
 #[derive(Clone)]
 pub struct Client {
     shared: Arc<SessionShared>,
+    /// Command inlet; held *here* (never by the actor) so dropping every
+    /// handle closes the channel and stops the actor.
+    cmd_tx: mpsc::UnboundedSender<Command>,
     /// Kept for `Debug` output and potential future per-handle options.
     _cfg: SessionConfig,
 }
@@ -48,11 +55,13 @@ impl Client {
     /// implies a successful handshake + device-list sync). Fails with
     /// [`Error::Session`] or [`Error::Io`] if the server is unreachable.
     pub async fn connect_with(cfg: SessionConfig) -> Result<Self, Error> {
-        let shared = crate::session::actor::spawn(cfg.clone());
+        let (shared, cmd_tx) = crate::session::actor::spawn(cfg.clone());
 
         // Wait for the first meaningful snapshot: either a generation bump
-        // (handshake done) or actor death (fatal). Poll in short slices to
-        // avoid holding the read guard across iterations.
+        // (handshake done) or actor death (fatal — e.g. the very first
+        // connect failed, in which case the actor exits instead of lurking
+        // as an orphan retry loop). Poll in short slices to avoid holding
+        // the read guard across iterations.
         let deadline = tokio::time::sleep(cfg.request_timeout * 4);
         tokio::pin!(deadline);
         loop {
@@ -61,7 +70,11 @@ impl Client {
                 guard.generation > 0
             };
             if ready {
-                return Ok(Self { shared, _cfg: cfg });
+                return Ok(Self {
+                    shared,
+                    cmd_tx,
+                    _cfg: cfg,
+                });
             }
             tokio::select! {
                 _ = &mut deadline => {
@@ -224,11 +237,29 @@ impl Client {
     }
 
     /// Graceful close: bounded write flush, then the actor exits.
+    ///
+    /// Waits (bounded) for the actor task to actually finish, so a returned
+    /// `Ok` means the session is gone — no lying, no leaked task (audit C3).
     pub async fn close(self) -> Result<(), Error> {
         let (tx, rx) = oneshot::channel();
-        let _ = self.send_cmd(Command::Close { reply: tx });
-        let _ = rx.await;
-        Ok(())
+        if self.cmd_tx.send(Command::Close { reply: tx }).is_ok() {
+            // The actor replies after its bounded flush; an `Err` here just
+            // means it already died.
+            let _ = rx.await;
+        }
+        let deadline = tokio::time::sleep(Duration::from_secs(2));
+        tokio::pin!(deadline);
+        loop {
+            if self.shared.dead.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = &mut deadline => {
+                    return Err(Error::Session(SessionFault::Shutdown));
+                }
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
     }
 
     // ── Identity ───────────────────────────────────────────────────────
@@ -274,8 +305,7 @@ impl Client {
 
     /// Send a command, mapping a dead actor to a session fault.
     fn send_cmd(&self, cmd: Command) -> Result<(), Error> {
-        self.shared
-            .cmd_tx
+        self.cmd_tx
             .send(cmd)
             .map_err(|_| Error::Session(SessionFault::Shutdown))
     }

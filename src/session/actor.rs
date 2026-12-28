@@ -3,10 +3,17 @@
 //! # Loop shape
 //!
 //! - **Connecting** — TCP connect + handshake + `RequestControllerCount`.
-//!   On failure with `auto_reconnect`, retry with exponential backoff.
+//!   A failed *first* connect exits the actor (the handle side observes
+//!   `dead` and reports the failure — no orphan retry loops); later
+//!   failures retry with exponential backoff when `auto_reconnect`.
 //! - **Steady state** — one `tokio::select!` over:
 //!   - commands from `Client` handles (mpsc),
-//!   - incoming frames (read half).
+//!   - incoming frames (read half, via the persistent [`Framer`]).
+//!
+//! The socket halves and the framer live in the actor struct for the whole
+//! loop: nothing is taken out and restored, so a reconnect or fault can
+//! never be overwritten by stale locals, and a `select!` cancellation
+//! mid-frame loses no socket bytes.
 //!
 //! Requests are handled *inline* inside command processing (the actor is
 //! the only writer, so there is no re-entrancy: while a request awaits its
@@ -31,7 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
@@ -43,6 +50,7 @@ use crate::protocol::{
     write_packet_vectored, ByteReader, ByteWriter, ControllerList, DeviceId, Header, PacketId,
 };
 use crate::session::errors::{Error, Op, SessionFault, ValidationError};
+use crate::session::framing::Framer;
 use crate::session::handshake;
 use crate::session::snapshot::{Freshness, Snapshot};
 use crate::session::validation::{validate, Target};
@@ -170,13 +178,16 @@ pub enum Command {
 }
 
 /// Shared state every `Client` handle clones cheaply.
+///
+/// Deliberately does *not* contain the command sender: the actor side of
+/// the session must never hold `cmd_tx`, or the channel could never close
+/// and dropping all `Client` handles would not stop the actor (audit C3).
+/// The sender lives in [`Client`](crate::session::Client) itself.
 pub struct SessionShared {
     /// Published snapshot (COW: the actor swaps the `Arc`, readers clone).
     pub snapshot: RwLock<Arc<Snapshot>>,
     /// Best-effort event notifications (semantics already applied by the actor).
     pub events: broadcast::Sender<Event>,
-    /// Command inlet.
-    pub cmd_tx: mpsc::UnboundedSender<Command>,
     /// Set once the actor has exited (graceful close or fatal error).
     pub dead: AtomicBool,
     /// Atomic operation counters for [`Stats`].
@@ -274,6 +285,9 @@ struct Actor {
 
     read: Option<OwnedReadHalf>,
     write: Option<OwnedWriteHalf>,
+    /// Persistent frame reader: partial header/payload survive a dropped
+    /// `select!` future (audit C1). Reset on every new socket.
+    framer: Framer,
 
     /// Serialized bytes not yet accepted by the kernel.
     out_buf: Vec<u8>,
@@ -298,14 +312,18 @@ struct Actor {
     backoff: Duration,
 }
 
-/// Spawn the session actor. Returns the shared handle state.
-pub fn spawn(cfg: SessionConfig) -> Arc<SessionShared> {
+/// Spawn the session actor.
+///
+/// Returns the shared handle state *and* the command sender. The sender is
+/// deliberately **not** part of [`SessionShared`]: when the last `Client`
+/// handle drops it, the actor's `recv()` returns `None` and the session
+/// shuts down (audit C3).
+pub fn spawn(cfg: SessionConfig) -> (Arc<SessionShared>, mpsc::UnboundedSender<Command>) {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (events, _) = broadcast::channel(cfg.event_capacity.max(1));
     let shared = Arc::new(SessionShared {
         snapshot: RwLock::new(Arc::new(Snapshot::empty())),
         events,
-        cmd_tx,
         dead: AtomicBool::new(false),
         stats: Stats::default(),
     });
@@ -315,7 +333,7 @@ pub fn spawn(cfg: SessionConfig) -> Arc<SessionShared> {
         actor.run(cmd_rx).await;
         actor.shared.dead.store(true, Ordering::SeqCst);
     });
-    shared
+    (shared, cmd_tx)
 }
 
 impl Actor {
@@ -325,6 +343,7 @@ impl Actor {
             shared,
             read: None,
             write: None,
+            framer: Framer::new(),
             out_buf: Vec::new(),
             out_off: 0,
             out_replies: Vec::new(),
@@ -341,12 +360,25 @@ impl Actor {
     }
 
     /// Main loop.
+    ///
+    /// Shape (audit v2 C1/C2/C3): the socket halves and the framer live in
+    /// `self` for the whole loop — nothing is taken out and restored, so a
+    /// reconnect or a fault can never be overwritten by stale locals. The
+    /// `select!` yields an owned [`Tick`] because the frame future borrows
+    /// `self`; all state mutation happens after it resolves.
     async fn run(&mut self, mut cmd_rx: mpsc::UnboundedReceiver<Command>) {
         loop {
             // ── Phase 1: ensure a live session ────────────────────────────
             if self.read.is_none() || self.write.is_none() {
                 if let Err(e) = self.connect_and_sync().await {
                     log::warn!("connect failed: {e}");
+                    if self.generation == 0 {
+                        // First connect never succeeded: die instead of
+                        // lurking as an orphan retry loop (audit C3). The
+                        // handle side observes `dead` and reports the failure.
+                        log::warn!("first connect failed; session actor exiting");
+                        return;
+                    }
                     if !self.cfg.auto_reconnect {
                         return;
                     }
@@ -357,60 +389,62 @@ impl Actor {
             }
 
             // ── Phase 2: steady state ─────────────────────────────────────
-            let mut read = self.read.take().expect("session live");
-            let mut write = self.write.take().expect("session live");
-
-            let outcome = tokio::select! {
-                cmd = cmd_rx.recv() => {
-                    match cmd {
-                        Some(cmd) => {
-                            self.handle_command(cmd, &mut read, &mut write).await;
-                            LoopOutcome::Continue
-                        }
-                        // All senders dropped: bounded flush, then exit.
-                        None => {
-                            self.graceful_close().await;
-                            LoopOutcome::Exit
-                        }
-                    }
+            let tick = tokio::select! {
+                cmd = cmd_rx.recv() => Tick::Cmd(cmd),
+                frame = self.next_frame() => Tick::Frame(frame),
+            };
+            let outcome = match tick {
+                Tick::Cmd(Some(cmd)) => self.handle_command(cmd).await,
+                // All senders dropped: bounded flush, then exit.
+                Tick::Cmd(None) => {
+                    self.graceful_close().await;
+                    LoopOutcome::Exit
                 }
-
-                frame = read_frame(&mut read) => {
-                    match frame {
-                        Ok((header, payload)) => {
-                            self.shared.stats.bytes_rx.fetch_add(
-                                (header.packet_size as u64) + 16,
-                                Ordering::Relaxed,
-                            );
-                            if let Some(ack) = self.handle_frame(header, payload) {
-                                // Queue with the other outbound frames; the
-                                // post-iteration drain flushes them in order.
-                                let (tx, _rx) = oneshot::channel();
-                                self.control_queue.push_back(PendingFrame {
-                                    bytes: ack,
-                                    reply: tx,
-                                });
-                            }
-                            LoopOutcome::Continue
-                        }
-                        Err(e) => {
-                            self.on_fault(e);
-                            LoopOutcome::Reconnect
-                        }
+                Tick::Frame(Ok((header, payload))) => {
+                    self.shared
+                        .stats
+                        .bytes_rx
+                        .fetch_add((header.packet_size as u64) + 16, Ordering::Relaxed);
+                    if let Some(ack) = self.handle_frame(header, payload) {
+                        // Queue with the other outbound frames; the
+                        // post-iteration drain flushes them in order.
+                        let (tx, _rx) = oneshot::channel();
+                        self.control_queue.push_back(PendingFrame {
+                            bytes: ack,
+                            reply: tx,
+                        });
                     }
+                    LoopOutcome::Continue
+                }
+                Tick::Frame(Err(e)) => {
+                    self.on_fault(e);
+                    LoopOutcome::Reconnect
                 }
             };
 
-            // Only restore the halves if the session is still healthy.
-            // On Reconnect/Exit, on_fault already cleared them.
-            if matches!(outcome, LoopOutcome::Continue) {
-                self.read = Some(read);
-                self.write = Some(write);
-                // Flush pending writes after every iteration (commands may
-                // have queued frames; a fired write deadline resumes here).
-                self.drain_outbound().await;
+            match outcome {
+                LoopOutcome::Exit => return,
+                LoopOutcome::Continue => {
+                    // Flush pending writes after every iteration (commands
+                    // may have queued frames; a fired write deadline resumes
+                    // here).
+                    self.drain_outbound().await;
+                }
+                LoopOutcome::Reconnect => {}
             }
         }
+    }
+
+    /// Read the next inbound frame through the persistent framer.
+    ///
+    /// The framer's partial state lives in `self`, so dropping the returned
+    /// future (a `select!` branch won) loses nothing (audit C1).
+    async fn next_frame(&mut self) -> Result<(Header, Vec<u8>), Error> {
+        let Self { framer, read, .. } = self;
+        let read = read
+            .as_mut()
+            .ok_or(Error::Session(SessionFault::Shutdown))?;
+        framer.next_frame(read).await
     }
 
     /// Connect, handshake, sync IDs, publish snapshot.
@@ -420,6 +454,9 @@ impl Actor {
         let (read, write) = stream.into_split();
         let mut read = read;
         let mut write = write;
+
+        // New socket ⇒ new stream: any partial frame state is stale (C1).
+        self.framer.reset();
 
         let flags = handshake::run_handshake(&mut read, &mut write, &self.cfg.client_name).await?;
         self.server_flags = flags;
@@ -465,12 +502,11 @@ impl Actor {
     }
 
     /// Handle one command from a `Client` handle.
-    async fn handle_command(
-        &mut self,
-        cmd: Command,
-        read: &mut OwnedReadHalf,
-        write: &mut OwnedWriteHalf,
-    ) {
+    ///
+    /// Mutates `self` in place — the socket halves are never taken out, so
+    /// a [`Command::Reconnect`] or an internal fault cannot be overwritten
+    /// by stale locals (audit C2).
+    async fn handle_command(&mut self, cmd: Command) -> LoopOutcome {
         match cmd {
             Command::SetLeds {
                 device,
@@ -479,7 +515,7 @@ impl Actor {
             } => {
                 if let Err(e) = self.validate_write(device, Target::AllLeds, Some(colors.len())) {
                     let _ = reply.send(Err(e));
-                    return;
+                    return LoopOutcome::Continue;
                 }
                 if self.led_frames.insert(device, (colors, reply)).is_some() {
                     self.shared
@@ -499,7 +535,7 @@ impl Actor {
                 if let Some((t, count)) = target {
                     if let Err(e) = self.validate_write(device, t, count) {
                         let _ = reply.send(Err(e));
-                        return;
+                        return LoopOutcome::Continue;
                     }
                 }
                 let size = match u32::try_from(payload.len()) {
@@ -509,7 +545,7 @@ impl Actor {
                             got: payload.len(),
                             expected: u32::MAX as usize,
                         })));
-                        return;
+                        return LoopOutcome::Continue;
                     }
                 };
                 let header = Header::new(packet, device, size);
@@ -525,14 +561,12 @@ impl Actor {
                 payload,
                 reply,
             } => {
-                let result = self
-                    .request_on_wire(packet, device, &payload, read, write)
-                    .await;
+                let result = self.request_on_wire(packet, device, &payload).await;
                 let _ = reply.send(result);
             }
 
             Command::ControllerData { device, reply } => {
-                let result = self.fetch_controller_data(device, read, write).await;
+                let result = self.fetch_controller_data(device).await;
                 let _ = reply.send(result);
             }
 
@@ -567,9 +601,14 @@ impl Actor {
             }
 
             Command::Close { reply } => {
+                // Bounded flush, then actually exit (audit C3: the old code
+                // answered Ok and kept the session alive forever).
+                self.graceful_close().await;
                 let _ = reply.send(Ok(()));
+                return LoopOutcome::Exit;
             }
         }
+        LoopOutcome::Continue
     }
 
     /// Validate a write against the cached geometry (invariant I6).
@@ -587,21 +626,13 @@ impl Actor {
     async fn fetch_controller_data(
         &mut self,
         device: DeviceId,
-        read: &mut OwnedReadHalf,
-        write: &mut OwnedWriteHalf,
     ) -> Result<Arc<ControllerData>, Error> {
         let mut w = ByteWriter::new();
         w.write_u32(handshake::PROTOCOL_VERSION);
         let payload = w.into_bytes();
 
         let reply = self
-            .request_on_wire(
-                PacketId::RequestControllerData,
-                device,
-                &payload,
-                read,
-                write,
-            )
+            .request_on_wire(PacketId::RequestControllerData, device, &payload)
             .await?;
         let mut r = ByteReader::new(&reply);
         let data = ControllerData::parse(&mut r)?;
@@ -619,17 +650,35 @@ impl Actor {
     /// A timeout is [`SessionFault::RequestTimeout`] — the session is
     /// dropped (the server may have received the request, and a late reply
     /// would be indistinguishable from one to a future request).
+    ///
+    /// The socket halves are borrowed from `self` per iteration (never
+    /// taken — audit C2), and frame reads go through the persistent
+    /// framer, so a timeout drop loses no stream bytes (audit C1).
     async fn request_on_wire(
         &mut self,
         packet: PacketId,
         device: DeviceId,
         payload: &[u8],
-        read: &mut OwnedReadHalf,
-        write: &mut OwnedWriteHalf,
     ) -> Result<Vec<u8>, Error> {
-        if let Err(e) = write_packet_vectored(write, &Header::new(packet, device, 0), payload).await
+        let size = u32::try_from(payload.len()).map_err(|_| {
+            Error::Protocol(crate::error::ProtocolError::PacketTooLarge {
+                size: u32::MAX,
+                max: crate::protocol::MAX_PACKET_SIZE,
+            })
+        })?;
         {
-            return Err(Error::Session(SessionFault::WriteIo(e)));
+            let Some(write) = self.write.as_mut() else {
+                return Err(Error::Session(SessionFault::Shutdown));
+            };
+            // The header must carry the *real* payload size: the server
+            // reads exactly `pkt_size` bytes after the header, so a zero
+            // size would leave the payload in the stream and desynchronize
+            // the connection (regression caught by the reconnect test).
+            if let Err(e) =
+                write_packet_vectored(write, &Header::new(packet, device, size), payload).await
+            {
+                return Err(Error::Session(SessionFault::WriteIo(e)));
+            }
         }
         self.shared
             .stats
@@ -639,13 +688,22 @@ impl Actor {
         let deadline = tokio::time::sleep(self.cfg.request_timeout);
         tokio::pin!(deadline);
         loop {
-            tokio::select! {
-                frame = read_frame(read) => {
-                    let (header, body) = frame?;
-                    self.shared.stats.bytes_rx.fetch_add(
-                        (header.packet_size as u64) + 16,
-                        Ordering::Relaxed,
-                    );
+            // Owned result: the frame future borrows `self`, so mutation
+            // happens only after the select resolves.
+            enum ReqTick {
+                Frame(Result<(Header, Vec<u8>), Error>),
+                Timeout,
+            }
+            let tick = tokio::select! {
+                frame = self.next_frame() => ReqTick::Frame(frame),
+                _ = &mut deadline => ReqTick::Timeout,
+            };
+            match tick {
+                ReqTick::Frame(Ok((header, body))) => {
+                    self.shared
+                        .stats
+                        .bytes_rx
+                        .fetch_add((header.packet_size as u64) + 16, Ordering::Relaxed);
                     if header.packet_id == packet && header.device_id == device {
                         return Ok(body);
                     }
@@ -655,10 +713,15 @@ impl Actor {
                         // it before sending the reply we're awaiting, so
                         // queueing it would deadlock until the request
                         // deadline. A write failure is a session fault.
+                        let write = match self.write.as_mut() {
+                            Some(w) => w,
+                            None => return Err(Error::Session(SessionFault::Shutdown)),
+                        };
                         if let Err(e) = write.write_all(&ack).await {
                             let e = Error::Session(SessionFault::WriteIo(e));
-                            self.on_fault(e.clone_err());
-                            return Err(e);
+                            let clone = e.clone_err();
+                            self.on_fault(e);
+                            return Err(clone);
                         }
                         self.shared
                             .stats
@@ -666,11 +729,12 @@ impl Actor {
                             .fetch_add(ack.len() as u64, Ordering::Relaxed);
                     }
                 }
-                _ = &mut deadline => {
+                ReqTick::Frame(Err(e)) => return Err(e),
+                ReqTick::Timeout => {
                     let e = Error::Session(SessionFault::RequestTimeout(self.cfg.request_timeout));
-                    let e2 = e.clone_err();
+                    let clone = e.clone_err();
                     self.on_fault(e);
-                    return Err(e2);
+                    return Err(clone);
                 }
             }
         }
@@ -842,42 +906,15 @@ impl Actor {
     }
 
     /// Refresh the device list (set-compare; clear cache on change).
-    ///
-    /// Takes the halves out of `self` for the duration of the request to
-    /// satisfy the borrow checker (`request_on_wire` needs `&mut self`).
     async fn refresh_ids_internal(&mut self) -> Result<(), Error> {
-        let Some(read) = self.read.take() else {
+        if self.read.is_none() || self.write.is_none() {
             return Err(Error::Session(SessionFault::Shutdown));
-        };
-        let Some(write) = self.write.take() else {
-            self.read = Some(read);
-            return Err(Error::Session(SessionFault::Shutdown));
-        };
-        let mut read = read;
-        let mut write = write;
-        let result = self.refresh_ids_with(&mut read, &mut write).await;
-        self.read = Some(read);
-        self.write = Some(write);
-        result
-    }
-
-    /// Inner refresh: caller holds the halves.
-    async fn refresh_ids_with(
-        &mut self,
-        read: &mut OwnedReadHalf,
-        write: &mut OwnedWriteHalf,
-    ) -> Result<(), Error> {
+        }
         let mut w = ByteWriter::new();
         w.write_u32(handshake::PROTOCOL_VERSION);
         let payload = w.into_bytes();
         let reply = self
-            .request_on_wire(
-                PacketId::RequestControllerCount,
-                DeviceId(0),
-                &payload,
-                read,
-                write,
-            )
+            .request_on_wire(PacketId::RequestControllerCount, DeviceId(0), &payload)
             .await?;
         let list = ControllerList::parse(&reply).map_err(Error::Protocol)?;
         let mut new_ids: Vec<DeviceId> = Vec::with_capacity(list.device_ids.len());
@@ -914,18 +951,8 @@ impl Actor {
         let mut id_changed: Vec<(DeviceFingerprint, DeviceId, DeviceId)> = Vec::new();
 
         let ids = self.ids.clone();
-        // Take the halves out once: `fetch_controller_data` needs `&mut self`.
-        let Some(read) = self.read.take() else {
-            return Err(Error::Session(SessionFault::Shutdown));
-        };
-        let Some(write) = self.write.take() else {
-            self.read = Some(read);
-            return Err(Error::Session(SessionFault::Shutdown));
-        };
-        let mut read = read;
-        let mut write = write;
         for id in ids {
-            match self.fetch_controller_data(id, &mut read, &mut write).await {
+            match self.fetch_controller_data(id).await {
                 Ok(data) => {
                     let fp = data.fingerprint();
                     match before_fps.get(&fp) {
@@ -939,8 +966,6 @@ impl Actor {
                 }
             }
         }
-        self.read = Some(read);
-        self.write = Some(write);
 
         let after_fps: HashSet<DeviceFingerprint> =
             self.cache.values().map(|c| c.fingerprint()).collect();
@@ -1107,6 +1132,15 @@ impl Actor {
     }
 }
 
+/// What the steady-state select produced (owned, so `self` is free to
+/// mutate while the handler runs).
+enum Tick {
+    /// A command arrived (`None` = all senders dropped).
+    Cmd(Option<Command>),
+    /// An inbound frame was read (or the read failed).
+    Frame(Result<(Header, Vec<u8>), Error>),
+}
+
 /// What the steady-state select decided to do next.
 enum LoopOutcome {
     /// Keep going with the same session.
@@ -1132,39 +1166,6 @@ fn auto_ack_bytes(acked: PacketId, device: DeviceId) -> Vec<u8> {
     bytes.extend_from_slice(&Header::new(PacketId::Ack, device, payload.len() as u32).serialize());
     bytes.extend_from_slice(&payload);
     bytes
-}
-
-/// Read one full frame with diagnosed failures.
-async fn read_frame(read: &mut OwnedReadHalf) -> Result<(Header, Vec<u8>), Error> {
-    let mut header_buf = [0u8; 16];
-    read.read_exact(&mut header_buf).await.map_err(|e| {
-        if e.kind() == std::io::ErrorKind::UnexpectedEof {
-            Error::Session(SessionFault::Eof)
-        } else {
-            Error::Session(SessionFault::ReadIo(e))
-        }
-    })?;
-    let header = Header::parse(&header_buf).map_err(|e| {
-        Error::Session(SessionFault::MalformedHeader {
-            reason: e.to_string(),
-        })
-    })?;
-    let size = header.packet_size as usize;
-    if size > crate::protocol::MAX_PACKET_SIZE as usize {
-        return Err(Error::Session(SessionFault::OversizedFrame {
-            size: header.packet_size,
-            max: crate::protocol::MAX_PACKET_SIZE,
-        }));
-    }
-    let mut payload = vec![0u8; size];
-    read.read_exact(&mut payload).await.map_err(|e| {
-        if e.kind() == std::io::ErrorKind::UnexpectedEof {
-            Error::Session(SessionFault::Eof)
-        } else {
-            Error::Session(SessionFault::ReadIo(e))
-        }
-    })?;
-    Ok((header, payload))
 }
 
 /// Clone helpers: `SessionFault`/`Error` carry `io::Error` (not Clone), so
@@ -1229,12 +1230,10 @@ mod tests {
     use super::*;
 
     fn test_shared() -> Arc<SessionShared> {
-        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
         let (events, _rx) = broadcast::channel(4);
         Arc::new(SessionShared {
             snapshot: RwLock::new(Arc::new(Snapshot::empty())),
             events,
-            cmd_tx,
             dead: AtomicBool::new(false),
             stats: Stats::default(),
         })
@@ -1335,6 +1334,243 @@ mod tests {
         match rx.try_recv() {
             Ok(Err(Error::Protocol(crate::error::ProtocolError::TooManyItems { .. }))) => {}
             other => panic!("expected TooManyItems on the reply channel, got {other:?}"),
+        }
+    }
+
+    /// C1 regression: a frame read future dropped mid-frame (the `select!`
+    /// cmd branch won) must not lose the bytes already consumed — a command
+    /// processed between the drop and the resume, then the frame completes
+    /// exactly where it stopped.
+    #[tokio::test]
+    async fn partial_frame_survives_command_handling() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut actor = Actor::new(SessionConfig::default(), test_shared());
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (mut peer, _accepted) = listener.accept().await.unwrap();
+        let (read, write) = stream.into_split();
+        actor.read = Some(read);
+        actor.write = Some(write);
+
+        // Peer sends one frame, split mid-payload.
+        let payload = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let header = Header::new(PacketId::Ack, DeviceId(1), payload.len() as u32);
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&header.serialize());
+        frame.extend_from_slice(&payload);
+        let split = crate::protocol::HEADER_SIZE + 4;
+        peer.write_all(&frame[..split]).await.unwrap();
+
+        // The frame future loses the select: dropped mid-read.
+        let dropped = tokio::time::timeout(Duration::from_millis(50), actor.next_frame()).await;
+        assert!(
+            dropped.is_err(),
+            "frame incomplete — future must stay pending"
+        );
+
+        // A concurrent command is processed between drop and resume.
+        let (tx, _rx) = oneshot::channel();
+        let outcome = actor
+            .handle_command(Command::SendControl {
+                packet: PacketId::RequestRescanDevices,
+                device: DeviceId(1),
+                payload: vec![7],
+                target: None,
+                reply: tx,
+            })
+            .await;
+        assert!(matches!(outcome, LoopOutcome::Continue));
+        assert_eq!(actor.control_queue.len(), 1);
+
+        // Resume: the rest arrives; the frame must reassemble intact.
+        peer.write_all(&frame[split..]).await.unwrap();
+        let (h, body) = actor.next_frame().await.unwrap();
+        assert_eq!(h.packet_id, PacketId::Ack);
+        assert_eq!(body, payload);
+        // ...and the command state was not clobbered by the read.
+        assert_eq!(actor.control_queue.len(), 1);
+    }
+
+    /// C2 regression: a session fault clears the socket halves *and they
+    /// stay cleared* — there is no take/restore path that could resurrect
+    /// stale halves over a replaced session.
+    #[tokio::test]
+    async fn fault_clears_socket_and_fails_waiters() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (_peer, _accepted) = listener.accept().await.unwrap();
+
+        let mut actor = Actor::new(SessionConfig::default(), test_shared());
+        let (read, write) = stream.into_split();
+        actor.read = Some(read);
+        actor.write = Some(write);
+
+        let (ltx, mut lrx) = oneshot::channel();
+        actor.led_frames.insert(
+            DeviceId(1),
+            (vec![crate::protocol::Color::new(1, 2, 3)], ltx),
+        );
+        let (ctx, mut crx) = oneshot::channel();
+        actor.control_queue.push_back(PendingFrame {
+            bytes: vec![0; 16],
+            reply: ctx,
+        });
+
+        actor.on_fault(Error::Session(SessionFault::Eof));
+
+        assert!(actor.read.is_none() && actor.write.is_none());
+        assert!(actor.led_frames.is_empty() && actor.control_queue.is_empty());
+        match crx.try_recv() {
+            Ok(Err(Error::Session(SessionFault::Eof))) => {}
+            other => panic!("control reply must get the fault, got {other:?}"),
+        }
+        match lrx.try_recv() {
+            Ok(Err(Error::Session(SessionFault::Eof))) => {}
+            other => panic!("LED reply must get the fault, got {other:?}"),
+        }
+    }
+
+    /// C3 regression: a failed *first* connect kills the actor instead of
+    /// lurking as an orphan retry loop (the handle side observes `dead`).
+    #[tokio::test]
+    async fn first_connect_failure_kills_actor() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener); // port closed: connect is refused
+
+        let cfg = SessionConfig {
+            addr: addr.to_string(),
+            auto_reconnect: true, // old behaviour: retry forever in background
+            ..Default::default()
+        };
+        let (shared, _cmd_tx) = spawn(cfg);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !shared.dead.load(Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "actor became an orphan retry loop"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Mock-server-backed regressions (C2 reconnect-in-place, C3 lifecycle).
+    #[cfg(feature = "test-utils")]
+    mod mock {
+        use super::*;
+        use crate::test_utils::MockServer;
+
+        fn cfg_for(server: &MockServer) -> SessionConfig {
+            SessionConfig {
+                addr: server.addr().to_string(),
+                request_timeout: Duration::from_secs(2),
+                ..Default::default()
+            }
+        }
+
+        /// Wait until the published snapshot reaches `gen` (or fail).
+        async fn wait_generation(shared: &Arc<SessionShared>, gen: u64) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if shared.snapshot.read().await.generation >= gen {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "generation never reached {gen}"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        /// Wait until the actor task has exited (or fail).
+        async fn wait_dead(shared: &Arc<SessionShared>) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !shared.dead.load(Ordering::SeqCst) {
+                assert!(tokio::time::Instant::now() < deadline, "actor did not exit");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        /// C2 regression: `Reconnect` replaces the socket *in place* and the
+        /// new session serves requests. (The old take/restore loop put the
+        /// stale, already-dead halves back after the reconnect.)
+        #[tokio::test]
+        async fn reconnect_replaces_socket_and_session_works() {
+            let server = MockServer::start().await.unwrap();
+            let (shared, cmd_tx) = spawn(cfg_for(&server));
+            wait_generation(&shared, 1).await;
+
+            let (tx, rx) = oneshot::channel();
+            cmd_tx.send(Command::Reconnect { reply: tx }).unwrap();
+            let r = tokio::time::timeout(Duration::from_secs(5), rx)
+                .await
+                .expect("reconnect hung")
+                .unwrap();
+            assert!(r.is_ok(), "reconnect failed: {r:?}");
+            wait_generation(&shared, 2).await;
+
+            // The session is alive: a request round-trips on the NEW socket.
+            let mut w = ByteWriter::new();
+            w.write_u32(crate::session::handshake::PROTOCOL_VERSION);
+            let (tx, rx) = oneshot::channel();
+            cmd_tx
+                .send(Command::Request {
+                    packet: PacketId::RequestControllerCount,
+                    device: DeviceId(0),
+                    payload: w.into_bytes(),
+                    reply: tx,
+                })
+                .unwrap();
+            let r = tokio::time::timeout(Duration::from_secs(5), rx)
+                .await
+                .expect("request hung")
+                .unwrap();
+            assert!(r.is_ok(), "request on new session failed: {r:?}");
+            assert!(!shared.dead.load(Ordering::SeqCst));
+
+            server.shutdown().await;
+        }
+
+        /// C3 regression: `Command::Close` actually terminates the actor.
+        #[tokio::test]
+        async fn close_command_terminates_actor() {
+            let server = MockServer::start().await.unwrap();
+            let (shared, cmd_tx) = spawn(cfg_for(&server));
+            wait_generation(&shared, 1).await;
+
+            let (tx, rx) = oneshot::channel();
+            cmd_tx.send(Command::Close { reply: tx }).unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(5), rx)
+                .await
+                .expect("close hung")
+                .expect("actor died without replying to Close");
+            assert!(reply.is_ok());
+
+            wait_dead(&shared).await;
+            server.shutdown().await;
+        }
+
+        /// C3 regression: dropping every command sender (all `Client`
+        /// handles) closes the channel and stops the actor — no leak.
+        #[tokio::test]
+        async fn dropping_senders_terminates_actor() {
+            let server = MockServer::start().await.unwrap();
+            let (shared, cmd_tx) = spawn(cfg_for(&server));
+            wait_generation(&shared, 1).await;
+
+            drop(cmd_tx);
+            wait_dead(&shared).await;
+            server.shutdown().await;
         }
     }
 }

@@ -5,14 +5,15 @@
 //! # Usage
 //!
 //! ```ignore
-//! use openrgb_rs_helper::{DeviceId, Client, ControllerData};
+//! use openrgb_rs_helper::{DeviceId, Client, ControllerData, SessionConfig};
 //! use openrgb_rs_helper::test_utils::MockServer;
 //!
 //! let server = MockServer::start().await?;
 //! server.state().add_device(DeviceId(1), ControllerData::mock_simple("Keyboard", 10)).await;
 //!
-//! let mut client = Client::connect(server.addr()).await?;
-//! assert_eq!(client.device_ids(), &[DeviceId(1)]);
+//! let cfg = SessionConfig { addr: server.addr().to_string(), ..Default::default() };
+//! let client = Client::connect_with(cfg).await?;
+//! assert_eq!(client.device_ids().await.as_ref(), &[DeviceId(1)]);
 //!
 //! // Inject an event, verify client sees it:
 //! server.emit_device_list_updated().await?;

@@ -8,7 +8,7 @@
 use crate::protocol::packets::{UpdateLeds, UpdateSingleLed, UpdateZoneLeds};
 use crate::protocol::{ByteWriter, Color, DeviceId, PacketId};
 use crate::session::errors::Error;
-use crate::session::handle::Client;
+use crate::session::handle::{actor_gone, Client};
 use crate::session::snapshot::Freshness;
 use crate::session::validation::Target;
 
@@ -182,9 +182,4 @@ async fn ensure_layout_ready(client: &Client, device: DeviceId) -> Result<(), Er
             Ok(())
         }
     }
-}
-
-/// Map a dead actor to a session error (mirrors [`super::handle`]).
-pub(crate) fn actor_gone(_e: tokio::sync::oneshot::error::RecvError) -> Error {
-    Error::Session(crate::session::errors::SessionFault::Shutdown)
 }
