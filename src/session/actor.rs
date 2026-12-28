@@ -69,6 +69,12 @@ pub struct SessionConfig {
     pub addr: String,
     /// Client name shown in the OpenRGB UI.
     pub client_name: String,
+    /// Deadline for the TCP connect attempt (audit C7: a server that
+    /// accepts but never answers must not hang the actor forever).
+    pub connect_timeout: Duration,
+    /// Total budget for the whole handshake (negotiation + client name +
+    /// client/server flags).
+    pub handshake_timeout: Duration,
     /// Per-request reply deadline.
     pub request_timeout: Duration,
     /// Per-drain write deadline; expiry preserves the offset (session stays
@@ -85,6 +91,8 @@ impl Default for SessionConfig {
         Self {
             addr: "127.0.0.1:6742".to_string(),
             client_name: "openrgb-v6".to_string(),
+            connect_timeout: Duration::from_secs(5),
+            handshake_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(5),
             write_timeout: Duration::from_secs(5),
             event_capacity: DEFAULT_EVENT_CAPACITY,
@@ -282,6 +290,9 @@ type LedFrame = (
 struct Actor {
     cfg: SessionConfig,
     shared: Arc<SessionShared>,
+    /// Resolves `Client::connect_with` with the *real* first-connect
+    /// outcome (audit C7); taken once, on the first connect attempt.
+    first_connect: Option<oneshot::Sender<Result<(), Error>>>,
 
     read: Option<OwnedReadHalf>,
     write: Option<OwnedWriteHalf>,
@@ -314,12 +325,23 @@ struct Actor {
 
 /// Spawn the session actor.
 ///
-/// Returns the shared handle state *and* the command sender. The sender is
-/// deliberately **not** part of [`SessionShared`]: when the last `Client`
-/// handle drops it, the actor's `recv()` returns `None` and the session
-/// shuts down (audit C3).
-pub fn spawn(cfg: SessionConfig) -> (Arc<SessionShared>, mpsc::UnboundedSender<Command>) {
+/// Returns the shared handle state, the command sender, and a oneshot
+/// that resolves with the **real** first-connect outcome (audit C7:
+/// connection refused / protocol mismatch / handshake timeout surface
+/// verbatim instead of being swallowed into `Session(Shutdown)`).
+///
+/// The sender is deliberately **not** part of [`SessionShared`]: when the
+/// last `Client` handle drops it, the actor's `recv()` returns `None` and
+/// the session shuts down (audit C3).
+pub fn spawn(
+    cfg: SessionConfig,
+) -> (
+    Arc<SessionShared>,
+    mpsc::UnboundedSender<Command>,
+    oneshot::Receiver<Result<(), Error>>,
+) {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (first_tx, first_rx) = oneshot::channel();
     let (events, _) = broadcast::channel(cfg.event_capacity.max(1));
     let shared = Arc::new(SessionShared {
         snapshot: RwLock::new(Arc::new(Snapshot::empty())),
@@ -329,18 +351,23 @@ pub fn spawn(cfg: SessionConfig) -> (Arc<SessionShared>, mpsc::UnboundedSender<C
     });
     let shared2 = Arc::clone(&shared);
     tokio::spawn(async move {
-        let mut actor = Actor::new(cfg, shared2);
+        let mut actor = Actor::new(cfg, shared2, first_tx);
         actor.run(cmd_rx).await;
         actor.shared.dead.store(true, Ordering::SeqCst);
     });
-    (shared, cmd_tx)
+    (shared, cmd_tx, first_rx)
 }
 
 impl Actor {
-    fn new(cfg: SessionConfig, shared: Arc<SessionShared>) -> Self {
+    fn new(
+        cfg: SessionConfig,
+        shared: Arc<SessionShared>,
+        first_connect: oneshot::Sender<Result<(), Error>>,
+    ) -> Self {
         Self {
             cfg,
             shared,
+            first_connect: Some(first_connect),
             read: None,
             write: None,
             framer: Framer::new(),
@@ -370,21 +397,36 @@ impl Actor {
         loop {
             // ── Phase 1: ensure a live session ────────────────────────────
             if self.read.is_none() || self.write.is_none() {
-                if let Err(e) = self.connect_and_sync().await {
-                    log::warn!("connect failed: {e}");
-                    if self.generation == 0 {
-                        // First connect never succeeded: die instead of
-                        // lurking as an orphan retry loop (audit C3). The
-                        // handle side observes `dead` and reports the failure.
-                        log::warn!("first connect failed; session actor exiting");
-                        return;
+                let is_first = self.generation == 0;
+                match self.connect_and_sync().await {
+                    Ok(()) => {
+                        if is_first {
+                            // Tell connect_with the session is really up.
+                            if let Some(tx) = self.first_connect.take() {
+                                let _ = tx.send(Ok(()));
+                            }
+                        }
                     }
-                    if !self.cfg.auto_reconnect {
-                        return;
+                    Err(e) => {
+                        if is_first {
+                            // First connect never succeeded: report the
+                            // *real* reason to connect_with (audit C7) and
+                            // die instead of lurking as an orphan retry
+                            // loop (audit C3).
+                            log::warn!("first connect failed: {e}; session actor exiting");
+                            if let Some(tx) = self.first_connect.take() {
+                                let _ = tx.send(Err(e));
+                            }
+                            return;
+                        }
+                        log::warn!("connect failed: {e}");
+                        if !self.cfg.auto_reconnect {
+                            return;
+                        }
+                        tokio::time::sleep(self.backoff).await;
+                        self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
+                        continue;
                     }
-                    tokio::time::sleep(self.backoff).await;
-                    self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
-                    continue;
                 }
             }
 
@@ -449,7 +491,24 @@ impl Actor {
 
     /// Connect, handshake, sync IDs, publish snapshot.
     async fn connect_and_sync(&mut self) -> Result<(), Error> {
-        let stream = TcpStream::connect(self.cfg.addr.as_str()).await?;
+        // Audit C7: every connect step is deadline-bounded — a server that
+        // accepts the TCP connection and then goes silent must not hang the
+        // actor (and `connect_with`) forever.
+        let stream = match tokio::time::timeout(
+            self.cfg.connect_timeout,
+            TcpStream::connect(self.cfg.addr.as_str()),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(Error::Io(e)),
+            Err(_) => {
+                return Err(Error::Timeout {
+                    op: Op::Connect,
+                    after: self.cfg.connect_timeout,
+                })
+            }
+        };
         stream.set_nodelay(true)?;
         let (read, write) = stream.into_split();
         let mut read = read;
@@ -458,7 +517,20 @@ impl Actor {
         // New socket ⇒ new stream: any partial frame state is stale (C1).
         self.framer.reset();
 
-        let flags = handshake::run_handshake(&mut read, &mut write, &self.cfg.client_name).await?;
+        let flags = match tokio::time::timeout(
+            self.cfg.handshake_timeout,
+            handshake::run_handshake(&mut read, &mut write, &self.cfg.client_name),
+        )
+        .await
+        {
+            Ok(r) => r?,
+            Err(_) => {
+                return Err(Error::Timeout {
+                    op: Op::Handshake,
+                    after: self.cfg.handshake_timeout,
+                })
+            }
+        };
         self.server_flags = flags;
         self.generation += 1;
         self.shared.stats.reconnects.fetch_add(1, Ordering::Relaxed);
@@ -750,6 +822,33 @@ impl Actor {
                         .stats
                         .bytes_rx
                         .fetch_add((header.packet_size as u64) + 16, Ordering::Relaxed);
+                    // C8: an Ack for *this* request resolves the wait
+                    // immediately — a non-OK status becomes
+                    // `ServerRejected`, an OK ack for a data request
+                    // becomes `EmptyAckForDataRequest` (the data never
+                    // arrived). Routing through `handle_frame` first keeps
+                    // the event semantics: a rejecting Ack for a
+                    // cache-mutating packet drops the optimistic cache
+                    // entry. The session stays healthy — this is a normal
+                    // server answer, not a fault.
+                    if header.packet_id == PacketId::Ack {
+                        if let Some((acked, status)) = parse_ack_pair(&body) {
+                            if acked == packet.as_raw() && header.device_id == device {
+                                let _ = self.handle_frame(header, body);
+                                return Err(if status == 0 {
+                                    Error::Protocol(
+                                        crate::error::ProtocolError::EmptyAckForDataRequest,
+                                    )
+                                } else {
+                                    Error::ServerRejected {
+                                        packet,
+                                        device,
+                                        status: AckStatus::from_raw(status),
+                                    }
+                                });
+                            }
+                        }
+                    }
                     if header.packet_id == packet && header.device_id == device {
                         return Ok(body);
                     }
@@ -1197,6 +1296,19 @@ enum LoopOutcome {
     Exit,
 }
 
+/// Parse an `Ack` packet payload: u32 acked_packet_id + u32 status.
+/// `None` when the payload is not in that shape (the packet is then routed
+/// through the normal event path, which logs the parse failure).
+fn parse_ack_pair(payload: &[u8]) -> Option<(u32, u32)> {
+    if payload.len() != 8 {
+        return None;
+    }
+    let mut r = ByteReader::new(payload);
+    let acked = r.read_u32().ok()?;
+    let status = r.read_u32().ok()?;
+    Some((acked, status))
+}
+
 /// Build the auto-ACK frame for a received packet.
 ///
 /// Wire format (mirrors [`crate::events::parse_ack`]): `u32 acked_packet_id`
@@ -1285,6 +1397,13 @@ mod tests {
         })
     }
 
+    /// An actor with default config and shared state (the first-connect
+    /// oneshot is dropped by the test — nobody is waiting for it).
+    fn test_actor() -> Actor {
+        let (ftx, _frx) = oneshot::channel();
+        Actor::new(SessionConfig::default(), test_shared(), ftx)
+    }
+
     /// Golden-wire regression (audit C4): the actor-built `UpdateLeds` frame
     /// must match `UpdateLeds::serialize_colors` — u32 data_size, u16
     /// num_colors, [r,g,b,0]*n — with the *target* device in the header.
@@ -1292,7 +1411,7 @@ mod tests {
     /// with a hardcoded DeviceId(0) header.
     #[test]
     fn golden_update_leds_frame() {
-        let mut actor = Actor::new(SessionConfig::default(), test_shared());
+        let mut actor = test_actor();
         let (tx, mut rx) = oneshot::channel();
         let colors = vec![
             crate::protocol::Color::new(0xFF, 0x00, 0x00),
@@ -1345,7 +1464,7 @@ mod tests {
     /// caller flushes them) and `None` for everything else.
     #[test]
     fn handle_frame_returns_ack_only_for_profile_about_to_load() {
-        let mut actor = Actor::new(SessionConfig::default(), test_shared());
+        let mut actor = test_actor();
 
         let ack = actor.handle_frame(
             Header::new(PacketId::ProfileAboutToLoad, DeviceId(1), 0),
@@ -1370,7 +1489,7 @@ mod tests {
     /// rest of the batch (and the session) intact.
     #[test]
     fn serialize_pending_rejects_oversized_led_frame() {
-        let mut actor = Actor::new(SessionConfig::default(), test_shared());
+        let mut actor = test_actor();
         let (tx, mut rx) = oneshot::channel();
         let colors = vec![crate::protocol::Color::new(0, 0, 0); 65_537]; // > u16::MAX
         actor.led_frames.insert(DeviceId(2), (colors, tx));
@@ -1394,7 +1513,7 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut actor = Actor::new(SessionConfig::default(), test_shared());
+        let mut actor = test_actor();
         let stream = TcpStream::connect(addr).await.unwrap();
         let (mut peer, _accepted) = listener.accept().await.unwrap();
         let (read, write) = stream.into_split();
@@ -1452,7 +1571,7 @@ mod tests {
         let stream = TcpStream::connect(addr).await.unwrap();
         let (_peer, _accepted) = listener.accept().await.unwrap();
 
-        let mut actor = Actor::new(SessionConfig::default(), test_shared());
+        let mut actor = test_actor();
         let (read, write) = stream.into_split();
         actor.read = Some(read);
         actor.write = Some(write);
@@ -1497,8 +1616,20 @@ mod tests {
             auto_reconnect: true, // old behaviour: retry forever in background
             ..Default::default()
         };
-        let (shared, _cmd_tx) = spawn(cfg);
+        let (shared, _cmd_tx, first) = spawn(cfg);
 
+        // C7: the real first-connect error (connection refused → Io) is
+        // reported through the oneshot, not swallowed into Shutdown.
+        let outcome = tokio::time::timeout(Duration::from_secs(2), first)
+            .await
+            .expect("actor never reported the first-connect outcome")
+            .expect("actor dropped the first-connect sender");
+        assert!(
+            matches!(outcome, Err(Error::Io(_))),
+            "expected the real I/O error, got {outcome:?}"
+        );
+
+        // ...and the actor is gone (C3), not an orphan retry loop.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while !shared.dead.load(Ordering::SeqCst) {
             assert!(
@@ -1553,7 +1684,7 @@ mod tests {
         #[tokio::test]
         async fn reconnect_replaces_socket_and_session_works() {
             let server = MockServer::start().await.unwrap();
-            let (shared, cmd_tx) = spawn(cfg_for(&server));
+            let (shared, cmd_tx, _first) = spawn(cfg_for(&server));
             wait_generation(&shared, 1).await;
 
             let (tx, rx) = oneshot::channel();
@@ -1591,7 +1722,7 @@ mod tests {
         #[tokio::test]
         async fn close_command_terminates_actor() {
             let server = MockServer::start().await.unwrap();
-            let (shared, cmd_tx) = spawn(cfg_for(&server));
+            let (shared, cmd_tx, _first) = spawn(cfg_for(&server));
             wait_generation(&shared, 1).await;
 
             let (tx, rx) = oneshot::channel();
@@ -1611,7 +1742,7 @@ mod tests {
         #[tokio::test]
         async fn dropping_senders_terminates_actor() {
             let server = MockServer::start().await.unwrap();
-            let (shared, cmd_tx) = spawn(cfg_for(&server));
+            let (shared, cmd_tx, _first) = spawn(cfg_for(&server));
             wait_generation(&shared, 1).await;
 
             drop(cmd_tx);

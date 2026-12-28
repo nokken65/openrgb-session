@@ -496,8 +496,9 @@ impl ControllerData {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::AckStatus;
     use crate::session::SessionError;
-    use crate::session::{Client, SessionConfig, SessionFault};
+    use crate::session::{Client, Op, SessionConfig};
     use crate::Event;
     use std::time::Duration;
 
@@ -662,17 +663,166 @@ mod tests {
         let server = MockServer::start().await.unwrap();
         server.state().set_protocol_version(5).await;
 
-        // With auto_reconnect disabled and a short request_timeout, the
-        // actor gives up after the handshake fails and signals Shutdown.
+        // C7: the *real* handshake failure surfaces — version 5 < 6 is a
+        // Protocol error, not a swallowed Session(Shutdown).
         let err = Client::connect_with(cfg_no_reconnect(&server))
             .await
             .unwrap_err();
-        // The session actor surfaces this as SessionFault::Shutdown because
-        // the ProtocolError is consumed by the internal retry loop; with
-        // auto_reconnect=false the actor dies and the fault propagates.
         assert!(
-            matches!(err, SessionError::Session(SessionFault::Shutdown)),
-            "expected Session(Shutdown), got {err:?}"
+            matches!(
+                err,
+                SessionError::Protocol(ProtocolError::UnsupportedProtocolVersion(5))
+            ),
+            "expected the real UnsupportedProtocolVersion(5), got {err:?}"
+        );
+
+        server.shutdown().await;
+    }
+
+    /// C7 regression: a server that accepts TCP and then stays silent must
+    /// time out the handshake — the old code hung forever there.
+    #[tokio::test]
+    async fn silent_server_times_out_handshake() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accept one connection and hold it open, saying nothing.
+        let holder = tokio::spawn(async move {
+            if let Ok((_stream, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+
+        let cfg = SessionConfig {
+            addr: addr.to_string(),
+            handshake_timeout: Duration::from_millis(100),
+            ..Default::default()
+        };
+        let err = Client::connect_with(cfg).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SessionError::Timeout {
+                    op: Op::Handshake,
+                    ..
+                }
+            ),
+            "expected a handshake timeout, got {err:?}"
+        );
+
+        holder.abort();
+    }
+
+    /// C7 regression: connection refused surfaces as the real I/O error.
+    #[tokio::test]
+    async fn connect_refused_surfaces_real_error() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener); // port closed: connect is refused
+
+        let cfg = SessionConfig {
+            addr: addr.to_string(),
+            ..Default::default()
+        };
+        let err = Client::connect_with(cfg).await.unwrap_err();
+        assert!(
+            matches!(err, SessionError::Io(_)),
+            "expected the real I/O error, got {err:?}"
+        );
+    }
+
+    /// C8 regression: a rejecting Ack for an in-flight request resolves it
+    /// immediately with `ServerRejected` — no 5s stall, no RequestTimeout,
+    /// no needless session teardown.
+    #[tokio::test]
+    async fn error_ack_resolves_inflight_request() {
+        let server = MockServer::start().await.unwrap();
+        server
+            .state()
+            .add_device(DeviceId(1), ControllerData::mock_simple("KB", 2))
+            .await;
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+
+        // RequestProfileList gets no data reply from the mock — only the
+        // Ack we inject resolves the request.
+        let h = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .request(PacketId::RequestProfileList, DeviceId(1), &[])
+                    .await
+            }
+        });
+        // Let the request reach the wire first.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        server
+            .emit_ack(DeviceId(1), PacketId::RequestProfileList.as_raw(), 1)
+            .await
+            .unwrap();
+
+        // Well under the 5s request_timeout: if the Ack were ignored the
+        // guard would fire instead of a real resolution.
+        let r = tokio::time::timeout(Duration::from_secs(2), h)
+            .await
+            .expect("request must resolve on the error Ack")
+            .unwrap();
+        assert!(
+            matches!(
+                r,
+                Err(SessionError::ServerRejected {
+                    status: AckStatus::ErrorGeneric,
+                    ..
+                })
+            ),
+            "expected ServerRejected, got {r:?}"
+        );
+
+        // The session stays healthy: a real round trip still works.
+        let data = client
+            .controller_data(DeviceId(1))
+            .await
+            .expect("session must stay healthy after a rejection");
+        assert_eq!(data.leds.len(), 2);
+
+        server.shutdown().await;
+    }
+
+    /// C8 regression: an OK Ack for a data request (no payload ever comes)
+    /// resolves with `EmptyAckForDataRequest` instead of hanging.
+    #[tokio::test]
+    async fn ok_ack_for_data_request_resolves() {
+        let server = MockServer::start().await.unwrap();
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+
+        let h = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .request(PacketId::RequestProfileList, DeviceId(1), &[])
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        server
+            .emit_ack(DeviceId(1), PacketId::RequestProfileList.as_raw(), 0)
+            .await
+            .unwrap();
+
+        let r = tokio::time::timeout(Duration::from_secs(2), h)
+            .await
+            .expect("request must resolve on the OK Ack")
+            .unwrap();
+        assert!(
+            matches!(
+                r,
+                Err(SessionError::Protocol(
+                    ProtocolError::EmptyAckForDataRequest
+                ))
+            ),
+            "expected EmptyAckForDataRequest, got {r:?}"
         );
 
         server.shutdown().await;

@@ -10,7 +10,7 @@ use crate::fingerprint::{DeviceChanges, DeviceFingerprint};
 use crate::protocol::packets::ControllerData;
 use crate::protocol::{DeviceId, PacketId};
 use crate::session::actor::{Command, SessionConfig, SessionShared, Stats, StatsSnapshot};
-use crate::session::errors::{Error, Op, SessionFault};
+use crate::session::errors::{Error, SessionFault};
 use crate::session::snapshot::{Freshness, Snapshot};
 use crate::session::validation::Target;
 
@@ -51,43 +51,25 @@ impl Client {
 
     /// Connect with an explicit configuration.
     ///
-    /// Spawns the session actor and waits for the first snapshot (which
-    /// implies a successful handshake + device-list sync). Fails with
-    /// [`Error::Session`] or [`Error::Io`] if the server is unreachable.
+    /// Spawns the session actor and waits for its **real** first-connect
+    /// outcome: an unreachable server surfaces as [`Error::Io`], a
+    /// protocol mismatch as [`Error::Protocol`], a silent server as
+    /// [`Error::Timeout`] (bounded by `connect_timeout` /
+    /// `handshake_timeout`). On any failure the actor is gone — no orphan
+    /// retry loop (audit C3/C7).
     pub async fn connect_with(cfg: SessionConfig) -> Result<Self, Error> {
-        let (shared, cmd_tx) = crate::session::actor::spawn(cfg.clone());
+        let (shared, cmd_tx, first_connect) = crate::session::actor::spawn(cfg.clone());
 
-        // Wait for the first meaningful snapshot: either a generation bump
-        // (handshake done) or actor death (fatal — e.g. the very first
-        // connect failed, in which case the actor exits instead of lurking
-        // as an orphan retry loop). Poll in short slices to avoid holding
-        // the read guard across iterations.
-        let deadline = tokio::time::sleep(cfg.request_timeout * 4);
-        tokio::pin!(deadline);
-        loop {
-            let ready = {
-                let guard = shared.snapshot.read().await;
-                guard.generation > 0
-            };
-            if ready {
-                return Ok(Self {
-                    shared,
-                    cmd_tx,
-                    _cfg: cfg,
-                });
-            }
-            tokio::select! {
-                _ = &mut deadline => {
-                    return Err(Error::Timeout {
-                        op: Op::Connect,
-                        after: cfg.request_timeout * 4,
-                    });
-                }
-                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
-            }
-            if shared.dead.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err(Error::Session(SessionFault::Shutdown));
-            }
+        match first_connect.await {
+            Ok(Ok(())) => Ok(Self {
+                shared,
+                cmd_tx,
+                _cfg: cfg,
+            }),
+            Ok(Err(e)) => Err(e),
+            // The actor died before reporting (panic/abort): its sender is
+            // gone; the session is simply unusable.
+            Err(_) => Err(Error::Session(SessionFault::Shutdown)),
         }
     }
 
