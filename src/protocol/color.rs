@@ -66,11 +66,11 @@ impl Color {
     /// - `s` — saturation in `[0, 1]`
     /// - `v` — value (brightness) in `[0, 1]`
     ///
-    /// # Precision note
+    /// # Precision
     ///
-    /// Very large hue values (e.g. `1e10`) may produce unexpected results
-    /// due to `f32` precision limits when computing `rem_euclid(360.0)`.
-    /// For practical use, keep `h` within a reasonable range (e.g. `[-720, 720]`).
+    /// The hue is reduced modulo 360 in `f64`, so even huge values (e.g.
+    /// `1e10`) land in the correct sector — the reduction is exact for
+    /// any finite `f32` input (audit v3 §4.3).
     ///
     /// # Non-finite behavior
     ///
@@ -86,7 +86,11 @@ impl Color {
         if !(h.is_finite() && s.is_finite() && v.is_finite()) {
             return Color::BLACK;
         }
-        let h = h.rem_euclid(360.0);
+        // Reduce the hue in `f64`: an `f32` carries ~7 significant digits,
+        // so a huge value (e.g. `1e10`) quantizes to tens of degrees under
+        // `f32` arithmetic (audit v3 §4.3). `f64` has ~15–16 digits — the
+        // reduction is exact for any finite `f32` input.
+        let h = (f64::from(h)).rem_euclid(360.0) as f32;
         let s = s.clamp(0.0, 1.0);
         let v = v.clamp(0.0, 1.0);
 
@@ -277,6 +281,23 @@ mod tests {
         assert_eq!(Color::from_hsv(360.0, 1.0, 1.0), Color::RED);
         assert_eq!(Color::from_hsv(480.0, 1.0, 1.0), Color::GREEN);
         assert_eq!(Color::from_hsv(-120.0, 1.0, 1.0), Color::BLUE);
+    }
+
+    /// §4.3: huge hues are reduced modulo 360 in `f64` before the sector
+    /// arithmetic, so even values like `1e10` land in the right hue
+    /// sector. `1e10` is exactly representable in `f32`
+    /// (10^10 = 5^10 · 2^10); `1e10 mod 360 = 280`. The roundtrip through
+    /// u8 RGB quantizes hue slightly, hence the tolerance.
+    #[test]
+    fn hsv_huge_hue_precise() {
+        for &h in &[1.0e10f32, -1.0e10, 1.0e6, -1.0e6] {
+            let expected = (f64::from(h)).rem_euclid(360.0);
+            let (got, _, _) = Color::from_hsv(h, 1.0, 1.0).to_hsv();
+            let diff = f64::from(got) - expected;
+            let diff = diff.rem_euclid(360.0);
+            let dist = diff.min(360.0 - diff);
+            assert!(dist < 2.0, "hue {got} for h={h}, expected {expected}");
+        }
     }
 
     #[test]

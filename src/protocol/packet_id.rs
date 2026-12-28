@@ -268,6 +268,47 @@ impl PacketId {
             Self::SignalUpdate => 1150,
         }
     }
+
+    /// Whether the server expects the client to answer this packet with an
+    /// [`Ack`](Self::Ack) **when it arrives as an inbound frame**.
+    ///
+    /// This is the auto-ACK table (audit v3 §2.3): OpenRGB blocks profile
+    /// loading until every client acknowledges `ProfileAboutToLoad`, so a
+    /// client that forgets to reply deadlocks the server's load path. The
+    /// actor replies with [`Ack`](Self::Ack) automatically for every ID in
+    /// this table — keep it in one place so adding a new packet cannot be
+    /// forgotten in a scattered comparison.
+    ///
+    /// Outbound Ack semantics are the inverse direction and are handled by
+    /// the request/reply machinery, not here.
+    pub fn requires_inbound_ack(self) -> bool {
+        matches!(self, Self::ProfileAboutToLoad)
+    }
+
+    /// Whether a successful send of this packet changes the server-side
+    /// *structure* of the device (zones, segments, configuration) and thus
+    /// invalidates the cached [`ControllerData`](crate::ControllerData).
+    ///
+    /// The session actor uses this to mark the cached descriptor stale
+    /// before the write lands, so the next layout-dependent call
+    /// re-fetches instead of acting on a possibly wrong cached layout.
+    /// LED writes ([`UpdateLeds`](Self::UpdateLeds) & friends) only change
+    /// colors and are *not* cache-mutating.
+    ///
+    /// Unknown IDs return `false` (conservative: nothing known to mutate).
+    pub fn mutates_cache(self) -> bool {
+        matches!(
+            self,
+            Self::ResizeZone
+                | Self::ClearSegments
+                | Self::AddSegment
+                | Self::ConfigureZone
+                | Self::ConfigureDevice
+                | Self::SetHidden
+                | Self::SetDeviceSpecificConfiguration
+                | Self::SetDeviceSpecificZoneConfiguration
+        )
+    }
 }
 
 #[cfg(test)]
@@ -329,5 +370,52 @@ mod tests {
         assert_eq!(id.as_raw(), 12345);
         // `from_raw` only knows the official IDs.
         assert_eq!(PacketId::from_raw(12345), None);
+    }
+
+    /// §2.3: the auto-ACK table — exactly the packets the server blocks on
+    /// until the client acknowledges them.
+    #[test]
+    fn requires_inbound_ack_table() {
+        assert!(PacketId::ProfileAboutToLoad.requires_inbound_ack());
+        for id in [
+            PacketId::Unknown(999),
+            PacketId::RequestControllerCount,
+            PacketId::Ack,
+            PacketId::RequestLoadProfile,
+            PacketId::ProfileLoaded,
+            PacketId::UpdateLeds,
+            PacketId::SignalUpdate,
+        ] {
+            assert!(!id.requires_inbound_ack(), "{id:?} must not auto-ack");
+        }
+    }
+
+    /// §5.2/audit A2: cache-mutating packets (structure changes) vs LED
+    /// writes (color-only).
+    #[test]
+    fn mutates_cache_table() {
+        for id in [
+            PacketId::ResizeZone,
+            PacketId::ClearSegments,
+            PacketId::AddSegment,
+            PacketId::ConfigureZone,
+            PacketId::ConfigureDevice,
+            PacketId::SetHidden,
+            PacketId::SetDeviceSpecificConfiguration,
+            PacketId::SetDeviceSpecificZoneConfiguration,
+        ] {
+            assert!(id.mutates_cache(), "{id:?} must mutate the cache");
+        }
+        for id in [
+            PacketId::Unknown(999),
+            PacketId::UpdateLeds,
+            PacketId::UpdateZoneLeds,
+            PacketId::UpdateSingleLed,
+            PacketId::SetCustomMode,
+            PacketId::UpdateMode,
+            PacketId::RequestControllerData,
+        ] {
+            assert!(!id.mutates_cache(), "{id:?} must not mutate the cache");
+        }
     }
 }

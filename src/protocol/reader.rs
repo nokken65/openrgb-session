@@ -71,17 +71,24 @@ impl<'a> ByteReader<'a> {
         }
     }
 
-    /// Read a `u16`-length-prefixed UTF-8 string.
+    /// Read a `u16`-length-prefixed string (null-terminated; the length
+    /// includes the terminator).
+    ///
+    /// Decoding is **lossy** (audit v3 §2.1): OpenRGB's C++ side treats
+    /// strings as raw byte sequences, so one mangled name (old firmware,
+    /// driver bug) must not fail the whole `ControllerData` parse and
+    /// make a device vanish from the cache. Invalid byte sequences decode
+    /// to `U+FFFD`.
     pub fn read_string(&mut self) -> Result<String, ProtocolError> {
         let len = self.read_u16()? as usize;
         let bytes = self.take(len)?;
         // Protocol strings are u16-length-prefixed AND null-terminated;
-        // the length includes the terminator. Strip it before UTF-8 check.
+        // the length includes the terminator. Strip it before decoding.
         let bytes = match bytes.last() {
             Some(0) => &bytes[..bytes.len() - 1],
             _ => bytes,
         };
-        let s = std::str::from_utf8(bytes)?;
+        let s = String::from_utf8_lossy(bytes);
         // Reject strings with INTERNAL NUL bytes. The wire format is
         // null-terminated, so an embedded NUL would truncate the string
         // server-side (or desync framing) when the value is sent back —
@@ -90,7 +97,7 @@ impl<'a> ByteReader<'a> {
         if s.contains('\0') {
             return Err(ProtocolError::StringContainsNul);
         }
-        Ok(s.to_owned())
+        Ok(s.into_owned())
     }
 
     /// Read `count` 4-byte `RGBColor` entries (`[r, g, b, 0]`).
@@ -123,7 +130,9 @@ impl<'a> ByteReader<'a> {
         Ok(Color::from_u32(self.read_u32()?))
     }
 
-    /// Read a `u32`-length-prefixed UTF-8 string (null-terminated, length includes null).
+    /// Read a `u32`-length-prefixed string (null-terminated, length includes
+    /// null). Decoding is lossy — see [`read_string`](Self::read_string)
+    /// (audit v3 §2.1).
     pub fn read_string_u32(&mut self) -> Result<String, ProtocolError> {
         let len = self.read_u32()? as usize;
         let bytes = self.take(len)?;
@@ -131,12 +140,12 @@ impl<'a> ByteReader<'a> {
             Some(0) => &bytes[..bytes.len() - 1],
             _ => bytes,
         };
-        let s = std::str::from_utf8(bytes)?;
+        let s = String::from_utf8_lossy(bytes);
         // Same internal-NUL policy as read_string.
         if s.contains('\0') {
             return Err(ProtocolError::StringContainsNul);
         }
-        Ok(s.to_owned())
+        Ok(s.into_owned())
     }
 }
 
@@ -173,16 +182,37 @@ mod tests {
         assert_eq!(r.read_string().unwrap(), "hello");
     }
 
+    /// §2.1: invalid UTF-8 decodes lossily (one `U+FFFD` per invalid
+    /// sequence) instead of failing the parse — a single mangled device
+    /// name must not make the device vanish from the cache.
     #[test]
-    fn read_string_invalid_utf8() {
+    fn read_string_invalid_utf8_is_lossy() {
         let mut data = vec![0x03, 0x00]; // length = 3 (2 bytes + null)
         data.extend_from_slice(&[0xFF, 0xFE]);
         data.push(0);
         let mut r = ByteReader::new(&data);
-        assert!(matches!(
-            r.read_string().unwrap_err(),
-            ProtocolError::InvalidUtf8(_)
-        ));
+        assert_eq!(r.read_string().unwrap(), "\u{FFFD}\u{FFFD}");
+    }
+
+    /// §2.1: valid bytes around an invalid one survive; only the broken
+    /// sequence is replaced.
+    #[test]
+    fn read_string_mixed_valid_invalid_utf8() {
+        let mut data = vec![0x03, 0x00]; // length = 3 ("A" + 0xC3 + null)
+        data.extend_from_slice(&[b'A', 0xC3]); // 0xC3 expects a continuation byte
+        data.push(0);
+        let mut r = ByteReader::new(&data);
+        assert_eq!(r.read_string().unwrap(), "A\u{FFFD}");
+    }
+
+    /// §2.1: same lossy policy for the u32-prefixed variant.
+    #[test]
+    fn read_string_u32_invalid_utf8_is_lossy() {
+        let mut data = vec![0x03, 0x00, 0x00, 0x00]; // u32 length = 3
+        data.extend_from_slice(&[0xFF, 0xFE]);
+        data.push(0);
+        let mut r = ByteReader::new(&data);
+        assert_eq!(r.read_string_u32().unwrap(), "\u{FFFD}\u{FFFD}");
     }
 
     #[test]

@@ -828,7 +828,7 @@ impl Actor {
                 // call re-fetches instead of acting on a possibly wrong
                 // cached layout. The old code stayed Confirmed through a
                 // zone resize and then sent wrong-sized LED packets.
-                if is_cache_mutating_packet(packet.as_raw()) {
+                if packet.mutates_cache() {
                     self.freshness.insert(device, Freshness::Stale);
                     self.publish_snapshot();
                 }
@@ -1076,8 +1076,11 @@ impl Actor {
     /// writes it immediately (the awaited reply is gated on it), while the
     /// main loop queues it with the other outbound frames.
     fn handle_frame(&mut self, header: Header, payload: Vec<u8>) -> Option<Vec<u8>> {
-        // Auto-ACK ProfileAboutToLoad so the server never blocks on us.
-        let ack = (header.packet_id == PacketId::ProfileAboutToLoad)
+        // Auto-ACK packets the server blocks on (audit v3 §2.3 — the
+        // table lives on PacketId::requires_inbound_ack).
+        let ack = header
+            .packet_id
+            .requires_inbound_ack()
             .then(|| auto_ack_bytes(header.packet_id, header.device_id));
 
         match parse_event(header.packet_id, header.device_id, &payload) {
@@ -1447,7 +1450,7 @@ impl Actor {
                 acked_packet_id,
                 status,
             } if *status != AckStatus::Ok => {
-                if is_cache_mutating_packet(*acked_packet_id) {
+                if PacketId::from_raw(*acked_packet_id).is_some_and(|id| id.mutates_cache()) {
                     log::warn!(
                         "server rejected cache-mutating packet {acked_packet_id:#x} for {device_id:?}: {status:?}; dropping optimistic cache entry"
                     );
@@ -1539,26 +1542,6 @@ enum LoopOutcome {
     Reconnect,
     /// Exit the loop.
     Exit,
-}
-
-/// Packets whose server-side effect changes the cached controller
-/// structure (zones, segments, configuration). A successful send makes
-/// the optimistic cache entry suspect until it is re-fetched (audit A2):
-/// the actor marks the descriptor `Stale`, and the rejecting-Ack path in
-/// [`Actor::apply_event`] drops the entry altogether.
-fn is_cache_mutating_packet(packet_raw: u32) -> bool {
-    [
-        PacketId::ResizeZone,
-        PacketId::ClearSegments,
-        PacketId::AddSegment,
-        PacketId::ConfigureZone,
-        PacketId::ConfigureDevice,
-        PacketId::SetHidden,
-        PacketId::SetDeviceSpecificConfiguration,
-        PacketId::SetDeviceSpecificZoneConfiguration,
-    ]
-    .iter()
-    .any(|id| id.as_raw() == packet_raw)
 }
 
 /// Parse an `Ack` packet payload: u32 acked_packet_id + u32 status.

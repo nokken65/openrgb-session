@@ -40,10 +40,6 @@ pub enum ProtocolError {
         max: u32,
     },
 
-    /// String payload was not valid UTF-8.
-    #[error("invalid UTF-8 in string")]
-    InvalidUtf8(#[from] std::str::Utf8Error),
-
     /// Boolean field had a value other than 0 or 1.
     #[error("invalid boolean value {0}, expected 0 or 1")]
     InvalidBool(u8),
