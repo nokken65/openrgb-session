@@ -1,18 +1,19 @@
 //! SettingsManager payloads (IDs 250-254).
 
+use crate::error::ProtocolError;
 use crate::protocol::ByteWriter;
 
 /// Serialize a key for `GetSettings` / `GetSettingsSchema` (null-terminated).
-pub fn serialize_settings_key(key: &str, w: &mut ByteWriter) {
-    w.write_null_terminated(key);
+pub fn serialize_settings_key(key: &str, w: &mut ByteWriter) -> Result<(), ProtocolError> {
+    w.write_null_terminated(key)
 }
 
 /// Serialize a JSON value for `SetSettings` / `ModifySettings` (null-terminated).
 ///
 /// The exact JSON structure is server-defined — see OpenRGB's
 /// `SettingsManager` for the expected key/value layout.
-pub fn serialize_settings_json(json: &str, w: &mut ByteWriter) {
-    w.write_null_terminated(json);
+pub fn serialize_settings_json(json: &str, w: &mut ByteWriter) -> Result<(), ProtocolError> {
+    w.write_null_terminated(json)
 }
 
 #[cfg(test)]
@@ -22,7 +23,7 @@ mod tests {
     #[test]
     fn settings_key_terminated() {
         let mut w = ByteWriter::new();
-        serialize_settings_key("OpenRGB/LogManager/log_level", &mut w);
+        serialize_settings_key("OpenRGB/LogManager/log_level", &mut w).unwrap();
         let b = w.into_bytes();
         assert!(b.ends_with(&[0]));
         assert_eq!(&b[..b.len() - 1], b"OpenRGB/LogManager/log_level");
@@ -31,7 +32,7 @@ mod tests {
     #[test]
     fn settings_json_terminated() {
         let mut w = ByteWriter::new();
-        serialize_settings_json("{\"a\":1}", &mut w);
+        serialize_settings_json("{\"a\":1}", &mut w).unwrap();
         assert_eq!(w.into_bytes(), b"{\"a\":1}\0");
     }
 }

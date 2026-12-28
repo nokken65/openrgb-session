@@ -118,11 +118,14 @@ pub fn validate(
         }
 
         Target::Mode(mode_idx) => {
-            // `mode_idx = -1` selects "custom mode" (SetCustomMode) and is
-            // always valid — no mode entry is required.
-            if mode_idx >= 0 {
-                check_mode_idx(mode_idx, c)?;
-            }
+            // P4: *no* `-1` sentinel here. The server casts `mode_idx`
+            // to `size_t` before the bounds check, so `UpdateMode(-1)`
+            // comes back as `ERROR_INVALID_DATA` — custom mode is a
+            // separate packet (`SetCustomMode`, i.e.
+            // [`Target::CustomMode`]). Unlike zones (where the server
+            // explicitly handles `-1`), device-level mode indexes must
+            // be real.
+            check_mode_idx(mode_idx, c)?;
         }
 
         Target::ZoneMode(zone_idx, mode_idx) => {
@@ -441,11 +444,21 @@ mod tests {
         }
     }
 
+    /// P4 regression: `Mode(-1)` is *not* a custom-mode sentinel — the
+    /// server casts the index to `size_t` and rejects `-1` with
+    /// `ERROR_INVALID_DATA`. Custom mode is the separate `SetCustomMode`
+    /// packet ([`Target::CustomMode`]).
     #[test]
-    fn validate_mode_custom_sentinel_is_ok() {
+    fn validate_mode_negative_index_rejected() {
         let c = mock_controller();
-        // Mode(-1) is the "custom mode" sentinel — never an index error.
-        assert!(validate(DeviceId(1), Some(&c), Target::Mode(-1), None).is_ok());
+        let result = validate(DeviceId(1), Some(&c), Target::Mode(-1), None);
+        match result {
+            Err(ValidationError::ModeIndex { idx, count }) => {
+                assert_eq!(idx, -1);
+                assert_eq!(count, 1);
+            }
+            other => panic!("expected ModeIndex error for Mode(-1), got {other:?}"),
+        }
     }
 
     /// C6 regression: CustomMode needs no geometry — a missing descriptor

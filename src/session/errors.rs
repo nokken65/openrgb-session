@@ -69,12 +69,13 @@ pub enum Error {
 
     /// A deadline expired.
     ///
-    /// A [`Op::Request`] timeout invalidates the session and the actor
-    /// reconnects (see [`SessionFault::RequestTimeout`]); a [`Op::Write`]
-    /// timeout does the same (see [`SessionFault::WriteTimeout`]) — the
-    /// kernel may have taken part of the frame, so "not delivered" cannot
-    /// be claimed. Validation and rejection errors leave the session
-    /// healthy.
+    /// Only the connect and handshake deadlines surface here — both are
+    /// retriable (no bytes of the session were committed). A request or
+    /// write deadline *invalidates the session* instead and arrives as
+    /// [`Error::Session`] with [`SessionFault::RequestTimeout`] /
+    /// [`SessionFault::WriteTimeout`]: delivered bytes cannot be un-sent,
+    /// so silently retrying them would duplicate side effects (audit A1).
+    /// Validation and rejection errors leave the session healthy.
     #[error("operation timed out after {after:?}")]
     Timeout {
         /// Which operation timed out.
@@ -248,16 +249,15 @@ pub enum ValidationError {
 }
 
 /// Which operation a [`Error::Timeout`] refers to.
+///
+/// Only the retriable deadlines (P7: request/write timeouts are session
+/// faults, not [`Error::Timeout`]s) have variants here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
     /// TCP connect.
     Connect,
     /// Protocol handshake (negotiation + client name + flags).
     Handshake,
-    /// Waiting for a request reply.
-    Request,
-    /// Draining the outbound buffer to the socket.
-    Write,
 }
 
 #[cfg(test)]
@@ -300,7 +300,7 @@ mod tests {
         assert!(e.is_session_fault());
 
         let e = Error::Timeout {
-            op: Op::Write,
+            op: Op::Connect,
             after: Duration::from_secs(1),
         };
         assert!(!e.is_session_fault());

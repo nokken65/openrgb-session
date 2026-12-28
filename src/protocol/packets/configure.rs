@@ -35,7 +35,7 @@ pub fn serialize_configure_device(
     w.write_u32(data_size as u32);
     w.write_u32(flags);
     w.write_u16(name_len_u16);
-    w.write_null_terminated(name);
+    w.write_null_terminated(name)?;
     Ok(())
 }
 
@@ -43,8 +43,11 @@ pub fn serialize_configure_device(
 ///
 /// Bare null-terminated JSON string — payload length goes in the header's
 /// `packet_size` field.
-pub fn serialize_device_specific_configuration(json: &str, w: &mut ByteWriter) {
-    w.write_null_terminated(json);
+pub fn serialize_device_specific_configuration(
+    json: &str,
+    w: &mut ByteWriter,
+) -> Result<(), ProtocolError> {
+    w.write_null_terminated(json)
 }
 
 /// Payload of `NET_PACKET_ID_RGBCONTROLLER_SETDEVICESPECIFICZONECONFIGURATION` (1131).
@@ -61,7 +64,7 @@ pub fn serialize_device_specific_zone_configuration(
     })?;
     w.write_i32(zone_idx);
     w.write_u32(size_u32);
-    w.write_null_terminated(json);
+    w.write_null_terminated(json)?;
     Ok(())
 }
 
@@ -120,7 +123,7 @@ mod tests {
     #[test]
     fn device_specific_config_layout() {
         let mut w = ByteWriter::new();
-        serialize_device_specific_configuration("{\"a\":1}", &mut w);
+        serialize_device_specific_configuration("{\"a\":1}", &mut w).unwrap();
         let bytes = w.into_bytes();
         assert_eq!(bytes, b"{\"a\":1}\0");
     }

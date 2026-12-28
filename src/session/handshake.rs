@@ -15,9 +15,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
 use crate::consts::client_flag;
 use crate::error::ProtocolError;
-use crate::protocol::{
-    write_packet_vectored, ByteReader, ByteWriter, DeviceId, Header, PacketId, MAX_PACKET_SIZE,
-};
+use crate::protocol::{write_packet_vectored, ByteReader, ByteWriter, DeviceId, Header, PacketId};
 use crate::session::errors::Error;
 use crate::session::framing;
 
@@ -103,12 +101,8 @@ pub(crate) async fn write_frame(
     device: DeviceId,
     payload: &[u8],
 ) -> Result<(), Error> {
-    let size = u32::try_from(payload.len()).map_err(|_| {
-        Error::Protocol(ProtocolError::PacketTooLarge {
-            size: u32::MAX,
-            max: MAX_PACKET_SIZE,
-        })
-    })?;
+    // P5: one size check for every writer path (handshake included).
+    let size = framing::check_frame_size(payload.len())?;
     let header = Header::new(packet, device, size);
     write_packet_vectored(write, &header, payload).await?;
     write.flush().await?;

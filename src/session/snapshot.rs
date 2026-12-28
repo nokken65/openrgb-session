@@ -87,36 +87,6 @@ impl Snapshot {
             Some(Freshness::Confirmed | Freshness::PendingWrite)
         )
     }
-
-    /// Create a new snapshot with updated controllers and freshness.
-    ///
-    /// This is a COW operation — the original snapshot is unchanged.
-    pub fn with_updated(
-        &self,
-        ids: Arc<[DeviceId]>,
-        controllers: HashMap<DeviceId, Arc<ControllerData>>,
-        freshness: HashMap<DeviceId, Freshness>,
-        server_flags: u32,
-    ) -> Self {
-        Self {
-            ids,
-            controllers,
-            freshness,
-            server_flags,
-            generation: self.generation,
-        }
-    }
-
-    /// Increment the generation counter (called on reconnect).
-    pub fn next_generation(&self) -> Self {
-        Self {
-            ids: self.ids.clone(),
-            controllers: self.controllers.clone(),
-            freshness: self.freshness.clone(),
-            server_flags: self.server_flags,
-            generation: self.generation + 1,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -129,14 +99,6 @@ mod tests {
         assert!(snap.ids.is_empty());
         assert!(snap.controllers.is_empty());
         assert_eq!(snap.generation, 0);
-    }
-
-    #[test]
-    fn snapshot_next_generation() {
-        let snap = Snapshot::empty();
-        let snap2 = snap.next_generation();
-        assert_eq!(snap2.generation, 1);
-        assert_eq!(snap.generation, 0); // Original unchanged
     }
 
     #[test]

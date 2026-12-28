@@ -9,8 +9,32 @@
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+use crate::error::ProtocolError;
 use crate::protocol::{Header, HEADER_SIZE, MAX_PACKET_SIZE};
 use crate::session::errors::{Error, SessionFault};
+
+/// Enforce the wire frame-size limit on an outgoing payload (audit P5).
+///
+/// Returns the validated `u32` size for the packet header, or
+/// [`ProtocolError::PacketTooLarge`] — the same limit the peer enforces
+/// when reading. Checking here (every writer path: handshake frames,
+/// inline requests, queued control frames) means an oversized payload
+/// never reaches the socket and the session stays healthy.
+pub(crate) fn check_frame_size(len: usize) -> Result<u32, Error> {
+    let size = u32::try_from(len).map_err(|_| {
+        Error::Protocol(ProtocolError::PacketTooLarge {
+            size: u32::MAX,
+            max: MAX_PACKET_SIZE,
+        })
+    })?;
+    if size > MAX_PACKET_SIZE {
+        return Err(Error::Protocol(ProtocolError::PacketTooLarge {
+            size,
+            max: MAX_PACKET_SIZE,
+        }));
+    }
+    Ok(size)
+}
 
 /// Incremental frame reader: header + payload survive future drops.
 #[derive(Debug)]
@@ -134,8 +158,23 @@ fn read_err(e: std::io::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ProtocolError;
     use crate::protocol::PacketId;
     use tokio::io::AsyncWriteExt;
+
+    /// P5 regression: the shared writer-path size check accepts the
+    /// limit and rejects one byte beyond it.
+    #[test]
+    fn check_frame_size_enforces_limit() {
+        assert_eq!(
+            check_frame_size(MAX_PACKET_SIZE as usize).unwrap(),
+            MAX_PACKET_SIZE
+        );
+        assert!(matches!(
+            check_frame_size(MAX_PACKET_SIZE as usize + 1).unwrap_err(),
+            Error::Protocol(ProtocolError::PacketTooLarge { .. })
+        ));
+    }
 
     fn frame_bytes(packet: PacketId, device: u32, payload: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(HEADER_SIZE + payload.len());

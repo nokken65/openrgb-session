@@ -61,7 +61,7 @@ impl Client {
     pub async fn save_profile(&self, name: &str) -> Result<(), Error> {
         self.require_local_client().await?;
         let mut w = ByteWriter::new();
-        crate::protocol::packets::serialize_profile_name(name, &mut w);
+        crate::protocol::packets::serialize_profile_name(name, &mut w)?;
         let payload = w.into_bytes();
         self.send_control(PacketId::RequestSaveProfile, DeviceId(0), payload, None)
             .await
@@ -113,7 +113,7 @@ impl Client {
     /// Fire-and-forget part of profile loading, shared by both entry points.
     async fn send_load_profile(&self, name: &str) -> Result<(), Error> {
         let mut w = ByteWriter::new();
-        crate::protocol::packets::serialize_profile_name(name, &mut w);
+        crate::protocol::packets::serialize_profile_name(name, &mut w)?;
         let payload = w.into_bytes();
         self.send_control(PacketId::RequestLoadProfile, DeviceId(0), payload, None)
             .await
@@ -163,7 +163,7 @@ impl Client {
     pub async fn delete_profile(&self, name: &str) -> Result<(), Error> {
         self.require_local_client().await?;
         let mut w = ByteWriter::new();
-        crate::protocol::packets::serialize_profile_name(name, &mut w);
+        crate::protocol::packets::serialize_profile_name(name, &mut w)?;
         let payload = w.into_bytes();
         self.send_control(PacketId::RequestDeleteProfile, DeviceId(0), payload, None)
             .await
@@ -173,7 +173,7 @@ impl Client {
     pub async fn upload_profile(&self, json: &str) -> Result<(), Error> {
         self.require_local_client().await?;
         let mut w = ByteWriter::new();
-        crate::protocol::packets::serialize_json(json, &mut w);
+        crate::protocol::packets::serialize_json(json, &mut w)?;
         let payload = w.into_bytes();
         self.send_control(PacketId::UploadProfile, DeviceId(0), payload, None)
             .await
@@ -182,7 +182,7 @@ impl Client {
     /// Download a profile as JSON from the server.
     pub async fn download_profile(&self, name: &str) -> Result<String, Error> {
         let mut w = ByteWriter::new();
-        crate::protocol::packets::serialize_profile_name(name, &mut w);
+        crate::protocol::packets::serialize_profile_name(name, &mut w)?;
         let payload = w.into_bytes();
         let resp = self
             .request(PacketId::DownloadProfile, DeviceId(0), &payload)
@@ -209,7 +209,7 @@ impl Client {
     /// Read a settings value by key (returns JSON string).
     pub async fn get_settings(&self, key: &str) -> Result<String, Error> {
         let mut w = ByteWriter::new();
-        settings::serialize_settings_key(key, &mut w);
+        settings::serialize_settings_key(key, &mut w)?;
         let payload = w.into_bytes();
         let resp = self
             .request(PacketId::GetSettings, DeviceId(0), &payload)
@@ -220,7 +220,7 @@ impl Client {
     /// Read the JSON schema for a settings key.
     pub async fn get_settings_schema(&self, key: &str) -> Result<String, Error> {
         let mut w = ByteWriter::new();
-        settings::serialize_settings_key(key, &mut w);
+        settings::serialize_settings_key(key, &mut w)?;
         let payload = w.into_bytes();
         let resp = self
             .request(PacketId::GetSettingsSchema, DeviceId(0), &payload)
@@ -232,7 +232,7 @@ impl Client {
     pub async fn set_settings(&self, json: &str) -> Result<(), Error> {
         self.require_local_client().await?;
         let mut w = ByteWriter::new();
-        settings::serialize_settings_json(json, &mut w);
+        settings::serialize_settings_json(json, &mut w)?;
         let payload = w.into_bytes();
         self.send_control(PacketId::SetSettings, DeviceId(0), payload, None)
             .await
@@ -242,7 +242,7 @@ impl Client {
     pub async fn modify_settings(&self, json: &str) -> Result<(), Error> {
         self.require_local_client().await?;
         let mut w = ByteWriter::new();
-        settings::serialize_settings_json(json, &mut w);
+        settings::serialize_settings_json(json, &mut w)?;
         let payload = w.into_bytes();
         self.send_control(PacketId::ModifySettings, DeviceId(0), payload, None)
             .await

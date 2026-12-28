@@ -121,9 +121,19 @@ impl ByteWriter {
     ///
     /// This is the wire format for settings keys, profile names, client
     /// names, and JSON blobs — strings without a length prefix.
-    pub fn write_null_terminated(&mut self, s: &str) {
+    ///
+    /// Returns [`ProtocolError::StringContainsNul`] if `s` contains an
+    /// internal NUL (audit P2): the peer reads until the *first* `0x00`,
+    /// so an embedded NUL would silently truncate the string server-side
+    /// (or, worse, shift the framing of what follows). Same policy as
+    /// [`write_string`](Self::write_string).
+    pub fn write_null_terminated(&mut self, s: &str) -> Result<(), ProtocolError> {
+        if s.contains('\0') {
+            return Err(ProtocolError::StringContainsNul);
+        }
         self.write_bytes(s.as_bytes());
         self.write_u8(0);
+        Ok(())
     }
 
     /// Append an item count as a `u16` wire counter.
@@ -191,6 +201,19 @@ mod tests {
         let mut w = ByteWriter::new();
         w.write_string("hello").unwrap();
         assert_eq!(w.into_bytes(), b"\x06\x00hello\0");
+    }
+
+    /// P2 regression: an internal NUL must be rejected, not silently
+    /// truncated server-side (the peer reads until the *first* 0x00).
+    #[test]
+    fn write_null_terminated_rejects_internal_nul() {
+        let mut w = ByteWriter::new();
+        assert!(matches!(
+            w.write_null_terminated("ab\0cd").unwrap_err(),
+            ProtocolError::StringContainsNul
+        ));
+        w.write_null_terminated("ok").unwrap();
+        assert_eq!(w.into_bytes(), b"ok\0");
     }
 
     #[test]

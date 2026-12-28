@@ -317,7 +317,11 @@ impl Event {
                 ));
             };
             let count = count as usize;
-            let mut colors = Vec::with_capacity(count);
+            // P6: cap the allocation by what the payload can actually
+            // hold — same policy as `signal_update_colors`. A corrupt
+            // header claiming u16::MAX colors must not allocate 256 KB
+            // before the read loop discovers the truncation.
+            let mut colors = Vec::with_capacity(count.min(r.remaining() / 4));
             for _ in 0..count {
                 match r.read_u32_color() {
                     Ok(c) => colors.push(c),
@@ -700,6 +704,21 @@ mod tests {
         w.write_u32(8 + 2 + 4);
         w.write_u32(signal_reason::UPDATELEDS);
         w.write_u16(2); // claims 2 colors, provides 0
+        let event = parse_event(PacketId::SignalUpdate, DeviceId(1), &w.into_bytes())
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            event.signal_update_payload().unwrap(),
+            SignalUpdatePayload::ParseErr(_)
+        ));
+
+        // P6: the worst-case hostile header (u16::MAX colors claimed,
+        // none provided) also parses to ParseErr — the allocation is
+        // capped by the payload size, same policy as signal_update_colors.
+        let mut w = ByteWriter::new();
+        w.write_u32(8 + 2);
+        w.write_u32(signal_reason::UPDATELEDS);
+        w.write_u16(u16::MAX);
         let event = parse_event(PacketId::SignalUpdate, DeviceId(1), &w.into_bytes())
             .unwrap()
             .unwrap();

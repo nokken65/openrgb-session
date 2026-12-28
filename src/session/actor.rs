@@ -51,7 +51,7 @@ use crate::protocol::{
     write_packet_vectored, ByteReader, ByteWriter, ControllerList, DeviceId, Header, PacketId,
 };
 use crate::session::errors::{Error, Op, SessionFault, ValidationError};
-use crate::session::framing::Framer;
+use crate::session::framing::{self, Framer};
 use crate::session::handshake;
 use crate::session::snapshot::{Freshness, Snapshot};
 use crate::session::validation::{validate, Target};
@@ -704,13 +704,13 @@ impl Actor {
                         return LoopOutcome::Continue;
                     }
                 }
-                let size = match u32::try_from(payload.len()) {
+                // P5: reject oversized payloads before they hit the queue
+                // (the old code only checked the u32 conversion and
+                // reported a bogus ColorCount error on overflow).
+                let size = match framing::check_frame_size(payload.len()) {
                     Ok(s) => s,
-                    Err(_) => {
-                        let _ = reply.send(Err(Error::Validation(ValidationError::ColorCount {
-                            got: payload.len(),
-                            expected: u32::MAX as usize,
-                        })));
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
                         return LoopOutcome::Continue;
                     }
                 };
@@ -861,12 +861,8 @@ impl Actor {
         device: DeviceId,
         payload: &[u8],
     ) -> Result<Vec<u8>, Error> {
-        let size = u32::try_from(payload.len()).map_err(|_| {
-            Error::Protocol(crate::error::ProtocolError::PacketTooLarge {
-                size: u32::MAX,
-                max: crate::protocol::MAX_PACKET_SIZE,
-            })
-        })?;
+        // P5: one size check for every writer path.
+        let size = framing::check_frame_size(payload.len())?;
         {
             let Some(write) = self.write.as_mut() else {
                 return Err(Error::Session(SessionFault::Shutdown));
@@ -1098,6 +1094,10 @@ impl Actor {
 
         // Then LED frames (latest state wins; older queued frames for the
         // same device were already replaced at insert time).
+        //
+        // P5 note: no explicit size check needed here — `num_colors` is
+        // a `u16` wire counter (`serialize_colors` rejects more), so a
+        // frame is bounded by ~256 KB, far below `MAX_PACKET_SIZE`.
         for (device, (colors, tx)) in self.led_frames.drain() {
             // UpdateLeds wire format (see `UpdateLeds::serialize_colors`):
             //   u32 data_size (= 4 + 2 + 4*n), u16 num_colors, [r,g,b,0]*n
@@ -1145,11 +1145,12 @@ impl Actor {
         if self.read.is_none() || self.write.is_none() {
             return Err(Error::Session(SessionFault::Shutdown));
         }
-        let mut w = ByteWriter::new();
-        w.write_u32(handshake::PROTOCOL_VERSION);
-        let payload = w.into_bytes();
+        // P1: the request carries *no* payload — OpenRGB's own client
+        // sends `REQUEST_CONTROLLER_COUNT` with size 0 (the protocol
+        // version was already negotiated in the handshake); the server
+        // ignores whatever follows the header.
         let reply = self
-            .request_on_wire(PacketId::RequestControllerCount, DeviceId(0), &payload)
+            .request_on_wire(PacketId::RequestControllerCount, DeviceId(0), &[])
             .await?;
         let list = ControllerList::parse(&reply).map_err(Error::Protocol)?;
         let mut new_ids: Vec<DeviceId> = Vec::with_capacity(list.device_ids.len());

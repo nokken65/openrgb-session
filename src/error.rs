@@ -1,49 +1,16 @@
-//! Error hierarchy for the crate.
+//! Wire-level error type.
+//!
+//! The session/client error hierarchy lives in
+//! [`session::errors`](crate::session::errors) — [`Error` there][crate::session::Error]
+//! is the type every public client method returns. This module holds
+//! only [`ProtocolError`]: failures of parsing/serializing wire messages,
+//! wrapped by the session error as `Error::Protocol`.
+//!
+//! (The old root `Error` enum — a parallel hierarchy with `Io`/`Protocol`/
+//! `Timeout`/`ServerRejected` — was removed in audit P7: two public error
+//! trees confused everyone, and only the session one is real.)
 
-use std::time::Duration;
-
-use crate::events::AckStatus;
-use crate::protocol::DeviceId;
 use thiserror::Error;
-
-/// Top-level error type used throughout the crate.
-///
-/// `#[non_exhaustive]`: new variants may be added in any release,
-/// so external matches must include a wildcard arm.
-#[non_exhaustive]
-#[derive(Debug, Error)]
-pub enum Error {
-    /// Underlying I/O failure (socket closed, connection reset, etc.).
-    #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error),
-
-    /// Malformed or invalid protocol message.
-    #[error("protocol error: {0}")]
-    Protocol(#[from] ProtocolError),
-
-    /// An operation (connect, read, request) exceeded its deadline.
-    ///
-    /// Prefer matching on this variant instead of inspecting
-    /// [`Error::Io`] for `ErrorKind::TimedOut`.
-    #[error("operation timed out after {0:?}")]
-    Timeout(Duration),
-
-    /// The server rejected our request with a non-OK `Ack`.
-    ///
-    /// Raised immediately when the server answers an error ACK (e.g.
-    /// `ErrorInvalidId`) instead of the expected response — no need to
-    /// wait for the read timeout. Carries the packet ID and device ID of
-    /// the rejected request so the caller knows *what* was rejected.
-    #[error("server rejected packet {} for device {device_id:?}: {status:?}", packet_id.as_raw())]
-    ServerRejected {
-        /// Packet ID of the rejected request.
-        packet_id: crate::protocol::PacketId,
-        /// Device the request targeted.
-        device_id: crate::protocol::DeviceId,
-        /// The rejection status the server sent.
-        status: AckStatus,
-    },
-}
 
 /// Errors that occur while parsing or serializing wire-level messages.
 ///
@@ -107,17 +74,6 @@ pub enum ProtocolError {
     #[error("server protocol version {0} is not supported (need 6+)")]
     UnsupportedProtocolVersion(u32),
 
-    /// A reply arrived with an unexpected length — neither too short
-    /// (that's [`UnexpectedEof`](Self::UnexpectedEof)) nor matching the
-    /// exact size the protocol mandates.
-    #[error("invalid reply length: expected {expected} bytes, got {got}")]
-    InvalidLength {
-        /// Exact byte count the protocol requires.
-        expected: usize,
-        /// Byte count actually received.
-        got: usize,
-    },
-
     /// `data_size` field does not match actual payload size.
     #[error("data_size mismatch: declared {declared}, but {actual} bytes follow the field")]
     DataSizeMismatch {
@@ -176,15 +132,6 @@ pub enum ProtocolError {
         /// Number of zones the controller actually has.
         count: usize,
     },
-
-    /// Controller data is not in the client's cache.
-    ///
-    /// This is a client-side state problem, not a server capability
-    /// problem — fetch the controller with
-    /// [`controller_data`](crate::session::Client::controller_data)
-    /// first.
-    #[error("controller {0:?} is not in the cache — call controller_data first")]
-    NotCached(DeviceId),
 
     /// A request expected a data response, but the server answered with an
     /// OK Ack and no payload — the data never arrived.

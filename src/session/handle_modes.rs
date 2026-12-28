@@ -21,8 +21,10 @@ impl Client {
     /// mode from [`controller_data`](Self::controller_data), modify it,
     /// then send.
     ///
-    /// `mode_idx = -1` is the custom-mode sentinel and skips the index
-    /// check (any non-negative index is validated).
+    /// `mode_idx` must be a valid index: the server rejects negative
+    /// indexes (`UpdateMode(-1)` → `ERROR_INVALID_DATA` — there is no
+    /// custom-mode sentinel at device level). To switch a controller to
+    /// custom mode use [`set_custom_mode`](Self::set_custom_mode).
     pub async fn set_mode(
         &self,
         device: DeviceId,

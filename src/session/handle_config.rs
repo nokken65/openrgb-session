@@ -81,7 +81,7 @@ impl Client {
             )));
         }
         let mut w = ByteWriter::new();
-        configure::serialize_device_specific_configuration(json, &mut w);
+        configure::serialize_device_specific_configuration(json, &mut w)?;
         let payload = w.into_bytes();
         self.send_control(
             PacketId::SetDeviceSpecificConfiguration,

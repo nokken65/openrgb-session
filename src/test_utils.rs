@@ -32,7 +32,6 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::consts::server_flag;
-use crate::error::{Error, ProtocolError};
 use crate::events::signal_reason;
 use crate::protocol::packets::{ControllerData, ControllerList};
 use crate::protocol::{
@@ -86,19 +85,19 @@ impl MockServer {
 
     /// Push a raw packet to the currently active connection.
     ///
-    /// Returns [`Error::Io`] with `NotConnected` if no client is connected.
+    /// Returns a `NotConnected` I/O error if no client is connected.
     pub async fn emit_event(
         &self,
         packet_id: PacketId,
         device_id: DeviceId,
         payload: &[u8],
-    ) -> Result<(), Error> {
+    ) -> Result<(), std::io::Error> {
         let mut w = self.current_write.lock().await;
         let Some(w) = w.as_mut() else {
-            return Err(Error::Io(std::io::Error::new(
+            return Err(std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
                 "no active connection",
-            )));
+            ));
         };
         let header = Header::new(packet_id, device_id, payload.len() as u32);
         w.write_all(&header.serialize()).await?;
@@ -109,14 +108,14 @@ impl MockServer {
     }
 
     /// Emit `DeviceListUpdated` (no payload).
-    pub async fn emit_device_list_updated(&self) -> Result<(), Error> {
+    pub async fn emit_device_list_updated(&self) -> Result<(), std::io::Error> {
         self.emit_event(PacketId::DeviceListUpdated, DeviceId(0), &[])
             .await
     }
 
     /// Emit `SetServerName` with a null-terminated name, like a real
     /// OpenRGB server does on connect.
-    pub async fn emit_server_name(&self, name: &str) -> Result<(), Error> {
+    pub async fn emit_server_name(&self, name: &str) -> Result<(), std::io::Error> {
         let mut payload = Vec::with_capacity(name.len() + 1);
         payload.extend_from_slice(name.as_bytes());
         payload.push(0);
@@ -129,25 +128,25 @@ impl MockServer {
         &self,
         device_id: DeviceId,
         colors: &[Color],
-    ) -> Result<(), Error> {
+    ) -> Result<(), std::io::Error> {
         // Checked cast instead of silent truncation (published
         // downstream under the test-utils feature).
-        let count = u16::try_from(colors.len()).map_err(|_| {
-            Error::Protocol(ProtocolError::TooManyItems {
-                count: colors.len(),
-                max: u32::from(u16::MAX),
-            })
+        let count = u16::try_from(colors.len()).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("too many colors: {e}"),
+            )
         })?;
         let mut inner = ByteWriter::new();
         inner.write_u16(count);
         inner.write_colors(colors);
         let inner_bytes = inner.into_bytes();
 
-        let size = u32::try_from(8 + inner_bytes.len()).map_err(|_| {
-            Error::Protocol(ProtocolError::PacketTooLarge {
-                size: u32::MAX,
-                max: crate::protocol::MAX_PACKET_SIZE,
-            })
+        let size = u32::try_from(8 + inner_bytes.len()).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("packet too large: {e}"),
+            )
         })?;
         let mut w = ByteWriter::new();
         w.write_u32(size);
@@ -159,7 +158,11 @@ impl MockServer {
     }
 
     /// Emit `SignalUpdate` with an arbitrary reason and empty data.
-    pub async fn emit_signal_update(&self, device_id: DeviceId, reason: u32) -> Result<(), Error> {
+    pub async fn emit_signal_update(
+        &self,
+        device_id: DeviceId,
+        reason: u32,
+    ) -> Result<(), std::io::Error> {
         let mut w = ByteWriter::new();
         w.write_u32(8);
         w.write_u32(reason);
@@ -173,7 +176,7 @@ impl MockServer {
         device_id: DeviceId,
         acked_packet_id: u32,
         status: u32,
-    ) -> Result<(), Error> {
+    ) -> Result<(), std::io::Error> {
         let mut w = ByteWriter::new();
         w.write_u32(acked_packet_id);
         w.write_u32(status);
@@ -214,7 +217,7 @@ struct MockStateInner {
     devices: Vec<(DeviceId, ControllerData)>,
     protocol_version: u32,
     server_flags: u32,
-    received: Vec<(PacketId, DeviceId)>,
+    received: Vec<(PacketId, DeviceId, usize)>,
 }
 
 impl MockState {
@@ -255,8 +258,9 @@ impl MockState {
         self.inner.lock().await.devices.len()
     }
 
-    /// Log of packets received from the client since last clear.
-    pub async fn received(&self) -> Vec<(PacketId, DeviceId)> {
+    /// Log of packets received from the client since last clear:
+    /// (packet, device, payload length).
+    pub async fn received(&self) -> Vec<(PacketId, DeviceId, usize)> {
         self.inner.lock().await.received.clone()
     }
 
@@ -301,12 +305,11 @@ async fn handle_connection(
     loop {
         match read_packet(&mut read).await {
             Ok((header, payload)) => {
-                state
-                    .inner
-                    .lock()
-                    .await
-                    .received
-                    .push((header.packet_id, header.device_id));
+                state.inner.lock().await.received.push((
+                    header.packet_id,
+                    header.device_id,
+                    payload.len(),
+                ));
 
                 if let Some((resp_id, resp_dev, resp_payload)) =
                     handle_packet(&state, &header, &payload).await
@@ -324,7 +327,7 @@ async fn handle_connection(
                     }
                 }
             }
-            Err(Error::Io(e)) => {
+            Err(e) => {
                 // EOF / connection reset is normal when a test ends; anything
                 // else (bad magic, oversized packet) is worth surfacing.
                 if !matches!(
@@ -337,18 +340,15 @@ async fn handle_connection(
                 }
                 break;
             }
-            Err(other) => {
-                log::warn!("MockServer: connection closed with error: {other}");
-                break;
-            }
         }
     }
 }
 
-async fn read_packet(read: &mut OwnedReadHalf) -> Result<(Header, Vec<u8>), Error> {
+async fn read_packet(read: &mut OwnedReadHalf) -> Result<(Header, Vec<u8>), std::io::Error> {
     let mut header_buf = [0u8; HEADER_SIZE];
     read.read_exact(&mut header_buf).await?;
-    let header = Header::parse(&header_buf)?;
+    let header = Header::parse(&header_buf)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
     let size = header.packet_size as usize;
     let mut payload = vec![0u8; size];
     if size > 0 {
@@ -496,6 +496,7 @@ impl ControllerData {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ProtocolError;
     use crate::events::AckStatus;
     use crate::session::SessionError;
     use crate::session::{Client, Op, SessionConfig};
@@ -553,7 +554,7 @@ mod tests {
         let received = server.state().received().await;
         assert!(received
             .iter()
-            .any(|(id, dev)| *id == PacketId::UpdateLeds && *dev == DeviceId(1)));
+            .any(|(id, dev, _)| *id == PacketId::UpdateLeds && *dev == DeviceId(1)));
 
         server.shutdown().await;
     }
@@ -675,6 +676,89 @@ mod tests {
             ),
             "expected the real UnsupportedProtocolVersion(5), got {err:?}"
         );
+
+        server.shutdown().await;
+    }
+
+    /// P1 regression: `RequestControllerCount` goes out with an *empty*
+    /// payload — exactly like OpenRGB's own client (the protocol version
+    /// was negotiated in the handshake; the server ignores anything
+    /// after the header).
+    #[tokio::test]
+    async fn controller_count_request_is_empty() {
+        let server = MockServer::start().await.unwrap();
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+
+        let received = server.state().received().await;
+        let (id, dev, len) = received
+            .iter()
+            .find(|(id, _, _)| *id == PacketId::RequestControllerCount)
+            .copied()
+            .expect("connect must request the controller list");
+        assert_eq!(len, 0, "RequestControllerCount must carry no payload");
+        assert_eq!(dev, DeviceId(0));
+        assert_eq!(id, PacketId::RequestControllerCount);
+
+        // The session is usable afterwards.
+        assert!(client.refresh_device_ids().await.is_ok());
+
+        server.shutdown().await;
+    }
+
+    /// P4 regression (E2E): `set_mode` with the legacy `-1` "custom
+    /// sentinel" is rejected *before* the wire — the server casts the
+    /// index to `size_t` and would answer `ERROR_INVALID_DATA`. Custom
+    /// mode is the separate `set_custom_mode` packet.
+    #[tokio::test]
+    async fn set_mode_negative_index_rejected() {
+        use crate::session::errors::ValidationError;
+
+        let server = MockServer::start().await.unwrap();
+        server
+            .state()
+            .add_device(DeviceId(1), ControllerData::mock_simple("KB", 2))
+            .await;
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+
+        let data = client.controller_data(DeviceId(1)).await.unwrap();
+        let err = client
+            .set_mode(DeviceId(1), -1, &data.modes[0])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SessionError::Validation(ValidationError::ModeIndex { idx: -1, .. })
+            ),
+            "expected a ModeIndex rejection, got {err:?}"
+        );
+
+        server.shutdown().await;
+    }
+
+    /// P5 regression: a control payload beyond the wire frame limit is
+    /// rejected before the socket — and the session stays healthy (a
+    /// local size error, not a fault).
+    #[tokio::test]
+    async fn oversized_control_payload_rejected_before_wire() {
+        let server = MockServer::start().await.unwrap();
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+
+        let huge = vec![0u8; crate::protocol::MAX_PACKET_SIZE as usize + 1];
+        let err = client
+            .send_control(PacketId::SetCustomMode, DeviceId(0), huge, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SessionError::Protocol(ProtocolError::PacketTooLarge { .. })
+            ),
+            "expected PacketTooLarge, got {err:?}"
+        );
+
+        // The session survived: a small request still round-trips.
+        assert!(client.refresh_device_ids().await.is_ok());
 
         server.shutdown().await;
     }

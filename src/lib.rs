@@ -29,7 +29,7 @@ pub mod consts;
 pub mod fingerprint;
 
 pub use consts::DeviceType;
-pub use error::{Error, ProtocolError};
+pub use error::ProtocolError;
 pub use events::{signal_reason, AckStatus, Event, SignalUpdatePayload};
 pub use fingerprint::{DeviceChanges, DeviceFingerprint};
 pub use protocol::{
