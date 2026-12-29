@@ -437,6 +437,29 @@ struct Actor {
     server_flags: u32,
     generation: u64,
 
+    /// (acked packet id, device) pairs whose *data* reply has been
+    /// received but whose completion Ack has not been consumed yet
+    /// (stray-Ack attribution).
+    ///
+    /// The server answers every v6 request with `[reply][Ack]` — the
+    /// Ack going out right after the data frame, from the same thread.
+    /// A wait that returns on the data frame leaves the Ack inbound;
+    /// the next request of the *same* (packet_id, device) kind cannot
+    /// tell the stale Ack from its own by the header alone (they are
+    /// identical). The mark records "an Ack for this pair is still
+    /// owed", so a wait that sees such an Ack *before* its own data
+    /// reply attributes it to the previous request (the server's FIFO
+    /// per-client send queue guarantees the stale Ack precedes our
+    /// data) and keeps waiting instead of resolving with
+    /// `EmptyAckForDataRequest`.
+    ///
+    /// Every Ack consumption goes through [`Actor::handle_frame`],
+    /// which clears the mark — whoever reads the frame first owns it,
+    /// so marks never go stale. Cleared wholesale on every (re)connect:
+    /// a fresh stream cannot carry replies to this generation's
+    /// requests.
+    outstanding_data_acks: HashSet<(u32, DeviceId)>,
+
     backoff: Duration,
 }
 
@@ -504,6 +527,7 @@ impl Actor {
             freshness: HashMap::new(),
             server_flags: 0,
             generation: 0,
+            outstanding_data_acks: HashSet::new(),
             backoff: BACKOFF_MIN,
         }
     }
@@ -638,6 +662,10 @@ impl Actor {
 
     /// Connect, handshake, sync IDs, publish snapshot.
     async fn connect_and_sync(&mut self) -> Result<(), Error> {
+        // A fresh stream cannot carry replies to the previous generation's
+        // requests — drop any stray-Ack attribution marks so they can
+        // never misresolve a wait on this connection.
+        self.outstanding_data_acks.clear();
         // Audit C7: every connect step is deadline-bounded — a server that
         // accepts the TCP connection and then goes silent must not hang the
         // actor (and `connect_with`) forever.
@@ -1055,33 +1083,54 @@ impl Actor {
                     // data never arrived, non-OK → server rejection.
                     if header.packet_id == PacketId::Ack {
                         if let Some((acked, status)) = parse_ack_pair(&body) {
-                            if acked == PacketId::RequestControllerData.as_raw()
-                                && pending.contains(&header.device_id)
-                            {
-                                let device = header.device_id;
-                                let _ = self.handle_frame(header, body);
-                                pending.remove(&device);
-                                let e = if status == 0 {
-                                    Error::Protocol(
-                                        crate::error::ProtocolError::EmptyAckForDataRequest,
-                                    )
-                                } else {
-                                    Error::ServerRejected {
-                                        packet: PacketId::RequestControllerData,
-                                        device,
-                                        status: AckStatus::from_raw(status),
-                                    }
-                                };
-                                if first_err.is_none() {
-                                    first_err = Some(e);
+                            if acked == PacketId::RequestControllerData.as_raw() {
+                                // Stray-Ack attribution (see
+                                // `request_on_wire`): a marked pair means
+                                // a previous same-kind fetch already
+                                // received its data and the completion Ack
+                                // is still inbound — consume it via the
+                                // event path (clears the mark) and keep
+                                // waiting for *our* data replies.
+                                if self
+                                    .outstanding_data_acks
+                                    .contains(&(acked, header.device_id))
+                                {
+                                    let _ = self.handle_frame(header, body);
+                                    continue;
                                 }
-                                continue;
+                                if pending.contains(&header.device_id) {
+                                    let device = header.device_id;
+                                    let _ = self.handle_frame(header, body);
+                                    pending.remove(&device);
+                                    let e = if status == 0 {
+                                        Error::Protocol(
+                                            crate::error::ProtocolError::EmptyAckForDataRequest,
+                                        )
+                                    } else {
+                                        Error::ServerRejected {
+                                            packet: PacketId::RequestControllerData,
+                                            device,
+                                            status: AckStatus::from_raw(status),
+                                        }
+                                    };
+                                    if first_err.is_none() {
+                                        first_err = Some(e);
+                                    }
+                                    continue;
+                                }
                             }
                         }
                     }
                     if header.packet_id == PacketId::RequestControllerData
                         && pending.remove(&header.device_id)
                     {
+                        // The server's completion Ack for this reply is
+                        // still inbound — mark the pair so a stray Ack
+                        // (from this batch's own reply or an earlier
+                        // same-kind fetch) is attributed instead of
+                        // misresolved against a pending device.
+                        self.outstanding_data_acks
+                            .insert((PacketId::RequestControllerData.as_raw(), header.device_id));
                         let mut r = ByteReader::new(&body);
                         match ControllerData::parse(&mut r) {
                             Ok(data) => {
@@ -1204,18 +1253,33 @@ impl Actor {
                         .stats
                         .bytes_rx
                         .fetch_add((header.packet_size as u64) + 16, Ordering::Relaxed);
-                    // C8: an Ack for *this* request resolves the wait
-                    // immediately — a non-OK status becomes
-                    // `ServerRejected`, an OK ack for a data request
-                    // becomes `EmptyAckForDataRequest` (the data never
-                    // arrived). Routing through `handle_frame` first keeps
-                    // the event semantics: a rejecting Ack for a
-                    // cache-mutating packet drops the optimistic cache
-                    // entry. The session stays healthy — this is a normal
-                    // server answer, not a fault.
+                    // Stray-Ack attribution: an Ack for *this*
+                    // (packet_id, device) pair whose data reply we
+                    // already received for a *previous* request of the
+                    // same kind is still inbound from that request (the
+                    // server's FIFO per-client queue guarantees it
+                    // precedes our data reply). Attribute it to the
+                    // previous request — consume via the event path
+                    // (which clears the mark) — and keep waiting. The
+                    // header alone cannot tell the two Acks apart.
                     if header.packet_id == PacketId::Ack {
                         if let Some((acked, status)) = parse_ack_pair(&body) {
                             if acked == packet.as_raw() && header.device_id == device {
+                                if self.outstanding_data_acks.contains(&(acked, device)) {
+                                    let _ = self.handle_frame(header, body);
+                                    continue;
+                                }
+                                // C8: an Ack for *this* request resolves
+                                // the wait immediately — a non-OK status
+                                // becomes `ServerRejected`, an OK ack for
+                                // a data request becomes
+                                // `EmptyAckForDataRequest` (the data never
+                                // arrived). Routing through `handle_frame`
+                                // first keeps the event semantics: a
+                                // rejecting Ack for a cache-mutating packet
+                                // drops the optimistic cache entry. The
+                                // session stays healthy — this is a normal
+                                // server answer, not a fault.
                                 let _ = self.handle_frame(header, body);
                                 return Err(if status == 0 {
                                     Error::Protocol(
@@ -1232,6 +1296,11 @@ impl Actor {
                         }
                     }
                     if header.packet_id == packet && header.device_id == device {
+                        // The server's completion Ack for this reply is
+                        // still inbound — mark the pair so the *next*
+                        // same-kind request attributes a stray Ack to us
+                        // instead of resolving with it.
+                        self.outstanding_data_acks.insert((packet.as_raw(), device));
                         return Ok(body);
                     }
                     // Not the reply — route as event/push.
@@ -1280,6 +1349,16 @@ impl Actor {
     /// writes it immediately (the awaited reply is gated on it), while the
     /// main loop queues it with the other outbound frames.
     fn handle_frame(&mut self, header: Header, payload: Vec<u8>) -> Option<Vec<u8>> {
+        // Consuming an Ack clears its outstanding-data mark (stray-Ack
+        // attribution): whoever reads the frame first owns it, so the
+        // marks in `outstanding_data_acks` can never go stale.
+        if header.packet_id == PacketId::Ack {
+            if let Some((acked, _status)) = parse_ack_pair(&payload) {
+                self.outstanding_data_acks
+                    .remove(&(acked, header.device_id));
+            }
+        }
+
         // Auto-ACK packets the server blocks on (audit v3 §2.3 — the
         // table lives on PacketId::requires_inbound_ack).
         let ack = header
@@ -2631,6 +2710,314 @@ mod tests {
 
             // The server task carries the assertions; awaiting it fails
             // the test on a panic.
+            server.await.unwrap();
+        }
+
+        /// Stray-Ack cross-match regression (found via a flaky
+        /// `live_settings_manager_roundtrip`): the server answers every
+        /// v6 request with `[reply][Ack]`, the completion Ack going out
+        /// right after the data frame. When the next request of the *same*
+        /// (packet_id, device) kind is sent before that Ack is consumed,
+        /// the header alone cannot tell the stale Ack from the new
+        /// request's own — the old code resolved the new wait with the
+        /// stale Ack (`EmptyAckForDataRequest`). `request_on_wire` /
+        /// `fetch_controller_data_batch` now attribute marked Acks to the
+        /// request that earned them and keep waiting.
+        ///
+        /// The server below delays each completion Ack by 50 ms so it is
+        /// *still in flight* when the next identical request is being
+        /// processed — exactly the live failure window (a loaded server
+        /// leaves the Ack inbound for microseconds-to-milliseconds; the
+        /// delay makes the window deterministic). Round 1's wait reads
+        /// round 0's stale Ack first: under the old code that resolves
+        /// the wait with an error, under the fix it is attributed and
+        /// consumed.
+        #[tokio::test]
+        async fn back_to_back_identical_requests_do_not_cross_match_acks() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            const ROUNDS: usize = 5;
+
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+
+                // Handshake: answer the protocol request, then the client
+                // flags (same shape as the A5 test above).
+                loop {
+                    let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                        .await
+                        .unwrap();
+                    match header.packet_id {
+                        PacketId::RequestProtocolVersion => {
+                            let mut w = ByteWriter::new();
+                            w.write_u32(handshake::PROTOCOL_VERSION);
+                            let payload = w.into_bytes();
+                            let h = Header::new(
+                                PacketId::RequestProtocolVersion,
+                                DeviceId(0),
+                                payload.len() as u32,
+                            );
+                            stream.write_all(&h.serialize()).await.unwrap();
+                            stream.write_all(&payload).await.unwrap();
+                        }
+                        PacketId::SetClientFlags => {
+                            let mut w = ByteWriter::new();
+                            w.write_u32(0);
+                            let payload = w.into_bytes();
+                            let h = Header::new(
+                                PacketId::SetServerFlags,
+                                DeviceId(0),
+                                payload.len() as u32,
+                            );
+                            stream.write_all(&h.serialize()).await.unwrap();
+                            stream.write_all(&payload).await.unwrap();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Serve exactly ROUNDS schema requests with the real
+                // server's reply shape: data frame immediately, then the
+                // completion Ack *50 ms later* (the regression window).
+                // The initial sync's RequestControllerCount is answered
+                // inline (it is not one of the rounds).
+                let mut served = 0;
+                while served < ROUNDS {
+                    let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                        .await
+                        .unwrap();
+                    if header.packet_id == PacketId::RequestControllerCount {
+                        let payload = [0u8; 4]; // empty list
+                        let h = Header::new(PacketId::RequestControllerCount, header.device_id, 4);
+                        stream.write_all(&h.serialize()).await.unwrap();
+                        stream.write_all(&payload).await.unwrap();
+                        continue;
+                    }
+                    assert_eq!(
+                        header.packet_id,
+                        PacketId::GetSettingsSchema,
+                        "round {served}: expected a schema request, got {:?}",
+                        header.packet_id
+                    );
+
+                    // Data frame: null-terminated JSON (what
+                    // get_settings_schema parses).
+                    let reply = format!("{{\"round\":{served}}}").into_bytes();
+                    let h = Header::new(
+                        PacketId::GetSettingsSchema,
+                        header.device_id,
+                        reply.len() as u32 + 1,
+                    );
+                    stream.write_all(&h.serialize()).await.unwrap();
+                    stream.write_all(&reply).await.unwrap();
+                    stream.write_all(&[0u8]).await.unwrap();
+
+                    // The Ack is still in flight when the client issues
+                    // the next identical request — the regression window.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+
+                    // Completion Ack: acked_pkt_id + status, 8 bytes —
+                    // exactly what the real server's SendAck writes.
+                    let mut w = ByteWriter::new();
+                    w.write_u32(PacketId::GetSettingsSchema.as_raw());
+                    w.write_u32(0); // status ok
+                    let ack = w.into_bytes();
+                    let h = Header::new(PacketId::Ack, header.device_id, ack.len() as u32);
+                    stream.write_all(&h.serialize()).await.unwrap();
+                    stream.write_all(&ack).await.unwrap();
+
+                    served += 1;
+                }
+            });
+
+            let client = Client::connect_with(SessionConfig {
+                addr: addr.into(),
+                request_timeout: Duration::from_secs(2),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+            // Back to back: round N's wait must survive round N-1's
+            // still-in-flight Ack (5 rounds × 50 ms ≈ 250 ms total).
+            for round in 0..ROUNDS {
+                let schema = client
+                    .get_settings_schema(&format!("S{round}"))
+                    .await
+                    .unwrap_or_else(|e| {
+                        panic!("round {round}: {e} — stray Ack cross-matched (regression)")
+                    });
+                assert_eq!(schema, format!("{{\"round\":{round}}}"));
+            }
+
+            // The server task carries the round assertions; awaiting it
+            // fails the test on a panic.
+            server.await.unwrap();
+        }
+
+        /// Batch-path variant of the stray-Ack regression: the initial
+        /// sync's descriptor fetch leaves completion Acks inbound (the
+        /// server below holds them until the resync's requests are on the
+        /// wire); the resync batch then sees a stale Ack for a device that
+        /// *is* pending in its own batch. Without attribution the old code
+        /// misresolved it as "the data never arrived" (the batch failed and
+        /// rolled back); with attribution the marked Ack is consumed and
+        /// the resync completes.
+        #[tokio::test]
+        async fn resync_batch_attributes_stray_acks_from_initial_sync() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+
+                // Handshake (same shape as the A5 test above).
+                loop {
+                    let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                        .await
+                        .unwrap();
+                    match header.packet_id {
+                        PacketId::RequestProtocolVersion => {
+                            let mut w = ByteWriter::new();
+                            w.write_u32(handshake::PROTOCOL_VERSION);
+                            let payload = w.into_bytes();
+                            let h = Header::new(
+                                PacketId::RequestProtocolVersion,
+                                DeviceId(0),
+                                payload.len() as u32,
+                            );
+                            stream.write_all(&h.serialize()).await.unwrap();
+                            stream.write_all(&payload).await.unwrap();
+                        }
+                        PacketId::SetClientFlags => {
+                            let mut w = ByteWriter::new();
+                            w.write_u32(0);
+                            let payload = w.into_bytes();
+                            let h = Header::new(
+                                PacketId::SetServerFlags,
+                                DeviceId(0),
+                                payload.len() as u32,
+                            );
+                            stream.write_all(&h.serialize()).await.unwrap();
+                            stream.write_all(&payload).await.unwrap();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+
+                async fn reply_descriptor(stream: &mut tokio::net::TcpStream, dev: DeviceId) {
+                    let data = ControllerData::mock_simple(&format!("Dev{}", dev.raw()), 0);
+                    let mut w = ByteWriter::new();
+                    data.serialize(&mut w).unwrap();
+                    let payload = w.into_bytes();
+                    let h = Header::new(PacketId::RequestControllerData, dev, payload.len() as u32);
+                    stream.write_all(&h.serialize()).await.unwrap();
+                    stream.write_all(&payload).await.unwrap();
+                }
+                async fn send_ack(stream: &mut tokio::net::TcpStream, dev: DeviceId) {
+                    let mut w = ByteWriter::new();
+                    w.write_u32(PacketId::RequestControllerData.as_raw());
+                    w.write_u32(0); // status ok
+                    let ack = w.into_bytes();
+                    let h = Header::new(PacketId::Ack, dev, ack.len() as u32);
+                    stream.write_all(&h.serialize()).await.unwrap();
+                    stream.write_all(&ack).await.unwrap();
+                }
+
+                // ── Round 0: initial sync ─────────────────────────────
+                let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                    .await
+                    .unwrap();
+                assert_eq!(header.packet_id, PacketId::RequestControllerCount);
+                let list = ControllerList {
+                    device_ids: vec![DeviceId(1), DeviceId(2)],
+                };
+                let mut w = ByteWriter::new();
+                list.serialize(&mut w).unwrap();
+                let payload = w.into_bytes();
+                let h = Header::new(
+                    PacketId::RequestControllerCount,
+                    header.device_id,
+                    payload.len() as u32,
+                );
+                stream.write_all(&h.serialize()).await.unwrap();
+                stream.write_all(&payload).await.unwrap();
+
+                // The initial batch: both data replies go out, the
+                // completion Acks are *held* (the regression window —
+                // they must still be inbound when the resync batch runs).
+                let mut initial: Vec<DeviceId> = Vec::new();
+                while initial.len() < 2 {
+                    let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                        .await
+                        .unwrap();
+                    assert_eq!(header.packet_id, PacketId::RequestControllerData);
+                    initial.push(header.device_id);
+                }
+                for dev in &initial {
+                    reply_descriptor(&mut stream, *dev).await;
+                }
+
+                // ── Round 1: resync ───────────────────────────────────
+                let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                    .await
+                    .unwrap();
+                assert_eq!(header.packet_id, PacketId::RequestControllerCount);
+                let mut w = ByteWriter::new();
+                list.serialize(&mut w).unwrap();
+                let payload = w.into_bytes();
+                let h = Header::new(
+                    PacketId::RequestControllerCount,
+                    header.device_id,
+                    payload.len() as u32,
+                );
+                stream.write_all(&h.serialize()).await.unwrap();
+                stream.write_all(&payload).await.unwrap();
+
+                let mut resync: Vec<DeviceId> = Vec::new();
+                while resync.len() < 2 {
+                    let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                        .await
+                        .unwrap();
+                    assert_eq!(header.packet_id, PacketId::RequestControllerData);
+                    resync.push(header.device_id);
+                }
+                // The held Acks land *now* — while the resync batch is
+                // awaiting its (not yet sent) data replies.
+                for dev in &resync {
+                    send_ack(&mut stream, *dev).await;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                for dev in &resync {
+                    reply_descriptor(&mut stream, *dev).await;
+                }
+            });
+
+            let client = Client::connect_with(SessionConfig {
+                addr: addr.into(),
+                request_timeout: Duration::from_secs(2),
+                ..Default::default()
+            })
+            .await
+            .expect("initial sync must complete");
+
+            let changes = client
+                .resync()
+                .await
+                .expect("resync must attribute the stray Acks and succeed");
+            assert!(changes.added.is_empty(), "added: {:?}", changes.added);
+            assert!(changes.removed.is_empty(), "removed: {:?}", changes.removed);
+            assert!(
+                changes.id_changed.is_empty(),
+                "id_changed: {:?}",
+                changes.id_changed
+            );
+            assert_eq!(changes.unchanged.len(), 2);
+
+            // The server task carries the round assertions; awaiting it
+            // fails the test on a panic.
             server.await.unwrap();
         }
 
