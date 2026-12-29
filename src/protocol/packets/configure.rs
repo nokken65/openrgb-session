@@ -51,11 +51,20 @@ pub fn serialize_device_specific_configuration(
 }
 
 /// Payload of `NET_PACKET_ID_RGBCONTROLLER_SETDEVICESPECIFICZONECONFIGURATION` (1131).
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::InvalidZoneIndex`] if `zone_idx` is negative —
+/// the same rejection the other zone-addressed payloads apply at
+/// serialize time, so a negative index can't reach the wire from here.
 pub fn serialize_device_specific_zone_configuration(
     zone_idx: i32,
     json: &str,
     w: &mut ByteWriter,
 ) -> Result<(), ProtocolError> {
+    if zone_idx < 0 {
+        return Err(ProtocolError::InvalidZoneIndex(zone_idx));
+    }
     let size = json.len() + 1; // include null terminator
     let size_u32 = u32::try_from(size).map_err(|_| ProtocolError::StringTooLong {
         len: json.len(),
@@ -138,5 +147,18 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 8);
         assert_eq!(&bytes[8..15], b"{\"a\":1}");
         assert_eq!(bytes[15], 0);
+    }
+
+    /// The wire carries a signed `i32`, but a negative zone index can't
+    /// be addressed — rejected here like the other zone-addressed
+    /// payloads, so the serialize layer is uniform.
+    #[test]
+    fn device_specific_zone_config_rejects_negative_index() {
+        let mut w = ByteWriter::new();
+        assert!(matches!(
+            serialize_device_specific_zone_configuration(-1, "{}", &mut w),
+            Err(ProtocolError::InvalidZoneIndex(-1))
+        ));
+        assert!(w.is_empty());
     }
 }
