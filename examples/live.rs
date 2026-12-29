@@ -74,8 +74,12 @@ async fn main() -> Result<(), Error> {
 
         for (name, color) in phases {
             println!("  -> {name}");
+            // Slice to *this* device's LED count: the buffer is sized
+            // to the largest device, and `set_leds` validates the color
+            // count against the cached descriptor — sending the whole
+            // buffer would be rejected on every smaller controller.
             frame[..led_count].fill(color);
-            client.set_leds(id, &frame).await?;
+            client.set_leds(id, &frame[..led_count]).await?;
             tokio::time::sleep(Duration::from_millis(1500)).await;
         }
     }
