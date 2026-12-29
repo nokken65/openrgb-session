@@ -9,7 +9,7 @@
 //!   cargo run --example modes
 
 use openrgb_rs_helper::consts::mode_flag;
-use openrgb_rs_helper::session::{Client, Error, SessionConfig};
+use openrgb_rs_helper::{Client, Error, SessionConfig};
 use openrgb_rs_helper::{Color, ColorMode, DeviceId};
 
 #[tokio::main]
@@ -18,9 +18,7 @@ async fn main() -> Result<(), Error> {
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:6742".to_string());
 
-    let mut cfg = SessionConfig::default();
-    cfg.addr = addr.into();
-    let client = Client::connect_with(cfg).await?;
+    let client = Client::connect_with(SessionConfig::new(addr)).await?;
 
     // Snapshot first; write methods fetch descriptors on demand when a
     // device's geometry is missing or stale.

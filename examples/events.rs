@@ -16,8 +16,8 @@
 
 use std::env;
 
-use openrgb_rs_helper::session::{Client, Error, SessionConfig};
 use openrgb_rs_helper::{signal_reason, Event};
+use openrgb_rs_helper::{Client, Error, SessionConfig};
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
@@ -25,9 +25,7 @@ async fn main() -> Result<(), Error> {
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:6742".to_string());
 
-    let mut cfg = SessionConfig::default();
-    cfg.addr = addr.into();
-    let client = Client::connect_with(cfg).await?;
+    let client = Client::connect_with(SessionConfig::new(addr)).await?;
 
     println!(
         "Connected. Watching events on {} device(s). Ctrl+C to stop.",

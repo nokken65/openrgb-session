@@ -16,9 +16,20 @@ const DEFAULT_COMMAND_CAPACITY: usize = 256;
 
 /// Configuration for a session.
 ///
-/// `#[non_exhaustive]`: fields may be added between minor versions —
-/// construct with a struct literal that ends in `..Default::default()`
-/// (the functional-update form keeps working when new fields appear).
+/// Construct with [`SessionConfig::new`] and tune with the `with_*`
+/// builders (or by assigning the public fields afterwards):
+///
+/// ```
+/// use openrgb_rs_helper::SessionConfig;
+/// use std::time::Duration;
+///
+/// let cfg = SessionConfig::new("127.0.0.1:6742")
+///     .with_request_timeout(Duration::from_secs(10));
+/// ```
+///
+/// `#[non_exhaustive]`: fields may be added between minor versions, so
+/// struct literals are not part of the public contract — outside this
+/// crate they do not compile at all.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct SessionConfig {
@@ -75,6 +86,85 @@ pub struct SessionConfig {
     pub command_capacity: usize,
     /// Automatically reconnect after a session fault.
     pub auto_reconnect: bool,
+}
+
+impl SessionConfig {
+    /// Config for a server at `addr`, all other settings at their
+    /// defaults. `addr` accepts `&str`, `String` or
+    /// [`std::net::SocketAddr`] via `Into`.
+    pub fn new(addr: impl Into<Addr>) -> Self {
+        Self {
+            addr: addr.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Set the client name shown in the OpenRGB UI.
+    pub fn with_client_name(mut self, name: impl Into<String>) -> Self {
+        self.client_name = name.into();
+        self
+    }
+
+    /// Set the client capability flags sent in `SetClientFlags`
+    /// during the handshake.
+    pub fn with_client_flags(mut self, flags: u32) -> Self {
+        self.client_flags = flags;
+        self
+    }
+
+    /// Set the TCP connect deadline.
+    pub fn with_connect_timeout(mut self, d: Duration) -> Self {
+        self.connect_timeout = d;
+        self
+    }
+
+    /// Set the total handshake budget.
+    pub fn with_handshake_timeout(mut self, d: Duration) -> Self {
+        self.handshake_timeout = d;
+        self
+    }
+
+    /// Set the per-request reply deadline.
+    pub fn with_request_timeout(mut self, d: Duration) -> Self {
+        self.request_timeout = d;
+        self
+    }
+
+    /// Set the total budget for one pipelined descriptor batch fetch.
+    pub fn with_batch_timeout(mut self, d: Duration) -> Self {
+        self.batch_timeout = d;
+        self
+    }
+
+    /// Set the per-drain write deadline.
+    pub fn with_write_timeout(mut self, d: Duration) -> Self {
+        self.write_timeout = d;
+        self
+    }
+
+    /// Set the total budget for one outbound drain pass.
+    pub fn with_drain_timeout(mut self, d: Duration) -> Self {
+        self.drain_timeout = d;
+        self
+    }
+
+    /// Set the event broadcast capacity.
+    pub fn with_event_capacity(mut self, capacity: usize) -> Self {
+        self.event_capacity = capacity;
+        self
+    }
+
+    /// Set the command-channel capacity.
+    pub fn with_command_capacity(mut self, capacity: usize) -> Self {
+        self.command_capacity = capacity;
+        self
+    }
+
+    /// Control automatic reconnect after a session fault.
+    pub fn with_auto_reconnect(mut self, yes: bool) -> Self {
+        self.auto_reconnect = yes;
+        self
+    }
 }
 
 impl Default for SessionConfig {

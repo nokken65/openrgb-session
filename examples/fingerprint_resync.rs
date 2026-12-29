@@ -15,7 +15,7 @@
 
 use std::time::Duration;
 
-use openrgb_rs_helper::session::{Client, Error, LookupError, SessionConfig};
+use openrgb_rs_helper::{Client, Error, LookupError, SessionConfig};
 use openrgb_rs_helper::{DeviceChanges, Event};
 
 #[tokio::main]
@@ -24,9 +24,7 @@ async fn main() -> Result<(), Error> {
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:6742".to_string());
 
-    let mut cfg = SessionConfig::default();
-    cfg.addr = addr.into();
-    let client = Client::connect_with(cfg).await?;
+    let client = Client::connect_with(SessionConfig::new(addr)).await?;
 
     println!("initial fingerprint map:");
     let snap = client.snapshot().await;

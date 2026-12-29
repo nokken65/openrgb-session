@@ -12,7 +12,7 @@
 //!   cargo run --example configuration
 
 use openrgb_rs_helper::consts::{controller_flag, zone_flag};
-use openrgb_rs_helper::session::{Client, Error, SessionConfig};
+use openrgb_rs_helper::{Client, Error, SessionConfig};
 use openrgb_rs_helper::{DeviceId, ZoneSegment};
 
 #[tokio::main]
@@ -21,9 +21,7 @@ async fn main() -> Result<(), Error> {
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:6742".to_string());
 
-    let mut cfg = SessionConfig::default();
-    cfg.addr = addr.into();
-    let client = Client::connect_with(cfg).await?;
+    let client = Client::connect_with(SessionConfig::new(addr)).await?;
 
     let snap = client.snapshot().await;
     let devices: Vec<(DeviceId, std::sync::Arc<openrgb_rs_helper::ControllerData>)> = snap

@@ -41,6 +41,11 @@ jobs:
           cargo bench --target ${{ matrix.target }} --no-default-features --no-run
       - name: cargo test (doc)
         run: RUSTDOCFLAGS="-D warnings" cargo test --all-features --doc
+      - name: downstream API check
+        run: cargo test --target ${{ matrix.target }} -p downstream-check
+      - name: lockfile in sync
+        if: matrix.rust == '1.81'
+        run: cargo check --locked --all-features --all-targets
 
   docs:
     name: Documentation
@@ -64,7 +69,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: cargo clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       # Report cast_possible_truncation warnings using JSON output.
       # The previous grep-based approach counted 0 because clippy prints
       # the lint name in `= note:`/`= help:` lines, not in the warning

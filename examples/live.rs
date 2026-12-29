@@ -10,8 +10,8 @@
 use std::env;
 use std::time::Duration;
 
-use openrgb_rs_helper::session::{Client, Error, SessionConfig};
 use openrgb_rs_helper::Color;
+use openrgb_rs_helper::{Client, Error, SessionConfig};
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
@@ -20,9 +20,7 @@ async fn main() -> Result<(), Error> {
         .unwrap_or_else(|| "127.0.0.1:6742".to_string());
 
     println!("Connecting to {addr}...");
-    let mut cfg = SessionConfig::default();
-    cfg.addr = addr.into();
-    let client = Client::connect_with(cfg).await?;
+    let client = Client::connect_with(SessionConfig::new(addr)).await?;
 
     let ids: Vec<_> = client.device_ids().await.to_vec();
     println!("Found {} controller(s): {:?}", ids.len(), ids);

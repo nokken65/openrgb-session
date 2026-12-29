@@ -29,14 +29,12 @@ Async Rust client for the [OpenRGB SDK](https://openrgb.org/), **protocol v6 onl
 ## Quick start
 
 ~~~rust
-use openrgb_rs_helper::session::{Client, SessionConfig};
+use openrgb_rs_helper::{Client, Error, SessionConfig};
 use openrgb_rs_helper::Color;
 
 #[tokio::main]
-async fn main() -> Result<(), openrgb_rs_helper::session::Error> {
-    let mut cfg = SessionConfig::default();
-    cfg.addr = "127.0.0.1:6742".into();
-    let client = Client::connect_with(cfg).await?;
+async fn main() -> Result<(), Error> {
+    let client = Client::connect_with(SessionConfig::new("127.0.0.1:6742")).await?;
 
     let snap = client.snapshot().await;
     for id in snap.ids.iter() {
