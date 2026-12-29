@@ -160,6 +160,16 @@ mod tests {
     use super::*;
     use crate::protocol::ByteWriter;
 
+    /// Finish a count-prefixed payload: patch the leading `u32`
+    /// (written as a zero placeholder) with the real total length —
+    /// the layout every `parse_*` in this module reads.
+    fn finalize(w: ByteWriter) -> Vec<u8> {
+        let mut bytes = w.into_bytes();
+        let total = bytes.len() as u32;
+        bytes[0..4].copy_from_slice(&total.to_le_bytes());
+        bytes
+    }
+
     #[test]
     fn hid_device_roundtrip() {
         let mut w = ByteWriter::new();
@@ -175,9 +185,7 @@ mod tests {
         w.write_string("Mfg").unwrap();
         w.write_string("Prod").unwrap();
         w.write_string("/dev/hidraw0").unwrap();
-        let mut bytes = w.into_bytes();
-        let total = bytes.len() as u32;
-        bytes[0..4].copy_from_slice(&total.to_le_bytes());
+        let bytes = finalize(w);
 
         let parsed = parse_hid_device_info(&bytes).unwrap();
         assert_eq!(parsed.len(), 1);
@@ -192,13 +200,11 @@ mod tests {
     #[test]
     fn serial_ports_roundtrip() {
         let mut w = ByteWriter::new();
-        w.write_u32(0);
+        w.write_u32(0); // data_size placeholder
         w.write_u16(2);
         w.write_string("/dev/ttyS0").unwrap();
         w.write_string("/dev/ttyUSB0").unwrap();
-        let mut bytes = w.into_bytes();
-        let total = bytes.len() as u32;
-        bytes[0..4].copy_from_slice(&total.to_le_bytes());
+        let bytes = finalize(w);
 
         let parsed = parse_serial_ports(&bytes).unwrap();
         assert_eq!(parsed, vec!["/dev/ttyS0", "/dev/ttyUSB0"]);

@@ -31,6 +31,9 @@ async fn main() -> Result<(), Error> {
     }
 
     let mut controllers = Vec::new();
+    // One snapshot for the whole scan — the colors it prints are
+    // informational, not a per-device consistency requirement.
+    let snap = client.snapshot();
     for &id in &ids {
         println!("\nReading controller data for {:?}...", id);
         let data = client.controller_data(id).await?;
@@ -47,7 +50,7 @@ async fn main() -> Result<(), Error> {
         );
         println!("  zones:       {}", data.zones.len());
         println!("  leds:        {}", data.leds.len());
-        if let Some(colors) = client.snapshot().colors(id) {
+        if let Some(colors) = snap.colors(id) {
             println!("  colors:      {}", colors.len());
         }
         controllers.push((id, data.leds.len()));
@@ -60,13 +63,19 @@ async fn main() -> Result<(), Error> {
         ("OFF", Color::new(0, 0, 0)),
     ];
 
+    // One reusable frame buffer (sized to the largest device) instead
+    // of a fresh allocation per color per device.
+    let max_leds = controllers.iter().map(|(_, n)| *n).max().unwrap_or(0);
+    let mut frame = vec![Color::BLACK; max_leds];
+
     for &(id, led_count) in &controllers {
         println!("\nTesting {:?} ({} LEDs)...", id, led_count);
         client.set_custom_mode(id).await?;
 
         for (name, color) in phases {
             println!("  -> {name}");
-            client.set_leds(id, &vec![color; led_count]).await?;
+            frame[..led_count].fill(color);
+            client.set_leds(id, &frame).await?;
             tokio::time::sleep(Duration::from_millis(1500)).await;
         }
     }

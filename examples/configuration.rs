@@ -91,7 +91,10 @@ async fn main() -> Result<(), Error> {
                     | zone_flag::MANUALLY_CONFIGURABLE_SIZE_EFFECTS_ONLY)
                 != 0;
             if configurable_size && zone.leds_count > zone.leds_min {
-                let new_size = (zone.leds_count - 1) as i32;
+                // Honest conversion instead of `as i32`: a zone that
+                // large can't exist, but a silent wrap would be a
+                // nasty surprise if it ever did.
+                let new_size = i32::try_from(zone.leds_count - 1).expect("zone fits i32");
                 println!(
                     "    resize_zone {zidx}: {} -> {}",
                     zone.leds_count, new_size
@@ -99,7 +102,11 @@ async fn main() -> Result<(), Error> {
                 client.resize_zone(*id, zidx, new_size).await?;
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 client
-                    .resize_zone(*id, zidx, zone.leds_count as i32)
+                    .resize_zone(
+                        *id,
+                        zidx,
+                        i32::try_from(zone.leds_count).expect("zone fits i32"),
+                    )
                     .await?;
                 println!("    resized back to {}", zone.leds_count);
             } else {

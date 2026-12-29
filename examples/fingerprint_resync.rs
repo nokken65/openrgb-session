@@ -44,6 +44,10 @@ async fn main() -> Result<(), Error> {
 
     let mut round: u64 = 0;
 
+    // Ctrl+C handler, registered once for the whole loop.
+    let stopped = tokio::signal::ctrl_c();
+    tokio::pin!(stopped);
+
     loop {
         round += 1;
         println!("──────── round {round}: rescan ────────");
@@ -125,8 +129,19 @@ async fn main() -> Result<(), Error> {
         }
 
         println!();
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        // Wait between iterations, but break out on Ctrl+C so the
+        // client gets closed gracefully instead of the process being
+        // killed mid-write.
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            _ = &mut stopped => {
+                println!("interrupted — closing session");
+                break;
+            }
+        }
     }
+    client.close().await.ok();
+    Ok(())
 }
 
 fn print_changes(changes: &DeviceChanges) {

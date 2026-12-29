@@ -37,7 +37,8 @@ serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
+# `signal` backs the Ctrl+C handling in the fingerprint_resync example.
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "signal"] }
 # Pinned to the 1.8 line: proptest 1.9+ raises its rust-version above our
 # MSRV (1.9 → 1.82, 1.11 → 1.85, 1.12 → 1.88), which breaks the MSRV 1.81
 # CI job. Bump together with the MSRV. (tokio itself is pinned in

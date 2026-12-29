@@ -16,20 +16,18 @@ async fn main() -> Result<(), Error> {
     let client = Client::connect_with(SessionConfig::new(addr)).await?;
 
     // The snapshot is an O(1) Arc clone — read it without any actor
-    // round-trip. Connect already fetched every descriptor, so the
-    // None branch below only trips for devices whose fetch failed.
+    // round-trip. `controllers` is a `BTreeMap`, so iteration is in
+    // DeviceId order. Connect already fetched every descriptor; a
+    // device whose fetch failed simply has no entry here.
     let snap = client.snapshot();
-    for id in snap.ids.iter() {
-        match snap.controller(*id) {
-            Some(data) => println!(
-                "{id:?} - {} ({} LEDs, {} zones, {} modes)",
-                data.name,
-                data.leds.len(),
-                data.zones.len(),
-                data.modes.len()
-            ),
-            None => println!("{id:?} - (descriptor fetch failed)"),
-        }
+    for (id, data) in &snap.controllers {
+        println!(
+            "{id:?} - {} ({} LEDs, {} zones, {} modes)",
+            data.name,
+            data.leds.len(),
+            data.zones.len(),
+            data.modes.len()
+        );
     }
 
     for id in snap.ids.iter().copied() {
