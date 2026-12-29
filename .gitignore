@@ -1,5 +1,6 @@
 /target
 /plans
+/notes
 **/*.rs.bk
 *.swp
 *.swo
