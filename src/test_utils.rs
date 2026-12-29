@@ -218,7 +218,7 @@ struct MockStateInner {
     protocol_version: u32,
     server_flags: u32,
     /// Capability flags the last connecting client sent in
-    /// `SetClientFlags` (audit A9 — lets tests assert what
+    /// `SetClientFlags` (lets tests assert what
     /// `SessionConfig::client_flags` put on the wire).
     client_flags: u32,
     received: Vec<(PacketId, DeviceId, usize)>,
@@ -285,7 +285,7 @@ impl MockState {
     }
 
     /// The capability flags the last connecting client sent in
-    /// `SetClientFlags` (audit A9). `0` until a client completes the
+    /// `SetClientFlags`. `0` until a client completes the
     /// handshake.
     pub async fn client_flags(&self) -> u32 {
         self.inner.lock().await.client_flags
@@ -314,11 +314,11 @@ async fn handle_connection(
     let (mut read, write) = stream.into_split();
     *current_write.lock().await = Some(write);
 
-    // D8: a real OpenRGB server announces its name right after the
+    // A real OpenRGB server announces its name right after the
     // connection (SetServerName, NUL-terminated) — often *before* the
     // client finishes its handshake. Push it here so the mock exercises
     // the production path: the frame lands in the handshake's `skipped`
-    // list and must come back through the A5 replay.
+    // list and must come back through the handshake replay.
     let name = b"MockServer\0";
     let header = Header::new(PacketId::SetServerName, DeviceId(0), name.len() as u32);
     {
@@ -401,7 +401,7 @@ async fn handle_packet(
             ))
         }
         PacketId::SetClientFlags => {
-            // A9: capture the client's capability flags so tests can
+            // Capture the client's capability flags so tests can
             // assert what `SessionConfig::client_flags` put on the wire.
             if payload.len() >= 4 {
                 inner.client_flags =
@@ -697,7 +697,7 @@ mod tests {
         let server = MockServer::start().await.unwrap();
         server.state().set_protocol_version(5).await;
 
-        // C7: the *real* handshake failure surfaces — version 5 < 6 is a
+        // The *real* handshake failure surfaces — version 5 < 6 is a
         // Protocol error, not a swallowed Session(Shutdown).
         let err = Client::connect_with(cfg_no_reconnect(&server))
             .await
@@ -713,7 +713,7 @@ mod tests {
         server.shutdown().await;
     }
 
-    /// P1 regression: `RequestControllerCount` goes out with an *empty*
+    /// Regression: `RequestControllerCount` goes out with an *empty*
     /// payload — exactly like OpenRGB's own client (the protocol version
     /// was negotiated in the handshake; the server ignores anything
     /// after the header).
@@ -738,7 +738,7 @@ mod tests {
         server.shutdown().await;
     }
 
-    /// P4 regression (E2E): `set_mode` with the legacy `-1` "custom
+    /// Regression (E2E): `set_mode` with the legacy `-1` "custom
     /// sentinel" is rejected *before* the wire — the server casts the
     /// index to `size_t` and would answer `ERROR_INVALID_DATA`. Custom
     /// mode is the separate `set_custom_mode` packet.
@@ -769,7 +769,7 @@ mod tests {
         server.shutdown().await;
     }
 
-    /// P5 regression: a control payload beyond the wire frame limit is
+    /// Regression: a control payload beyond the wire frame limit is
     /// rejected before the socket — and the session stays healthy (a
     /// local size error, not a fault).
     #[tokio::test]
@@ -796,7 +796,7 @@ mod tests {
         server.shutdown().await;
     }
 
-    /// C7 regression: a server that accepts TCP and then stays silent must
+    /// Regression: a server that accepts TCP and then stays silent must
     /// time out the handshake — the old code hung forever there.
     #[tokio::test]
     async fn silent_server_times_out_handshake() {
@@ -831,7 +831,7 @@ mod tests {
         holder.abort();
     }
 
-    /// C7 regression: connection refused surfaces as the real I/O error.
+    /// Regression: connection refused surfaces as the real I/O error.
     #[tokio::test]
     async fn connect_refused_surfaces_real_error() {
         use tokio::net::TcpListener;
@@ -851,7 +851,7 @@ mod tests {
         );
     }
 
-    /// C8 regression: a rejecting Ack for an in-flight request resolves it
+    /// Regression: a rejecting Ack for an in-flight request resolves it
     /// immediately with `ServerRejected` — no 5s stall, no RequestTimeout,
     /// no needless session teardown.
     #[tokio::test]
@@ -907,7 +907,7 @@ mod tests {
         server.shutdown().await;
     }
 
-    /// C8 regression: an OK Ack for a data request (no payload ever comes)
+    /// Regression: an OK Ack for a data request (no payload ever comes)
     /// resolves with `EmptyAckForDataRequest` instead of hanging.
     #[tokio::test]
     async fn ok_ack_for_data_request_resolves() {
@@ -945,7 +945,7 @@ mod tests {
         server.shutdown().await;
     }
 
-    /// A4 regression: a subscription that fell behind the broadcast buffer
+    /// Regression: a subscription that fell behind the broadcast buffer
     /// resolves with the documented `Event::Lagged` marker — not an I/O
     /// error (the old code mapped `RecvError::Lagged` to `Error::Io`, and
     /// `next_event`'s per-call subscription could never lag at all).
@@ -966,7 +966,7 @@ mod tests {
             server.emit_device_list_updated().await.unwrap();
         }
 
-        // MockServer announces SetServerName on connect (D8, like a real
+        // MockServer announces SetServerName on connect (like a real
         // server), so the first buffered event may be that one — drain
         // until the burst's Lagged marker shows up (bounded).
         let ev = loop {
@@ -986,7 +986,7 @@ mod tests {
         server.shutdown().await;
     }
 
-    /// A6 regression: the resync diff is collision-safe — two devices
+    /// Regression: the resync diff is collision-safe — two devices
     /// sharing a fingerprint (identical serials from bad firmware) must
     /// not produce phantom `id_changed` entries (the old fp→id collapse
     /// reported the same fingerprint twice) and `unchanged` must not
@@ -1035,7 +1035,7 @@ mod tests {
         server.shutdown().await;
     }
 
-    /// C6 regression: connect downloads every descriptor, so the snapshot
+    /// Regression: connect downloads every descriptor, so the snapshot
     /// is immediately usable — `set_leds` (count from the post-ensure
     /// snapshot) and `set_custom_mode` (no geometry needed) work right
     /// after connect, without a lazy-fetch round trip.
@@ -1070,7 +1070,7 @@ mod tests {
         server.shutdown().await;
     }
 
-    /// C6 regression: `refresh_device_ids` guarantees descriptors too —
+    /// Regression: `refresh_device_ids` guarantees descriptors too —
     /// a device that appears after a server-side rescan is fully usable
     /// once the refresh returns (live `synced_devices` relies on this).
     #[tokio::test]
@@ -1099,7 +1099,7 @@ mod tests {
         server.shutdown().await;
     }
 
-    /// A9 regression: the handshake sends exactly the configured client
+    /// Regression: the handshake sends exactly the configured client
     /// flags — MockServer captures them from `SetClientFlags`. The
     /// default config carries [`client_flag::DEFAULT`](crate::consts::client_flag::DEFAULT).
     #[tokio::test]

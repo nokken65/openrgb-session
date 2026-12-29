@@ -132,7 +132,7 @@ impl MatrixMap {
         let width = r.read_u32()?;
         let entries = (matrix_len - 8) as usize / 4;
         // Cap the pre-allocation by the bytes actually left (same policy
-        // as ByteReader::read_colors, audit v3 §4.2): a malformed or
+        // as ByteReader::read_colors): a malformed or
         // truncated packet must not trigger a larger allocation than the
         // payload it was parsed from.
         let mut positions = Vec::with_capacity(entries.min(r.remaining() / 4));

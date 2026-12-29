@@ -22,7 +22,7 @@ pub struct Stats {
     pub bytes_rx: AtomicU64,
 }
 
-/// Session-fault counters, one per [`SessionFault`] variant (audit D5:
+/// Session-fault counters, one per [`SessionFault`] variant (
 /// named fields replace the old anonymous `[AtomicU64; 8]` slots).
 #[derive(Debug, Default)]
 pub struct FaultStats {
@@ -41,12 +41,12 @@ pub struct FaultStats {
     pub request_timeout: AtomicU64,
     /// Explicit shutdown ([`SessionFault::Shutdown`]).
     pub shutdown: AtomicU64,
-    /// Write deadline expired ([`SessionFault::WriteTimeout`], audit A1 —
+    /// Write deadline expired ([`SessionFault::WriteTimeout`] —
     /// a session fault, not a retry).
     pub write_timeout: AtomicU64,
 }
 
-/// Map a fault to its counter (D5: the named replacement for the old
+/// Map a fault to its counter (the named replacement for the old
 /// positional `fault_index`).
 pub(crate) fn fault_cell<'a>(stats: &'a FaultStats, f: &SessionFault) -> &'a AtomicU64 {
     match f {
@@ -94,7 +94,7 @@ pub struct StatsSnapshot {
     pub bytes_tx: u64,
     /// Bytes read.
     pub bytes_rx: u64,
-    /// Fault counts, named per variant (audit D5).
+    /// Fault counts, named per variant.
     pub faults: FaultSnapshot,
 }
 

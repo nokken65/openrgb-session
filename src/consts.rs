@@ -326,7 +326,7 @@ pub mod client_flag {
     /// Ask the server to treat this client as local.
     pub const REQUEST_LOCAL_CLIENT: u32 = 1 << 16;
 
-    /// The flags this SDK client advertises by default (audit A9): every
+    /// The flags this SDK client advertises by default: every
     /// `SUPPORTS_*` API it implements, plus `REQUEST_LOCAL_CLIENT`.
     ///
     /// `SessionConfig::client_flags` defaults to this. Clearing

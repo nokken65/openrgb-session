@@ -137,7 +137,7 @@ impl ControllerData {
     /// Serialize the full `RequestControllerData` payload (prepends `data_size`).
     pub fn serialize(&self, w: &mut ByteWriter) -> Result<(), ProtocolError> {
         // Full payload: [data_size] + [device_data]; data_size includes
-        // itself and is back-filled by the helper (audit v3 §5.1).
+        // itself and is back-filled by the helper.
         w.write_data_size_prefixed(|w| {
             w.write_i32(self.device_type);
             w.write_string(&self.name)?;

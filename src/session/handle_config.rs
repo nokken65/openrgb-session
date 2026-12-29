@@ -1,7 +1,7 @@
 //! Device- and zone-configuration methods on the session
 //! [`Client`](super::Client).
 //!
-//! Geometry validation happens in the actor (invariant I6); the
+//! Geometry validation happens in the actor; the
 //! `MANUALLY_CONFIGURABLE_*` capability flags are checked here against the
 //! cached descriptor before the packet is built, so unsupported operations
 //! fail locally with `ValidationError::FeatureNotSupported`.

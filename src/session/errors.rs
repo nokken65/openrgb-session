@@ -10,7 +10,7 @@
 //! - [`Error::ServerRejected`] — server answered with a non-OK `Ack`.
 //! - [`Error::Timeout`] — a deadline expired. Request *and* write
 //!   timeouts invalidate the session: delivered bytes cannot be un-sent,
-//!   so silently retrying them would duplicate side effects (audit A1).
+//!   so silently retrying them would duplicate side effects.
 //! - [`Error::Io`] — anything else.
 //!
 //! The machine-readable [`SessionFault`] enum replaces the old
@@ -74,7 +74,7 @@ pub enum Error {
     /// write deadline *invalidates the session* instead and arrives as
     /// [`Error::Session`] with [`SessionFault::RequestTimeout`] /
     /// [`SessionFault::WriteTimeout`]: delivered bytes cannot be un-sent,
-    /// so silently retrying them would duplicate side effects (audit A1).
+    /// so silently retrying them would duplicate side effects.
     /// Validation and rejection errors leave the session healthy.
     #[error("operation timed out after {after:?}")]
     Timeout {
@@ -150,7 +150,7 @@ pub enum SessionFault {
     ///
     /// The kernel may have accepted part (or all) of the frame before the
     /// socket stalled, so the delivered-bytes question cannot be answered
-    /// in place: the session is invalidated and reconnects (audit A1).
+    /// in place: the session is invalidated and reconnects.
     /// The old behaviour — keep the offset and silently retry behind the
     /// caller's back — broke the "error means not delivered" contract and
     /// could duplicate FLASH-mutating operations (save_profile,
@@ -250,7 +250,7 @@ pub enum ValidationError {
 
 /// Which operation a [`Error::Timeout`] refers to.
 ///
-/// Only the retriable deadlines (P7: request/write timeouts are session
+/// Only the retriable deadlines (request/write timeouts are session
 /// faults, not [`Error::Timeout`]s) have variants here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {

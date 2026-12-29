@@ -28,11 +28,11 @@
 //! # }
 //! ```
 //!
-//! # Design notes (audit v3 §1.3 — considered, rejected)
+//! # Design notes (considered, rejected)
 //!
-//! The audit proposed replacing string fingerprints with a deterministic
-//! hash (SHA-256/SipHash) over all fields, plus a `bus_type` component.
-//! Both were rejected deliberately:
+//! Replacing string fingerprints with a deterministic hash
+//! (SHA-256/SipHash) over all fields, plus a `bus_type` component, was
+//! considered and rejected deliberately:
 //!
 //! - **Hashing loses the human-readable diff.** `resync()` returns
 //!   `DeviceChanges` keyed by fingerprint — the readable form is what
@@ -183,7 +183,7 @@ pub struct DeviceChanges {
     /// unambiguous cases are reported: a fingerprint shared by several
     /// devices (identical serials from bad firmware) makes per-device id
     /// changes ambiguous, so it stays in [`unchanged`](Self::unchanged)
-    /// instead (audit A6).
+    /// instead.
     pub id_changed: Vec<(DeviceFingerprint, DeviceId, DeviceId)>,
 
     /// Fingerprints that were present before and after the resync, minus

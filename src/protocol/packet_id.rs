@@ -272,7 +272,7 @@ impl PacketId {
     /// Whether the server expects the client to answer this packet with an
     /// [`Ack`](Self::Ack) **when it arrives as an inbound frame**.
     ///
-    /// This is the auto-ACK table (audit v3 §2.3): OpenRGB blocks profile
+    /// This is the auto-ACK table: OpenRGB blocks profile
     /// loading until every client acknowledges `ProfileAboutToLoad`, so a
     /// client that forgets to reply deadlocks the server's load path. The
     /// actor replies with [`Ack`](Self::Ack) automatically for every ID in
@@ -372,7 +372,7 @@ mod tests {
         assert_eq!(PacketId::from_raw(12345), None);
     }
 
-    /// §2.3: the auto-ACK table — exactly the packets the server blocks on
+    /// The auto-ACK table — exactly the packets the server blocks on
     /// until the client acknowledges them.
     #[test]
     fn requires_inbound_ack_table() {
@@ -390,7 +390,7 @@ mod tests {
         }
     }
 
-    /// §5.2/audit A2: cache-mutating packets (structure changes) vs LED
+    /// Cache-mutating packets (structure changes) vs LED
     /// writes (color-only).
     #[test]
     fn mutates_cache_table() {

@@ -1,4 +1,4 @@
-//! Criterion benchmarks for the protocol layer (audit v3 §5.3).
+//! Criterion benchmarks for the protocol layer.
 //!
 //! Covers the two hot paths called per frame:
 //! - parsing a medium-size `ControllerData` (the refresh/resync path),

@@ -6,14 +6,14 @@
 //! list is synced first so searches don't miss devices just because their
 //! descriptor hasn't been fetched yet.
 //!
-//! **Latency (audit v3 §1.1):** the completeness sync is *pipelined* —
+//! **Latency:** the completeness sync is *pipelined* —
 //! the actor sends every descriptor request before awaiting the first
 //! reply, so a cold-cache search costs ~1×RTT for the whole batch (the
 //! pre-pipelining code paid `N × RTT`, one in-flight request at a time).
 //! Once the descriptors are cached, searches are pure snapshot scans
 //! with no I/O.
 //!
-//! **Determinism (audit A10):** the snapshot stores descriptors in a
+//! **Determinism:** the snapshot stores descriptors in a
 //! `BTreeMap` keyed by [`DeviceId`], so every scan runs in ascending
 //! ID order. When several devices share a name or serial, the
 //! single-result searches return the *lowest* `DeviceId` — stable
@@ -91,7 +91,7 @@ impl Client {
         }
         let ids: Vec<DeviceId> = snap.ids.iter().copied().collect();
         drop(snap);
-        // §1.1 (audit v3): one *pipelined* command — the actor puts every
+        // One *pipelined* command — the actor puts every
         // request on the wire before awaiting the first reply, so the
         // completeness sync costs ~1×RTT for the whole batch instead of
         // N sequential round trips. A failed fetch leaves that device
@@ -200,7 +200,7 @@ mod tests {
         assert_eq!(search_by_name_contains(&snap, "zzz"), None);
     }
 
-    /// A10 regression: `controllers` is a `BTreeMap`, so iteration order
+    /// Regression: `controllers` is a `BTreeMap`, so iteration order
     /// follows `DeviceId` regardless of insertion order — every snapshot
     /// scan (searches, fingerprint diffs, user code) is reproducible.
     #[test]
@@ -218,7 +218,7 @@ mod tests {
         assert_eq!(ids, vec![DeviceId(2), DeviceId(7), DeviceId(9)]);
     }
 
-    /// A10 regression: with duplicate device names the name-based
+    /// Regression: with duplicate device names the name-based
     /// searches resolve to the *lowest* `DeviceId` (BTreeMap iteration
     /// order) instead of whichever entry the hash map happened to hit
     /// first — the result no longer depends on insertion order.

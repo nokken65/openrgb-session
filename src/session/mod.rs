@@ -10,7 +10,7 @@
 //!          │                           │  • freshness / Outbound writer  │
 //!          │ snapshot (Arc clone)      │  • single writer of state       │
 //!          ▼                           └─────────────────────────────────┘
-//!   ArcSwap<Snapshot>  ◄──────────────── publish on real change (A7)
+//!   ArcSwap<Snapshot>  ◄──────────────── publish on real change
 //! ```
 //!
 //! What this gives *by construction*:
@@ -21,8 +21,8 @@
 //! 2. **Single writer** — cache/ids/freshness belong to the actor task
 //!    alone; no guards are held across any await. Readers load the COW
 //!    snapshot through an `arc_swap::ArcSwap` — a wait-free atomic load
-//!    (no lock, no poison; audit v3 §3.1/§3.2) — and publication can
-//!    never be skipped (audit A7).
+//!    (no lock, no poison) — and publication can
+//!    never be skipped.
 //! 3. **Consistency without the app reading events** — `SignalUpdate`,
 //!    `Ack`, `DeviceListUpdated` are applied to state *inside the actor*;
 //!    the broadcast stream is best-effort notification only.
@@ -31,8 +31,8 @@
 //!    first byte is serialized.
 //! 5. **Serialized commands, pipelined batches** — the actor processes
 //!    one *command* at a time, so no two commands can interleave their
-//!    state changes. Within a command, descriptor fetches pipeline
-//!    (audit v3 §1.1): every request goes on the wire before the first
+//!    state changes. Within a command, descriptor fetches pipeline: every
+//!    request goes on the wire before the first
 //!    reply is awaited, and replies are matched by the (packet_id,
 //!    device_id) header pair — unique per in-flight batch — so the
 //!    ambiguity between concurrent requests still cannot arise. A request

@@ -1,9 +1,8 @@
 //! Commands sent from `Client` handles to the session actor over the
-//! bounded mpsc channel (audit A8).
+//! bounded mpsc channel.
 //!
 //! The actor is the single writer of session state and processes one
-//! command at a time; *within* a command, descriptor fetches pipeline
-//! (audit v3 §1.1).
+//! command at a time; *within* a command, descriptor fetches pipeline.
 
 use std::sync::Arc;
 
@@ -23,7 +22,7 @@ pub enum Command {
         /// Target device.
         device: DeviceId,
         /// Pre-serialized `UpdateLeds` payload (`u32 data_size`, `u16
-        /// num_colors`, colors). F2: the inlet serializes once, so the
+        /// num_colors`, colors). The inlet serializes once, so the
         /// drain pass is a pure memcpy and the queue never holds a
         /// `Vec<Color>`.
         payload: Vec<u8>,
@@ -67,7 +66,7 @@ pub enum Command {
         reply: oneshot::Sender<Result<Arc<ControllerData>, Error>>,
     },
 
-    /// Pipelined descriptor fetch (audit v3 §1.1): every request goes on
+    /// Pipelined descriptor fetch: every request goes on
     /// the wire *before* the first reply is awaited, so a batch of N
     /// devices costs ~1×RTT instead of N sequential round trips.
     ControllerDataBatch {

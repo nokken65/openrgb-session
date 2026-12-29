@@ -4,7 +4,7 @@
 //! changes, LED/mode signals from other clients, ACKs, detection progress,
 //! profile and log notifications.
 //!
-//! # Consistency contract (audit v3 §1.4)
+//! # Consistency contract
 //!
 //! **The [`Snapshot`](crate::Snapshot) is the source of truth; the event
 //! stream is a best-effort notification layer.** The actor applies every
@@ -188,7 +188,7 @@ pub enum Event {
     /// consumer. The event is still surfaced for observability —
     /// consumers don't need to ACK anything themselves. Even a push that
     /// lands *during* the handshake is replayed through the same path
-    /// once the session is up (audit A5).
+    /// once the session is up.
     ProfileAboutToLoad,
 
     /// Profile list changed; payload is the new list.
@@ -242,7 +242,7 @@ pub enum Event {
     /// reading the raw [`Client::subscribe`](crate::session::Client::subscribe)
     /// channel get tokio's `RecvError::Lagged` instead.
     ///
-    /// Per the module's consistency contract (audit v3 §1.4), the
+    /// Per the module's consistency contract, the
     /// snapshot remains the source of truth: after a lag, reconcile
     /// against [`Client::snapshot`](crate::session::Client::snapshot)
     /// (or resync) rather than assuming the dropped events were
@@ -350,7 +350,7 @@ impl Event {
                 ));
             };
             let count = count as usize;
-            // P6: cap the allocation by what the payload can actually
+            // Cap the allocation by what the payload can actually
             // hold — same policy as `signal_update_colors`. A corrupt
             // header claiming u16::MAX colors must not allocate 256 KB
             // before the read loop discovers the truncation.
@@ -745,7 +745,7 @@ mod tests {
             SignalUpdatePayload::ParseErr(_)
         ));
 
-        // P6: the worst-case hostile header (u16::MAX colors claimed,
+        // The worst-case hostile header (u16::MAX colors claimed,
         // none provided) also parses to ParseErr — the allocation is
         // capped by the payload size, same policy as signal_update_colors.
         let mut w = ByteWriter::new();

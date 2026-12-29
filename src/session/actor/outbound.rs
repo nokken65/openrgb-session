@@ -1,9 +1,8 @@
 //! The outbound write queue: serialization, deadline-bounded drains and
 //! failure/reset handling.
 //!
-//! Inherent `Actor` methods in their own file — navigability only (audit
-//! v3 §1.2: no component split; see the design notes in the parent
-//! module).
+//! Inherent `Actor` methods in their own file — navigability only; no
+//! component split (see the design notes in the parent module).
 
 use std::sync::atomic::Ordering;
 
@@ -17,7 +16,7 @@ use super::Actor;
 impl Actor {
     /// Serialize queued frames into `out_buf` and write with a deadline.
     ///
-    /// # Write deadlines (audit A1)
+    /// # Write deadlines
     /// A fired deadline is a *session fault*
     /// ([`SessionFault::WriteTimeout`](crate::session::SessionFault::WriteTimeout)):
     /// the kernel may have accepted part of the frame, so the bytes cannot
@@ -70,7 +69,7 @@ impl Actor {
                     return;
                 }
                 Err(_) => {
-                    // A1: write deadline fired — the kernel may have taken
+                    // Write deadline fired — the kernel may have taken
                     // part of the frame, so the delivery question cannot
                     // be answered in place. Fault the session: every
                     // queued reply gets the fault, the socket is dropped
@@ -79,7 +78,7 @@ impl Actor {
                     // the "error means not delivered" contract and could
                     // duplicate FLASH-mutating operations. The counter
                     // lives in `faults.write_timeout` — on_fault counts
-                    // it (D5: one counter per fault variant).
+                    // it (one counter per fault variant).
                     self.on_fault(Error::Session(SessionFault::WriteTimeout(
                         self.cfg.write_timeout,
                     )));
@@ -108,9 +107,9 @@ impl Actor {
         // Then LED frames (latest state wins; older queued frames for the
         // same device were already replaced at insert time).
         //
-        // F2: frames are pre-serialized at the inlet
+        // Frames are pre-serialized at the inlet
         // (`set_leds_unchecked` → `UpdateLeds::serialize_colors`), so
-        // this is a pure memcpy — and P5's size bound came with it: the
+        // this is a pure memcpy — and the size bound came with it: the
         // `u16` counter was validated there, far below `MAX_PACKET_SIZE`.
         for (device, (payload, tx)) in self.led_frames.drain() {
             let header = Header::new(PacketId::UpdateLeds, device, payload.len() as u32);

@@ -6,11 +6,11 @@
 //! This closes the gap where `Command` batches could bypass validation that
 //! single-method calls performed.
 //!
-//! # Design notes (audit v3 §4.1 — already the current design)
+//! # Design notes (already the current design)
 //!
-//! The audit proposed duplicating snapshot-only validation on the handle
-//! side (fast-fail *before* the command round trip), keeping the actor
-//! check as a race backstop. That is exactly the shape the code already
+//! Duplicating snapshot-only validation on the handle side (fast-fail
+//! *before* the command round trip), keeping the actor check as a race
+//! backstop, was considered — it is exactly the shape the code already
 //! has, e.g. [`set_leds`](crate::session::Client::set_leds):
 //!
 //! - **Handle side (advisory, cheap):** structural checks against the
@@ -100,7 +100,7 @@ pub fn validate(
 ) -> Result<(), ValidationError> {
     // CustomMode needs no geometry at all: switching a controller into
     // direct per-LED control is valid as long as the device exists — the
-    // caller checks device-list membership (audit C6).
+    // caller checks device-list membership.
     if matches!(target, Target::CustomMode) {
         return Ok(());
     }
@@ -139,7 +139,7 @@ pub fn validate(
         }
 
         Target::Mode(mode_idx) => {
-            // P4: *no* `-1` sentinel here. The server casts `mode_idx`
+            // *No* `-1` sentinel here. The server casts `mode_idx`
             // to `size_t` before the bounds check, so `UpdateMode(-1)`
             // comes back as `ERROR_INVALID_DATA` — custom mode is a
             // separate packet (`SetCustomMode`, i.e.
@@ -465,7 +465,7 @@ mod tests {
         }
     }
 
-    /// P4 regression: `Mode(-1)` is *not* a custom-mode sentinel — the
+    /// Regression: `Mode(-1)` is *not* a custom-mode sentinel — the
     /// server casts the index to `size_t` and rejects `-1` with
     /// `ERROR_INVALID_DATA`. Custom mode is the separate `SetCustomMode`
     /// packet ([`Target::CustomMode`]).
@@ -482,7 +482,7 @@ mod tests {
         }
     }
 
-    /// C6 regression: CustomMode needs no geometry — a missing descriptor
+    /// Regression: CustomMode needs no geometry — a missing descriptor
     /// must not block switching a (known) controller into custom mode.
     #[test]
     fn validate_custom_mode_needs_no_cache() {
@@ -493,7 +493,7 @@ mod tests {
     fn validate_save_mode_requires_valid_index() {
         let c = mock_controller();
         // SaveMode(-1) must NOT be accepted as the custom sentinel:
-        // writing to flash with a bogus index is the FLASH hazard (audit 7.7).
+        // writing to flash with a bogus index is the FLASH hazard.
         let result = validate(DeviceId(1), Some(&c), Target::SaveMode(-1), None);
         match result {
             Err(ValidationError::ModeIndex { idx, count }) => {

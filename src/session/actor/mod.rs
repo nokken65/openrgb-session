@@ -18,7 +18,7 @@
 //! Requests are handled *inline* inside command processing (the actor is
 //! the only writer, so there is no re-entrancy: while a command runs, no
 //! other command starts). Commands are therefore serialized — but *within*
-//! a command, descriptor fetches pipeline (audit v3 §1.1):
+//! a command, descriptor fetches pipeline:
 //! [`Actor::fetch_controller_data_batch`] puts every request on the wire
 //! before awaiting the first reply. Reply matching stays unambiguous
 //! because each in-flight request within a batch is unique by
@@ -31,11 +31,12 @@
 //!
 //! # Design notes (considered, deferred)
 //!
-//! Audit v3 §1.2 proposed decomposing the actor into `Connection` /
-//! `DeviceCache` / `OutboundQueue` *components* — separate structs with
-//! their own state. Deferred deliberately: the production code is ~1600
-//! lines, isolated unit tests without a mock server already exist
-//! (`test_actor()` + golden-wire tests), and the single-owner design is
+//! Decomposing the actor into `Connection` / `DeviceCache` /
+//! `OutboundQueue` *components* — separate structs with their own
+//! state — was considered and deferred deliberately: the production
+//! code is ~1600 lines, isolated unit tests without a mock server
+//! already exist (`test_actor()` + golden-wire tests), and the
+//! single-owner design is
 //! what makes the COW snapshot, the write deadlines and the fault
 //! semantics provably simple — splitting it across components would
 //! reintroduce shared-state reasoning for no measurable gain at this
@@ -55,7 +56,7 @@
 //! [`SessionFault::WriteTimeout`] — the kernel may have accepted part of
 //! the frame, so delivered bytes cannot be un-sent and silently retrying
 //! them would duplicate side effects (FLASH ops). The fault fails every
-//! queued reply and the actor reconnects (audit A1). LED frames coalesce
+//! queued reply and the actor reconnects. LED frames coalesce
 //! latest-wins per device; control frames are FIFO and never dropped.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -88,12 +89,12 @@ const BACKOFF_MAX: Duration = Duration::from_secs(8);
 ///
 /// Deliberately does *not* contain the command sender: the actor side of
 /// the session must never hold `cmd_tx`, or the channel could never close
-/// and dropping all `Client` handles would not stop the actor (audit C3).
+/// and dropping all `Client` handles would not stop the actor.
 /// The sender lives in [`Client`](crate::session::Client) itself.
 pub struct SessionShared {
     /// Published snapshot (COW: the actor swaps the `Arc`, readers clone).
     ///
-    /// `arc_swap::ArcSwap` (audit v3 §3.1/§3.2): readers do a wait-free
+    /// `arc_swap::ArcSwap`: readers do a wait-free
     /// atomic `load()` — no lock, no cache-line bouncing between readers,
     /// and no poison to ignore (the old `RwLock<Arc<Snapshot>>` needed an
     /// `unwrap_or_else(into_inner)` everywhere just to survive a panicked
@@ -107,7 +108,7 @@ pub struct SessionShared {
     /// spawn so the stream starts from the first event of the session,
     /// and shared by all `Client` handles (queue semantics — each event
     /// is delivered to exactly one caller). A caller that falls behind
-    /// sees the documented [`Event::Lagged`] marker (audit A4).
+    /// sees the documented [`Event::Lagged`] marker.
     pub events_rx: tokio::sync::Mutex<broadcast::Receiver<Event>>,
     /// Set once the actor has exited (graceful close or fatal error).
     pub dead: AtomicBool,
@@ -124,7 +125,7 @@ struct PendingFrame {
 }
 
 /// A queued LED frame: the pre-serialized wire payload + the caller's
-/// reply slot (F2: no `Vec<Color>` retained, no serialization at drain).
+/// reply slot (no `Vec<Color>` retained, no serialization at drain).
 type LedFrame = (Vec<u8>, oneshot::Sender<Result<(), Error>>);
 
 /// The actor's mutable state.
@@ -132,13 +133,13 @@ struct Actor {
     cfg: SessionConfig,
     shared: Arc<SessionShared>,
     /// Resolves `Client::connect_with` with the *real* first-connect
-    /// outcome (audit C7); taken once, on the first connect attempt.
+    /// outcome; taken once, on the first connect attempt.
     first_connect: Option<oneshot::Sender<Result<(), Error>>>,
 
     read: Option<OwnedReadHalf>,
     write: Option<OwnedWriteHalf>,
     /// Persistent frame reader: partial header/payload survive a dropped
-    /// `select!` future (audit C1). Reset on every new socket.
+    /// `select!` future. Reset on every new socket.
     framer: Framer,
 
     /// Serialized bytes not yet accepted by the kernel.
@@ -155,7 +156,7 @@ struct Actor {
     ids: Vec<DeviceId>,
     /// Device descriptors — a `BTreeMap` mirroring
     /// [`Snapshot::controllers`](crate::Snapshot) so the published
-    /// snapshot iterates in `DeviceId` order (audit A10).
+    /// snapshot iterates in `DeviceId` order.
     cache: BTreeMap<DeviceId, Arc<ControllerData>>,
     /// Fingerprint → IDs. Collisions (identical serials from bad firmware)
     /// keep both entries — dropping one would silently lose a device.
@@ -193,13 +194,13 @@ struct Actor {
 /// Spawn the session actor.
 ///
 /// Returns the shared handle state, the command sender, and a oneshot
-/// that resolves with the **real** first-connect outcome (audit C7:
+/// that resolves with the **real** first-connect outcome (
 /// connection refused / protocol mismatch / handshake timeout surface
 /// verbatim instead of being swallowed into `Session(Shutdown)`).
 ///
 /// The sender is deliberately **not** part of [`SessionShared`]: when the
 /// last `Client` handle drops it, the actor's `recv()` returns `None` and
-/// the session shuts down (audit C3).
+/// the session shuts down.
 pub fn spawn(
     cfg: SessionConfig,
 ) -> (
@@ -207,7 +208,7 @@ pub fn spawn(
     mpsc::Sender<Command>,
     oneshot::Receiver<Result<(), Error>>,
 ) {
-    // A8: bounded command channel — a slow or busy actor applies
+    // Bounded command channel — a slow or busy actor applies
     // backpressure to senders instead of accumulating commands without
     // limit (the old unbounded channel let a 60 FPS × N-device loop
     // pile up thousands of commands during a 5s inline request).
@@ -261,7 +262,7 @@ impl Actor {
 
     /// Main loop.
     ///
-    /// Shape (audit v2 C1/C2/C3): the socket halves and the framer live in
+    /// Shape: the socket halves and the framer live in
     /// `self` for the whole loop — nothing is taken out and restored, so a
     /// reconnect or a fault can never be overwritten by stale locals. The
     /// `select!` yields an owned [`Tick`] because the frame future borrows
@@ -279,7 +280,7 @@ impl Actor {
                                 let _ = tx.send(Ok(()));
                             }
                         }
-                        // Flush frames queued during connect (A5: the
+                        // Flush frames queued during connect (the
                         // replayed handshake pushes may have queued
                         // auto-ACKs — they must not wait for the next
                         // select! tick).
@@ -288,9 +289,9 @@ impl Actor {
                     Err(e) => {
                         if is_first {
                             // First connect never succeeded: report the
-                            // *real* reason to connect_with (audit C7) and
+                            // *real* reason to connect_with and
                             // die instead of lurking as an orphan retry
-                            // loop (audit C3).
+                            // loop.
                             log::warn!("first connect failed: {e}; session actor exiting");
                             if let Some(tx) = self.first_connect.take() {
                                 let _ = tx.send(Err(e));
@@ -358,7 +359,7 @@ impl Actor {
     /// Read the next inbound frame through the persistent framer.
     ///
     /// The framer's partial state lives in `self`, so dropping the returned
-    /// future (a `select!` branch won) loses nothing (audit C1).
+    /// future (a `select!` branch won) loses nothing.
     async fn next_frame(&mut self) -> Result<(Header, Vec<u8>), Error> {
         let Self { framer, read, .. } = self;
         let read = read
@@ -367,7 +368,7 @@ impl Actor {
         framer.next_frame(read).await
     }
 
-    /// Enable TCP keepalive on a freshly connected stream (audit A9).
+    /// Enable TCP keepalive on a freshly connected stream.
     ///
     /// tokio doesn't expose `SO_KEEPALIVE`, so the stream makes a short
     /// round trip through `std::net::TcpStream` and socket2 (which
@@ -393,7 +394,7 @@ impl Actor {
         // requests — drop any stray-Ack attribution marks so they can
         // never misresolve a wait on this connection.
         self.outstanding_data_acks.clear();
-        // Audit C7: every connect step is deadline-bounded — a server that
+        // Every connect step is deadline-bounded — a server that
         // accepts the TCP connection and then goes silent must not hang the
         // actor (and `connect_with`) forever.
         let stream = match tokio::time::timeout(
@@ -411,7 +412,7 @@ impl Actor {
                 })
             }
         };
-        // A9: keepalive first, NODELAY second — the std round-trip
+        // Keepalive first, NODELAY second — the std round-trip
         // inside enable_keepalive can reset other socket options.
         let stream = Self::enable_keepalive(stream)?;
         stream.set_nodelay(true)?;
@@ -419,7 +420,7 @@ impl Actor {
         let mut read = read;
         let mut write = write;
 
-        // New socket ⇒ new stream: any partial frame state is stale (C1).
+        // New socket ⇒ new stream: any partial frame state is stale.
         self.framer.reset();
 
         let (flags, skipped) = match tokio::time::timeout(
@@ -454,7 +455,7 @@ impl Actor {
         self.freshness.clear();
         self.reset_outbound();
 
-        // A5: frames the handshake had to skip (server pushes that
+        // Frames the handshake had to skip (server pushes that
         // arrived mid-negotiation — SetServerName, a device-list update,
         // even a ProfileAboutToLoad awaiting our auto-ACK) are replayed
         // through the normal event path instead of being dropped forever.
@@ -471,7 +472,7 @@ impl Actor {
 
         self.refresh_ids_internal().await?;
 
-        // C6: download every missing descriptor before the session is
+        // Download every missing descriptor before the session is
         // usable. Without this the cache is empty right after connect and
         // the first geometry-dependent call (set_custom_mode, set_leds,
         // …) fails with NoSuchDevice; the handle side also reads LED
@@ -497,7 +498,7 @@ impl Actor {
         fault_cell(&self.shared.stats.faults, &fault).fetch_add(1, Ordering::Relaxed);
         // Fail everything already dequeued into `out_buf` *with the
         // fault* — dropping those senders would leave their callers
-        // waiting on a dead oneshot (audit A1 cleanup).
+        // waiting on a dead oneshot.
         self.fail_outbound(Error::Session(fault.clone_fault()));
         self.reset_outbound();
         self.read = None;
@@ -515,7 +516,7 @@ impl Actor {
     ///
     /// Mutates `self` in place — the socket halves are never taken out, so
     /// a [`Command::Reconnect`] or an internal fault cannot be overwritten
-    /// by stale locals (audit C2).
+    /// by stale locals.
     async fn handle_command(&mut self, cmd: Command) -> LoopOutcome {
         match cmd {
             Command::SetLeds {
@@ -523,7 +524,7 @@ impl Actor {
                 payload,
                 reply,
             } => {
-                // F2: the color count lives in the payload itself — the
+                // The color count lives in the payload itself — the
                 // UpdateLeds wire format is `u32 data_size`, `u16
                 // num_colors`, colors, and the inlet serializes via
                 // `UpdateLeds::serialize_colors`, so the offset is
@@ -542,7 +543,7 @@ impl Actor {
                     let _ = reply.send(Err(e));
                     return LoopOutcome::Continue;
                 }
-                // A2: the frame is queued but not yet confirmed — the
+                // The frame is queued but not yet confirmed — the
                 // cached colors are about to diverge from the server
                 // state. PendingWrite keeps the layout usable (see
                 // `Freshness`); the UPDATELEDS echo (apply_event)
@@ -571,7 +572,7 @@ impl Actor {
                         return LoopOutcome::Continue;
                     }
                 }
-                // P5: reject oversized payloads before they hit the queue
+                // Reject oversized payloads before they hit the queue
                 // (the old code only checked the u32 conversion and
                 // reported a bogus ColorCount error on overflow).
                 let size = match framing::check_frame_size(payload.len()) {
@@ -586,7 +587,7 @@ impl Actor {
                 bytes.extend_from_slice(&header.serialize());
                 bytes.extend_from_slice(&payload);
                 self.control_queue.push_back(PendingFrame { bytes, reply });
-                // A2: cache-mutating packets (resize/configure/…) change
+                // Cache-mutating packets (resize/configure/…) change
                 // the server-side structure; mark the descriptor Stale
                 // *before* the write lands so the next layout-dependent
                 // call re-fetches instead of acting on a possibly wrong
@@ -619,7 +620,7 @@ impl Actor {
             }
 
             Command::RefreshDeviceIds { reply } => {
-                // C6: a refresh guarantees the snapshot is *usable* —
+                // A refresh guarantees the snapshot is *usable* —
                 // ids and their descriptors (live tests and examples
                 // read controller data straight after a refresh).
                 let r = match self.refresh_ids_internal().await {
@@ -655,7 +656,7 @@ impl Actor {
             }
 
             Command::Close { reply } => {
-                // Bounded flush, then actually exit (audit C3: the old code
+                // Bounded flush, then actually exit (the old code
                 // answered Ok and kept the session alive forever).
                 self.graceful_close().await;
                 let _ = reply.send(Ok(()));
@@ -665,8 +666,7 @@ impl Actor {
         LoopOutcome::Continue
     }
 
-    /// Validate a write against the device list and the cached geometry
-    /// (invariant I6).
+    /// Validate a write against the device list and the cached geometry.
     fn validate_write(
         &self,
         device: DeviceId,
@@ -674,14 +674,14 @@ impl Actor {
         color_count: Option<usize>,
     ) -> Result<(), Error> {
         // A write to a device the server never listed is always wrong —
-        // even CustomMode, which needs no geometry (audit C6).
+        // even CustomMode, which needs no geometry.
         if !self.ids.contains(&device) {
             return Err(Error::Validation(ValidationError::NoSuchDevice(device)));
         }
         if matches!(target, Target::CustomMode) {
             return Ok(());
         }
-        // A2: the geometry may have changed server-side (resize/config/…)
+        // The geometry may have changed server-side (resize/config/…)
         // and the cache has not been re-fetched yet — refuse instead of
         // validating against a possibly wrong layout. The handle side
         // re-fetches on Stale (`ensure_layout_ready`), so this is a

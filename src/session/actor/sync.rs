@@ -1,9 +1,8 @@
 //! Device-list synchronization: ID refresh, missing-descriptor backfill
 //! and all-or-nothing resync with fingerprint diffing.
 //!
-//! Inherent `Actor` methods in their own file — navigability only (audit
-//! v3 §1.2: no component split; see the design notes in the parent
-//! module).
+//! Inherent `Actor` methods in their own file — navigability only; no
+//! component split (see the design notes in the parent module).
 
 use std::collections::{HashMap, HashSet};
 
@@ -22,7 +21,7 @@ impl Actor {
     /// whole connect/refresh.
     pub(super) async fn fetch_missing_descriptors(&mut self) -> Result<(), Error> {
         let ids = self.ids.clone();
-        // §1.1: one pipelined batch instead of N sequential round trips.
+        // One pipelined batch instead of N sequential round trips.
         let missing: Vec<DeviceId> = ids
             .iter()
             .copied()
@@ -50,7 +49,7 @@ impl Actor {
         if self.read.is_none() || self.write.is_none() {
             return Err(Error::Session(SessionFault::Shutdown));
         }
-        // P1: the request carries *no* payload — OpenRGB's own client
+        // The request carries *no* payload — OpenRGB's own client
         // sends `REQUEST_CONTROLLER_COUNT` with size 0 (the protocol
         // version was already negotiated in the handshake); the server
         // ignores whatever follows the header.
@@ -80,7 +79,7 @@ impl Actor {
 
     /// Resync: refresh IDs + re-fetch all descriptors; diff by fingerprint.
     ///
-    /// A6: **all-or-nothing** — if the refresh or any descriptor fetch
+    /// **All-or-nothing** — if the refresh or any descriptor fetch
     /// fails, the previous state (ids, cache, fingerprints, freshness) is
     /// restored and the error is returned; a partially resynced session
     /// is never committed (the old code logged fetch errors and skipped,
@@ -174,11 +173,11 @@ impl Actor {
     }
 
     /// Refresh IDs + fetch every descriptor; any failure aborts the whole
-    /// resync (the caller rolls back — A6).
+    /// resync (the caller rolls back).
     pub(super) async fn resync_fetch_all(&mut self) -> Result<(), Error> {
         self.refresh_ids_internal().await?;
         let ids = self.ids.clone();
-        // §1.1: pipeline the descriptor fetches — ~1×RTT for the whole
+        // Pipeline the descriptor fetches — ~1×RTT for the whole
         // batch instead of N sequential round trips. Any error (session
         // fault or per-device problem) aborts; resync_internal rolls the
         // state back.

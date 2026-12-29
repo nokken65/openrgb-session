@@ -1,9 +1,8 @@
 //! Actor-owned session state: the descriptor cache, event semantics and
 //! snapshot publication.
 //!
-//! Inherent `Actor` methods in their own file — navigability only (audit
-//! v3 §1.2: no component split; see the design notes in the parent
-//! module).
+//! Inherent `Actor` methods in their own file — navigability only; no
+//! component split (see the design notes in the parent module).
 
 use std::sync::Arc;
 
@@ -36,7 +35,7 @@ impl Actor {
     /// Apply event semantics to state (the actor is the sole writer).
     ///
     /// Returns whether any state changed — the caller publishes the
-    /// snapshot only then (audit A7: no pointless map clones for events
+    /// snapshot only then (no pointless map clones for events
     /// that touch nothing, e.g. an OK Ack or an unknown-device push).
     pub(super) fn apply_event(&mut self, event: &Event) -> bool {
         match event {
@@ -45,7 +44,7 @@ impl Actor {
                 reason,
                 payload: _,
             } if *reason == crate::events::signal_reason::UPDATELEDS => {
-                // A3: the server pushes the new LED colors — both for our
+                // The server pushes the new LED colors — both for our
                 // own writes and for other clients'. Apply them to the
                 // cached descriptor (the old code returned here and left
                 // `colors` frozen forever) and confirm a pending LED
@@ -116,7 +115,7 @@ impl Actor {
             }
             // `Event::Lagged` never arrives here: lag is a *receiver-side*
             // condition, and `Client::next_event` delivers the marker to
-            // the lagging caller itself (audit A4). Subscriber lag does
+            // the lagging caller itself. Subscriber lag does
             // not affect the actor's cache.
             _ => false,
         }
@@ -124,12 +123,12 @@ impl Actor {
 
     /// Publish the current state as a new snapshot (COW swap).
     ///
-    /// A7: wait-free `ArcSwap` store — the actor is the only writer and
+    /// Wait-free `ArcSwap` store — the actor is the only writer and
     /// readers only clone an `Arc` on `load()`. The old tokio
     /// try-write-and-spin could *silently skip* the publication after 64
     /// failed spins, leaving the snapshot behind; a store cannot. And
     /// unlike the `RwLock` it replaced, there is no poison to ignore: a
-    /// panicked reader can never wedge the publisher (audit v3 §3.2).
+    /// panicked reader can never wedge the publisher.
     pub(super) fn publish_snapshot(&self) {
         let snap = Snapshot {
             ids: self.ids.clone().into_boxed_slice().into(),

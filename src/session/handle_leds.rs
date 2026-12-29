@@ -1,7 +1,7 @@
 //! LED-write methods on the session [`Client`](super::Client).
 //!
 //! Every method here is validated **in the actor** against the cached
-//! geometry before any bytes are serialized (invariant I6), closing the
+//! geometry before any bytes are serialized, closing the
 //! gaps the legacy per-method validation left open: `set_zone_leds.zone_idx`
 //! and `set_leds.colors.len()` are now checked, not trusted.
 
@@ -28,7 +28,7 @@ impl Client {
     /// healthy.
     pub async fn set_leds(&self, device: DeviceId, colors: &[Color]) -> Result<(), Error> {
         ensure_layout_ready(self, device).await?;
-        // C6: the descriptor may have been fetched by ensure_layout_ready
+        // The descriptor may have been fetched by ensure_layout_ready
         // (or refreshed by an event) — take the count from the snapshot
         // *after* it, never from a stale pre-fetch one.
         let snap = self.snapshot().await;
@@ -56,7 +56,7 @@ impl Client {
         device: DeviceId,
         colors: &[Color],
     ) -> Result<(), Error> {
-        // F2: serialize once, at the inlet — the actor queues the wire
+        // Serialize once, at the inlet — the actor queues the wire
         // payload directly (no `Vec<Color>` copy, no serialization in the
         // drain pass). An over-large color list fails here, before the
         // command is even sent.
@@ -112,7 +112,7 @@ impl Client {
     /// the wire.
     pub async fn set_led(&self, device: DeviceId, led_idx: u32, color: Color) -> Result<(), Error> {
         ensure_layout_ready(self, device).await?;
-        // Count from the post-ensure snapshot (C6).
+        // Count from the post-ensure snapshot.
         let snap = self.snapshot().await;
         let count = snap.controller(device).map_or(0, |c| c.leds.len());
         if count == 0 {
@@ -147,7 +147,7 @@ impl Client {
     /// a stale layout would silently write the wrong number of colors.
     pub async fn set_all_leds(&self, device: DeviceId, color: Color) -> Result<(), Error> {
         ensure_layout_ready(self, device).await?;
-        // Count from the post-ensure snapshot (C6).
+        // Count from the post-ensure snapshot.
         let snap = self.snapshot().await;
         let count = snap.controller(device).map_or(0, |c| c.leds.len());
         if count == 0 {

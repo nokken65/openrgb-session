@@ -29,7 +29,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Returns the server's capability flags **and** every frame that was
 /// not the expected reply along the way (server pushes that arrived
 /// mid-negotiation, e.g. `SetServerName`). The caller replays them
-/// through the normal event path so no packet is ever lost (audit A5).
+/// through the normal event path so no packet is ever lost.
 /// Any failure returns an [`Error`] — the caller drops the socket and
 /// retries with backoff.
 pub(crate) async fn run_handshake(
@@ -39,7 +39,7 @@ pub(crate) async fn run_handshake(
     client_flags: u32,
 ) -> Result<(u32, Vec<(Header, Vec<u8>)>), Error> {
     // Frames skipped while waiting for the expected replies — replayed
-    // by the actor after the handshake (audit A5).
+    // by the actor after the handshake.
     let mut skipped: Vec<(Header, Vec<u8>)> = Vec::new();
 
     // 1. Protocol negotiation.
@@ -74,7 +74,7 @@ pub(crate) async fn run_handshake(
     write_frame(write, PacketId::SetClientName, DeviceId(0), &payload).await?;
 
     // 3. Client flags + wait for SetServerFlags.
-    //    A9: the flag set comes from `SessionConfig::client_flags`
+    //    The flag set comes from `SessionConfig::client_flags`
     //    (default: `client_flag::DEFAULT`), not a hardcoded constant.
     let mut w = ByteWriter::new();
     w.write_u32(client_flags);
@@ -97,7 +97,7 @@ pub(crate) async fn write_frame(
     device: DeviceId,
     payload: &[u8],
 ) -> Result<(), Error> {
-    // P5: one size check for every writer path (handshake included).
+    // One size check for every writer path (handshake included).
     let size = framing::check_frame_size(payload.len())?;
     let header = Header::new(packet, device, size);
     write_packet_vectored(write, &header, payload).await?;
@@ -112,7 +112,7 @@ pub(crate) async fn write_frame(
 /// see the actor module docs). Frames that are *not* the
 /// expected reply (server pushes during negotiation) are collected into
 /// `skipped` — the actor replays them through `handle_frame` after the
-/// handshake so nothing is lost (audit A5).
+/// handshake so nothing is lost.
 pub(crate) async fn request_raw(
     read: &mut OwnedReadHalf,
     write: &mut OwnedWriteHalf,
@@ -128,7 +128,7 @@ pub(crate) async fn request_raw(
             return Ok(body);
         }
         // Not the reply we're waiting for (a push packet) — keep it for
-        // the actor to replay after the handshake (audit A5).
+        // the actor to replay after the handshake.
         skipped.push((header, body));
     }
 }
@@ -154,7 +154,7 @@ async fn wait_for_server_flags(
                     return Ok(ByteReader::new(&body).read_u32()?);
                 }
                 // Other packets during handshake: keep them for the
-                // actor to replay after the handshake completes (A5).
+                // actor to replay after the handshake completes.
                 skipped.push((header, body));
             }
             _ = &mut deadline => {

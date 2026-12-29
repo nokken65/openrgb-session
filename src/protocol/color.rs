@@ -70,7 +70,7 @@ impl Color {
     ///
     /// The hue is reduced modulo 360 in `f64`, so even huge values (e.g.
     /// `1e10`) land in the correct sector — the reduction is exact for
-    /// any finite `f32` input (audit v3 §4.3).
+    /// any finite `f32` input.
     ///
     /// # Non-finite behavior
     ///
@@ -88,7 +88,7 @@ impl Color {
         }
         // Reduce the hue in `f64`: an `f32` carries ~7 significant digits,
         // so a huge value (e.g. `1e10`) quantizes to tens of degrees under
-        // `f32` arithmetic (audit v3 §4.3). `f64` has ~15–16 digits — the
+        // `f32` arithmetic. `f64` has ~15–16 digits — the
         // reduction is exact for any finite `f32` input.
         let h = (f64::from(h)).rem_euclid(360.0) as f32;
         let s = s.clamp(0.0, 1.0);
@@ -283,7 +283,7 @@ mod tests {
         assert_eq!(Color::from_hsv(-120.0, 1.0, 1.0), Color::BLUE);
     }
 
-    /// §4.3: huge hues are reduced modulo 360 in `f64` before the sector
+    /// Huge hues are reduced modulo 360 in `f64` before the sector
     /// arithmetic, so even values like `1e10` land in the right hue
     /// sector. `1e10` is exactly representable in `f32`
     /// (10^10 = 5^10 · 2^10); `1e10 mod 360 = 280`. The roundtrip through

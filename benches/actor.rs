@@ -1,4 +1,4 @@
-//! Criterion benchmark for session-actor throughput (audit v3 §5.3):
+//! Criterion benchmark for session-actor throughput:
 //! a full client→actor→mock-server→actor→client request/response
 //! round trip (`RequestControllerData`).
 //!

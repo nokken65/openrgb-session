@@ -35,7 +35,7 @@ pub enum Freshness {
 /// Immutable snapshot of session state.
 ///
 /// Published by the actor via [`arc_swap::ArcSwap`](https://docs.rs/arc-swap)
-/// (audit v3 §3.1: wait-free reader loads, no lock, no poison). Readers
+/// (wait-free reader loads, no lock, no poison). Readers
 /// clone the `Arc` (O(1)) and get a consistent view without blocking
 /// writers.
 #[derive(Debug, Clone)]
@@ -47,7 +47,7 @@ pub struct Snapshot {
     ///
     /// Wrapped in `Arc` so cloning is O(1) even for large descriptors.
     ///
-    /// A `BTreeMap` (audit A10): iteration is in ascending [`DeviceId`]
+    /// A `BTreeMap`: iteration is in ascending [`DeviceId`]
     /// order regardless of insertion order, so snapshot scans, the
     /// search helpers and any consumer that walks `controllers` get a
     /// stable, reproducible result. On duplicate device names the

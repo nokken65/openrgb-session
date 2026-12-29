@@ -25,12 +25,12 @@ use crate::session::validation::Target;
 ///
 /// The handle also owns the command-channel sender. When the last clone
 /// drops, the channel closes and the actor shuts down — the session never
-/// outlives its handles (audit C3).
+/// outlives its handles.
 #[derive(Clone)]
 pub struct Client {
     shared: Arc<SessionShared>,
     /// Command inlet; held *here* (never by the actor) so dropping every
-    /// handle closes the channel and stops the actor. Bounded (audit A8):
+    /// handle closes the channel and stops the actor. Bounded:
     /// a busy actor applies backpressure instead of accumulating
     /// commands without limit.
     cmd_tx: mpsc::Sender<Command>,
@@ -61,7 +61,7 @@ impl Client {
     /// protocol mismatch as [`Error::Protocol`], a silent server as
     /// [`Error::Timeout`] (bounded by `connect_timeout` /
     /// `handshake_timeout`). On any failure the actor is gone — no orphan
-    /// retry loop (audit C3/C7).
+    /// retry loop.
     pub async fn connect_with(cfg: SessionConfig) -> Result<Self, Error> {
         let (shared, cmd_tx, first_connect) = crate::session::actor::spawn(cfg.clone());
 
@@ -80,8 +80,8 @@ impl Client {
 
     // ── Reads (no actor round-trip) ─────────────────────────────────────
 
-    /// Current snapshot — a wait-free atomic `Arc` load (audit v3
-    /// §3.1/§3.2: `ArcSwap` replaced the old `RwLock<Arc<Snapshot>>`, so
+    /// Current snapshot — a wait-free atomic `Arc` load: `ArcSwap`
+    /// replaced the old `RwLock<Arc<Snapshot>>`, so
     /// there is no lock, no cache-line bouncing between readers, and no
     /// poison to tolerate). `Guard::into_inner` converts the load guard
     /// into the owned `Arc` (arc-swap 1.9: `ArcSwap<T>` wraps `Arc<T>`,
@@ -144,7 +144,7 @@ impl Client {
     /// caller. A subscription that falls behind the broadcast buffer
     /// resolves with the documented [`Event::Lagged`] marker instead of
     /// an I/O error — the caller's view may be incomplete and should
-    /// re-sync (audit A4). For independent views of the stream use
+    /// re-sync. For independent views of the stream use
     /// [`Client::subscribe`].
     pub async fn next_event(&self) -> Result<Event, Error> {
         // The guard is held across the await on purpose: this is the
@@ -221,7 +221,7 @@ impl Client {
         rx.await.map_err(actor_gone)?
     }
 
-    /// Pipelined descriptor fetch (audit v3 §1.1) — internal batch path
+    /// Pipelined descriptor fetch — internal batch path
     /// behind `ensure_cache_complete`: every request goes on the wire
     /// before the first reply is awaited (~1×RTT for the whole batch).
     /// Per-device problems are tolerated by the actor (healthy devices
@@ -243,7 +243,7 @@ impl Client {
 
     /// Resync: refresh IDs + re-fetch descriptors; report changes.
     ///
-    /// **Latency (audit v3 §1.1):** the ID list is one round trip, then
+    /// **Latency:** the ID list is one round trip, then
     /// all descriptor requests are *pipelined* — every request goes on
     /// the wire before the first reply is awaited — so a resync of N
     /// devices costs ~2×RTT (list + batch) instead of N+1 sequential
@@ -253,7 +253,7 @@ impl Client {
     ///
     /// The resync is **all-or-nothing**: if the refresh or any descriptor
     /// fetch fails, the previous state is restored intact and the error
-    /// is returned (audit A6).
+    /// is returned.
     pub async fn resync(&self) -> Result<DeviceChanges, Error> {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(Command::Resync { reply: tx }).await?;
@@ -284,7 +284,7 @@ impl Client {
     /// Graceful close: bounded write flush, then the actor exits.
     ///
     /// Waits (bounded) for the actor task to actually finish, so a returned
-    /// `Ok` means the session is gone — no lying, no leaked task (audit C3).
+    /// `Ok` means the session is gone — no lying, no leaked task.
     pub async fn close(self) -> Result<(), Error> {
         let (tx, rx) = oneshot::channel();
         if self.cmd_tx.send(Command::Close { reply: tx }).await.is_ok() {
@@ -348,7 +348,7 @@ impl Client {
         }
     }
 
-    /// Send a command with backpressure (audit A8): the channel is
+    /// Send a command with backpressure: the channel is
     /// bounded (`SessionConfig::command_capacity`), so a slow or busy
     /// actor parks the caller instead of accumulating commands without
     /// limit. `send` never loses or duplicates a command — dropping the
@@ -396,7 +396,7 @@ pub(crate) fn actor_gone(_e: tokio::sync::oneshot::error::RecvError) -> Error {
     Error::Session(SessionFault::Shutdown)
 }
 
-// Lock the Send+Sync guarantees at compile time (invariant I10).
+// Lock the Send+Sync guarantees at compile time.
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Client>();

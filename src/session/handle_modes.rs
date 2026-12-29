@@ -1,7 +1,7 @@
 //! Mode-control methods on the session [`Client`](super::Client).
 //!
 //! Every method is validated **in the actor** against the cached geometry
-//! before serialization (invariant I6). The audit gaps are closed here:
+//! before serialization. The gaps are closed here:
 //! `set_mode.mode_idx` and `save_mode.mode_idx` (the FLASH hazard) are
 //! checked against the cached mode count, not trusted.
 

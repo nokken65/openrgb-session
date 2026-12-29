@@ -3,8 +3,8 @@
 //!
 //! Inherent `Actor` methods in their own file — navigability only, no
 //! architectural change: the actor stays a single struct owned by a
-//! single task (audit v3 §1.2 deferred the *component* split; see the
-//! design notes in the parent module).
+//! single task (the *component* split was deferred deliberately; see
+//! the design notes in the parent module).
 
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
@@ -45,7 +45,7 @@ impl Actor {
         Ok(arc)
     }
 
-    /// Pipelined descriptor fetch (audit v3 §1.1): every
+    /// Pipelined descriptor fetch: every
     /// `RequestControllerData` goes out *before* the first reply is
     /// awaited, so a resync/refresh of N devices costs ~1×RTT for the
     /// batch instead of N sequential round trips. Replies are matched by
@@ -70,7 +70,7 @@ impl Actor {
         if ids.is_empty() {
             return Ok(());
         }
-        // One payload for every request: the protocol version (P1).
+        // One payload for every request: the protocol version.
         let mut w = ByteWriter::new();
         w.write_u32(handshake::PROTOCOL_VERSION);
         let payload = w.into_bytes();
@@ -181,7 +181,7 @@ impl Actor {
                         continue;
                     }
                     // Not a reply — event/push path. Auto-ACKs go through
-                    // the bounded outbound drain (§2.2: never inline).
+                    // the bounded outbound drain (never inline).
                     if let Some(ack) = self.handle_frame(header, body) {
                         let (tx, _rx) = oneshot::channel();
                         self.control_queue.push_back(PendingFrame {
@@ -210,7 +210,7 @@ impl Actor {
         }
     }
 
-    /// Write one request frame: size check (P5), header + payload, tx
+    /// Write one request frame: size check, header + payload, tx
     /// stats. The reply wait lives in [`request_on_wire`] /
     /// [`fetch_controller_data_batch`] — splitting the two lets a batch
     /// put *all* requests on the wire before awaiting any reply.
@@ -220,7 +220,7 @@ impl Actor {
         device: DeviceId,
         payload: &[u8],
     ) -> Result<(), Error> {
-        // P5: one size check for every writer path.
+        // One size check for every writer path.
         let size = framing::check_frame_size(payload.len())?;
         {
             let Some(write) = self.write.as_mut() else {
@@ -250,8 +250,8 @@ impl Actor {
     /// would be indistinguishable from one to a future request).
     ///
     /// The socket halves are borrowed from `self` per iteration (never
-    /// taken — audit C2), and frame reads go through the persistent
-    /// framer, so a timeout drop loses no stream bytes (audit C1).
+    /// taken), and frame reads go through the persistent
+    /// framer, so a timeout drop loses no stream bytes.
     pub(super) async fn request_on_wire(
         &mut self,
         packet: PacketId,
@@ -295,7 +295,7 @@ impl Actor {
                                     let _ = self.handle_frame(header, body);
                                     continue;
                                 }
-                                // C8: an Ack for *this* request resolves
+                                // An Ack for *this* request resolves
                                 // the wait immediately — a non-OK status
                                 // becomes `ServerRejected`, an OK ack for
                                 // a data request becomes
@@ -331,7 +331,7 @@ impl Actor {
                     }
                     // Not the reply — route as event/push.
                     if let Some(ack) = self.handle_frame(header, body) {
-                        // §2.2 (audit v3): never write inline in the read
+                        // Never write inline in the read
                         // loop — a full kernel send buffer would block the
                         // actor indefinitely (the request deadline does
                         // not apply to an inline write). Queue the ACK
@@ -385,7 +385,7 @@ impl Actor {
             }
         }
 
-        // Auto-ACK packets the server blocks on (audit v3 §2.3 — the
+        // Auto-ACK packets the server blocks on (the
         // table lives on PacketId::requires_inbound_ack).
         let ack = header
             .packet_id
@@ -394,7 +394,7 @@ impl Actor {
 
         match parse_event(header.packet_id, header.device_id, &payload) {
             Some(Ok(event)) => {
-                // A7: publish only when the event actually changed state.
+                // Publish only when the event actually changed state.
                 if self.apply_event(&event) {
                     self.publish_snapshot();
                 }

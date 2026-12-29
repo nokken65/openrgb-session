@@ -1,4 +1,4 @@
-//! Cancel-safe frame reading (audit v2 C1/D7).
+//! Cancel-safe frame reading.
 //!
 //! A [`Framer`] keeps *all* partial-read state in its own fields, so the
 //! future returned by [`Framer::next_frame`] can be dropped mid-frame
@@ -13,7 +13,7 @@ use crate::error::ProtocolError;
 use crate::protocol::{Header, HEADER_SIZE, MAX_PACKET_SIZE};
 use crate::session::errors::{Error, SessionFault};
 
-/// Enforce the wire frame-size limit on an outgoing payload (audit P5).
+/// Enforce the wire frame-size limit on an outgoing payload.
 ///
 /// Returns the validated `u32` size for the packet header, or
 /// [`ProtocolError::PacketTooLarge`] — the same limit the peer enforces
@@ -162,7 +162,7 @@ mod tests {
     use crate::protocol::PacketId;
     use tokio::io::AsyncWriteExt;
 
-    /// P5 regression: the shared writer-path size check accepts the
+    /// Regression: the shared writer-path size check accepts the
     /// limit and rejects one byte beyond it.
     #[test]
     fn check_frame_size_enforces_limit() {
@@ -190,7 +190,7 @@ mod tests {
         bytes
     }
 
-    /// C1 regression: a future dropped mid-frame must not lose the bytes
+    /// Regression: a future dropped mid-frame must not lose the bytes
     /// already read — the next call resumes and yields the full frame.
     #[tokio::test]
     async fn partial_frame_survives_drop() {

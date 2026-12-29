@@ -38,7 +38,7 @@ async fn main() -> Result<(), Error> {
 
     let mut rx = client.subscribe();
     loop {
-        // D9: a single-branch `select!` is just an `await` — the only
+        // A single-branch `select!` is just an `await` — the only
         // exit is the channel closing (all Client handles dropped).
         let event = match rx.recv().await {
             Ok(ev) => ev,

@@ -71,9 +71,8 @@ pub fn serialize_profile_name(name: &str, w: &mut ByteWriter) -> Result<(), Prot
 /// Parse a bare null-terminated string (server response for `DownloadProfile`,
 /// `GetActiveProfile`).
 ///
-/// Decoding is lossy, same policy as [`ByteReader::read_string`] (audit v3
-/// §2.1): a mangled profile name in an event must not break the event
-/// stream.
+/// Decoding is lossy, same policy as [`ByteReader::read_string`]: a
+/// mangled profile name in an event must not break the event stream.
 pub fn parse_null_terminated(payload: &[u8]) -> Result<String, ProtocolError> {
     let end = payload
         .iter()
@@ -122,7 +121,7 @@ mod tests {
         assert_eq!(parse_null_terminated(&bytes).unwrap(), "My Profile");
     }
 
-    /// §2.1: invalid UTF-8 in a profile name decodes lossily instead of
+    /// Invalid UTF-8 in a profile name decodes lossily instead of
     /// failing the event parse.
     #[test]
     fn profile_name_invalid_utf8_is_lossy() {

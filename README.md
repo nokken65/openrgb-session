@@ -143,7 +143,7 @@ that sends commands via mpsc and receives replies via oneshot.
   configurable via `SessionConfig::client_flags`.
 - **Serialized commands, pipelined batches.** The actor processes one
   *command* at a time, so no two commands interleave their state changes.
-  Within a command, descriptor fetches pipeline (audit v3 §1.1): every
+  Within a command, descriptor fetches pipeline: every
   request goes on the wire before the first reply is awaited, and replies
   are matched by the (packet_id, device_id) header pair — a `resync()` of
   N devices costs ~2×RTT instead of N+1 sequential round trips. A request
@@ -191,7 +191,7 @@ that sends commands via mpsc and receives replies via oneshot.
 - **Bounded write deadlines.** A fired write deadline is a session fault
   (`SessionFault::WriteTimeout`) and triggers auto-reconnect: the kernel
   may have taken part of the frame, so the session cannot honestly claim
-  "not delivered" (audit A1).
+  "not delivered".
 - **Event overflow.** The broadcast channel is bounded (`event_capacity`,
   default 1024); on overflow the oldest events are dropped and
   `next_event()` resolves with an `Event::Lagged { count }` marker

@@ -123,7 +123,7 @@ impl ByteWriter {
     /// names, and JSON blobs — strings without a length prefix.
     ///
     /// Returns [`ProtocolError::StringContainsNul`] if `s` contains an
-    /// internal NUL (audit P2): the peer reads until the *first* `0x00`,
+    /// internal NUL: the peer reads until the *first* `0x00`,
     /// so an embedded NUL would silently truncate the string server-side
     /// (or, worse, shift the framing of what follows). Same policy as
     /// [`write_string`](Self::write_string).
@@ -157,8 +157,7 @@ impl ByteWriter {
     /// any intermediate fields (e.g. `mode_idx` in `UpdateMode`) — and
     /// the size is back-filled afterwards. This removes the hand-computed
     /// `data_size = 4 + ... + len` arithmetic that a whole class of bugs
-    /// came from when a field was added but the size was not updated
-    /// (audit v3 §5.1).
+    /// came from when a field was added but the size was not updated.
     ///
     /// Error-atomic: if `body` fails, the writer is truncated back to its
     /// pre-call state (no corrupt placeholder prefix left behind) and the
@@ -220,7 +219,7 @@ impl ByteWriter {
 mod tests {
     use super::*;
 
-    /// §5.1: the size is back-filled and includes the size field itself.
+    /// The size is back-filled and includes the size field itself.
     #[test]
     fn write_data_size_prefixed_backfills() {
         let mut w = ByteWriter::new();
@@ -237,7 +236,7 @@ mod tests {
         assert_eq!(w.into_bytes(), expected);
     }
 
-    /// §5.1: a failing body leaves the writer exactly as it was — no
+    /// A failing body leaves the writer exactly as it was — no
     /// corrupt placeholder prefix.
     #[test]
     fn write_data_size_prefixed_error_is_atomic() {
@@ -254,7 +253,7 @@ mod tests {
         assert_eq!(w.into_bytes(), vec![0x42]);
     }
 
-    /// §5.1: the prefix composes — existing content stays before it.
+    /// The prefix composes — existing content stays before it.
     #[test]
     fn write_data_size_prefixed_offsets() {
         let mut w = ByteWriter::new();
@@ -284,7 +283,7 @@ mod tests {
         assert_eq!(w.into_bytes(), b"\x06\x00hello\0");
     }
 
-    /// P2 regression: an internal NUL must be rejected, not silently
+    /// Regression: an internal NUL must be rejected, not silently
     /// truncated server-side (the peer reads until the *first* 0x00).
     #[test]
     fn write_null_terminated_rejects_internal_nul() {

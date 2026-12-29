@@ -24,7 +24,7 @@ fn test_actor() -> Actor {
     Actor::new(SessionConfig::default(), test_shared(), ftx)
 }
 
-/// Golden-wire regression (audit C4, reshaped by F2): the actor-spliced
+/// Golden-wire regression: the actor-spliced
 /// `UpdateLeds` frame must be the wire payload (u32 data_size, u16
 /// num_colors, [r,g,b,0]*n — produced at the inlet by
 /// `UpdateLeds::serialize_colors`) behind a header carrying the
@@ -63,7 +63,7 @@ fn golden_update_leds_frame() {
     ));
 }
 
-/// Golden-wire regression (audit C5): the auto-ACK for
+/// Golden-wire regression: the auto-ACK for
 /// ProfileAboutToLoad must be a full 8-byte Ack payload — u32
 /// acked_packet_id (159) + u32 status (0) — not an empty Ack (the old
 /// behaviour made the peer read two u32s past the packet).
@@ -106,7 +106,7 @@ fn handle_frame_returns_ack_only_for_profile_about_to_load() {
         .is_none());
 }
 
-/// A9 regression: freshly connected streams carry SO_KEEPALIVE, and
+/// Regression: freshly connected streams carry SO_KEEPALIVE, and
 /// TCP_NODELAY — set *after* the keepalive round trip (the round trip
 /// can reset other socket options; the pre-actor client hit exactly
 /// that, commit `6885bee`) — survives.
@@ -132,12 +132,12 @@ async fn enable_keepalive_sets_so_keepalive() {
 }
 
 // (The old `serialize_pending_rejects_oversized_led_frame` test is
-// gone with F2: oversize is now impossible by construction — the
+// gone: oversize is now impossible by construction — the
 // inlet serializes through `UpdateLeds::serialize_colors`, which
 // rejects > u16::MAX colors with `TooManyItems` before a command is
 // ever queued; see `protocol::packets::update_leds` tests.)
 
-/// C1 regression: a frame read future dropped mid-frame (the `select!`
+/// Regression: a frame read future dropped mid-frame (the `select!`
 /// cmd branch won) must not lose the bytes already consumed — a command
 /// processed between the drop and the resume, then the frame completes
 /// exactly where it stopped.
@@ -194,7 +194,7 @@ async fn partial_frame_survives_command_handling() {
     assert_eq!(actor.control_queue.len(), 1);
 }
 
-/// C2 regression: a session fault clears the socket halves *and they
+/// Regression: a session fault clears the socket halves *and they
 /// stay cleared* — there is no take/restore path that could resurrect
 /// stale halves over a replaced session.
 #[tokio::test]
@@ -237,7 +237,7 @@ async fn fault_clears_socket_and_fails_waiters() {
     }
 }
 
-/// C3 regression: a failed *first* connect kills the actor instead of
+/// Regression: a failed *first* connect kills the actor instead of
 /// lurking as an orphan retry loop (the handle side observes `dead`).
 #[tokio::test]
 async fn first_connect_failure_kills_actor() {
@@ -254,7 +254,7 @@ async fn first_connect_failure_kills_actor() {
     };
     let (shared, _cmd_tx, first) = spawn(cfg);
 
-    // C7: the real first-connect error (connection refused → Io) is
+    // The real first-connect error (connection refused → Io) is
     // reported through the oneshot, not swallowed into Shutdown.
     let outcome = tokio::time::timeout(Duration::from_secs(2), first)
         .await
@@ -265,7 +265,7 @@ async fn first_connect_failure_kills_actor() {
         "expected the real I/O error, got {outcome:?}"
     );
 
-    // ...and the actor is gone (C3), not an orphan retry loop.
+    // ...and the actor is gone, not an orphan retry loop.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while !shared.dead.load(Ordering::SeqCst) {
         assert!(
@@ -276,7 +276,7 @@ async fn first_connect_failure_kills_actor() {
     }
 }
 
-/// Mock-server-backed regressions (C2 reconnect-in-place, C3 lifecycle).
+/// Mock-server-backed regressions (reconnect-in-place, lifecycle).
 #[cfg(feature = "test-utils")]
 mod mock {
     use super::*;
@@ -317,7 +317,7 @@ mod mock {
         }
     }
 
-    /// C2 regression: `Reconnect` replaces the socket *in place* and the
+    /// Regression: `Reconnect` replaces the socket *in place* and the
     /// new session serves requests. (The old take/restore loop put the
     /// stale, already-dead halves back after the reconnect.)
     #[tokio::test]
@@ -358,7 +358,7 @@ mod mock {
         server.shutdown().await;
     }
 
-    /// C3 regression: `Command::Close` actually terminates the actor.
+    /// Regression: `Command::Close` actually terminates the actor.
     #[tokio::test]
     async fn close_command_terminates_actor() {
         let server = MockServer::start().await.unwrap();
@@ -377,7 +377,7 @@ mod mock {
         server.shutdown().await;
     }
 
-    /// C3 regression: dropping every command sender (all `Client`
+    /// Regression: dropping every command sender (all `Client`
     /// handles) closes the channel and stops the actor — no leak.
     #[tokio::test]
     async fn dropping_senders_terminates_actor() {
@@ -390,7 +390,7 @@ mod mock {
         server.shutdown().await;
     }
 
-    /// A2 regression: a cache-mutating packet marks the descriptor
+    /// Regression: a cache-mutating packet marks the descriptor
     /// Stale, and the next layout-dependent write is refused with
     /// LayoutUnavailable until the descriptor is re-fetched
     /// (Confirmed). An accepted `SetLeds` marks PendingWrite.
@@ -437,7 +437,7 @@ mod mock {
 
         // Re-fetch the descriptor (Confirmed) → the write goes
         // through and is marked PendingWrite until the UPDATELEDS
-        // echo arrives (A3).
+        // echo arrives.
         actor.cache_controller_data(DeviceId(1), Arc::new(ControllerData::mock_simple("KB", 2)));
         let (tx, mut rx) = oneshot::channel();
         actor
@@ -459,7 +459,7 @@ mod mock {
         assert_eq!(actor.freshness[&DeviceId(1)], Freshness::PendingWrite);
     }
 
-    /// A3 regression: an UPDATELEDS SignalUpdate applies the new colors
+    /// Regression: an UPDATELEDS SignalUpdate applies the new colors
     /// to the cached descriptor and confirms a pending LED write — the
     /// old code returned here early and left `colors` frozen forever.
     #[test]
@@ -500,7 +500,7 @@ mod mock {
         );
     }
 
-    /// A3: colors apply, but geometry is *not* blessed — a Stale
+    /// Colors apply, but geometry is *not* blessed — a Stale
     /// descriptor (e.g. after a resize) stays Stale through a
     /// color-only update.
     #[test]
@@ -525,7 +525,7 @@ mod mock {
         assert_eq!(actor.freshness[&DeviceId(1)], Freshness::Stale);
     }
 
-    /// A1 regression: a fired write deadline faults the session — the
+    /// Regression: a fired write deadline faults the session — the
     /// kernel may have taken part of the frame, so the old "keep the
     /// offset and retry silently" behaviour broke the "error means
     /// not delivered" contract (a FLASH duplicate hazard). The queued
@@ -576,7 +576,7 @@ mod mock {
         );
     }
 
-    /// A5 regression: server pushes that arrive *during* the handshake
+    /// Regression: server pushes that arrive *during* the handshake
     /// are replayed through the event path instead of being dropped
     /// forever. Observable via the auto-ACK: the server pushes
     /// ProfileAboutToLoad mid-negotiation; the old code skipped the
@@ -650,10 +650,7 @@ mod mock {
                 }
             })
             .await;
-            assert!(
-                got.is_ok(),
-                "auto-ACK for the replayed push never arrived (A5 regression)"
-            );
+            assert!(got.is_ok(), "auto-ACK for the replayed push never arrived");
 
             let (header, body) = got.unwrap();
             assert_eq!(header.device_id, DeviceId(0));
@@ -672,7 +669,7 @@ mod mock {
         server.await.unwrap();
     }
 
-    /// §2.2 (audit v3) regression: an auto-ACK for a push that arrives
+    /// Regression: an auto-ACK for a push that arrives
     /// *while a request is in flight* must be flushed during the wait —
     /// the old code wrote it inline in the read loop (`write_all`),
     /// an unbounded block when the kernel send buffer is full (the
@@ -688,7 +685,7 @@ mod mock {
             let (mut stream, _) = listener.accept().await.unwrap();
 
             // Handshake: answer the protocol request, then the client
-            // flags (same shape as the A5 test above).
+            // flags (same shape as the replay test above).
             loop {
                 let (header, _body) = crate::session::framing::read_frame(&mut stream)
                     .await
@@ -772,10 +769,7 @@ mod mock {
                 }
             })
             .await;
-            assert!(
-                got.is_ok(),
-                "auto-ACK for the in-flight push never arrived (§2.2 regression)"
-            );
+            assert!(got.is_ok(), "auto-ACK for the in-flight push never arrived");
 
             let (header, body) = got.unwrap();
             assert_eq!(header.device_id, DeviceId(0));
@@ -831,7 +825,7 @@ mod mock {
             let (mut stream, _) = listener.accept().await.unwrap();
 
             // Handshake: answer the protocol request, then the client
-            // flags (same shape as the A5 test above).
+            // flags (same shape as the replay test above).
             loop {
                 let (header, _body) = crate::session::framing::read_frame(&mut stream)
                     .await
@@ -961,7 +955,7 @@ mod mock {
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
 
-            // Handshake (same shape as the A5 test above).
+            // Handshake (same shape as the replay test above).
             loop {
                 let (header, _body) = crate::session::framing::read_frame(&mut stream)
                     .await
@@ -1110,7 +1104,7 @@ mod mock {
         server.await.unwrap();
     }
 
-    /// §1.1 (audit v3) regression: descriptor fetches must be
+    /// Regression: descriptor fetches must be
     /// *pipelined* — every `RequestControllerData` of a batch has to
     /// arrive before the first reply goes out. This server withholds
     /// each batch's answers until it has seen all three requests; the
@@ -1126,7 +1120,7 @@ mod mock {
             let (mut stream, _) = listener.accept().await.unwrap();
 
             // Handshake: answer the protocol request, then the client
-            // flags (same shape as the A5 test above).
+            // flags (same shape as the replay test above).
             loop {
                 let (header, _body) = crate::session::framing::read_frame(&mut stream)
                     .await
@@ -1232,9 +1226,9 @@ mod mock {
         server.await.unwrap();
     }
 
-    /// §1.1 batch semantics: a per-device problem (unparseable reply)
+    /// Batch semantics: a per-device problem (unparseable reply)
     /// surfaces as an error *after* the whole batch was collected, and
-    /// resync rolls the state back intact (audit A6) — the old entry
+    /// resync rolls the state back intact — the old entry
     /// for the broken device survives.
     #[tokio::test]
     async fn resync_batch_device_error_rolls_back() {
@@ -1379,7 +1373,7 @@ mod mock {
         server.await.unwrap();
     }
 
-    /// A8 regression: the command channel is bounded — with capacity
+    /// Regression: the command channel is bounded — with capacity
     /// 1 one command fits and the second is rejected (backpressure
     /// instead of unbounded accumulation while the actor is busy).
     #[tokio::test]

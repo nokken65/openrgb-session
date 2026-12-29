@@ -1,4 +1,4 @@
-//! The connect address type ([`Addr`], audit A9).
+//! The connect address type ([`Addr`]).
 
 use std::fmt;
 use std::net::SocketAddr;

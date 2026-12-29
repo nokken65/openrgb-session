@@ -74,7 +74,7 @@ impl<'a> ByteReader<'a> {
     /// Read a `u16`-length-prefixed string (null-terminated; the length
     /// includes the terminator).
     ///
-    /// Decoding is **lossy** (audit v3 §2.1): OpenRGB's C++ side treats
+    /// Decoding is **lossy**: OpenRGB's C++ side treats
     /// strings as raw byte sequences, so one mangled name (old firmware,
     /// driver bug) must not fail the whole `ControllerData` parse and
     /// make a device vanish from the cache. Invalid byte sequences decode
@@ -131,8 +131,7 @@ impl<'a> ByteReader<'a> {
     }
 
     /// Read a `u32`-length-prefixed string (null-terminated, length includes
-    /// null). Decoding is lossy — see [`read_string`](Self::read_string)
-    /// (audit v3 §2.1).
+    /// null). Decoding is lossy — see [`read_string`](Self::read_string).
     pub fn read_string_u32(&mut self) -> Result<String, ProtocolError> {
         let len = self.read_u32()? as usize;
         let bytes = self.take(len)?;
@@ -182,7 +181,7 @@ mod tests {
         assert_eq!(r.read_string().unwrap(), "hello");
     }
 
-    /// §2.1: invalid UTF-8 decodes lossily (one `U+FFFD` per invalid
+    /// Invalid UTF-8 decodes lossily (one `U+FFFD` per invalid
     /// sequence) instead of failing the parse — a single mangled device
     /// name must not make the device vanish from the cache.
     #[test]
@@ -194,7 +193,7 @@ mod tests {
         assert_eq!(r.read_string().unwrap(), "\u{FFFD}\u{FFFD}");
     }
 
-    /// §2.1: valid bytes around an invalid one survive; only the broken
+    /// Valid bytes around an invalid one survive; only the broken
     /// sequence is replaced.
     #[test]
     fn read_string_mixed_valid_invalid_utf8() {
@@ -205,7 +204,7 @@ mod tests {
         assert_eq!(r.read_string().unwrap(), "A\u{FFFD}");
     }
 
-    /// §2.1: same lossy policy for the u32-prefixed variant.
+    /// Same lossy policy for the u32-prefixed variant.
     #[test]
     fn read_string_u32_invalid_utf8_is_lossy() {
         let mut data = vec![0x03, 0x00, 0x00, 0x00]; // u32 length = 3

@@ -11,13 +11,13 @@ use crate::session::addr::Addr;
 /// Default event broadcast capacity.
 const DEFAULT_EVENT_CAPACITY: usize = 1024;
 
-/// Default command-channel capacity (audit A8).
+/// Default command-channel capacity.
 const DEFAULT_COMMAND_CAPACITY: usize = 256;
 
 /// Configuration for a session.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
-    /// Server address (audit A9: accepts `&str`, `String` or
+    /// Server address (accepts `&str`, `String` or
     /// [`std::net::SocketAddr`] via `Into`). Re-resolved on every
     /// (re)connect, so DNS changes are picked up without rebuilding the
     /// config.
@@ -25,7 +25,7 @@ pub struct SessionConfig {
     /// Client name shown in the OpenRGB UI.
     pub client_name: String,
     /// Client capability flags sent in `SetClientFlags` during the
-    /// handshake (audit A9). Defaults to
+    /// handshake. Defaults to
     /// [`client_flag::DEFAULT`](crate::consts::client_flag::DEFAULT):
     /// every supported API + `REQUEST_LOCAL_CLIENT`. Narrowing the
     /// set disables the corresponding server APIs; clearing
@@ -33,7 +33,7 @@ pub struct SessionConfig {
     /// so profile/settings writes fail fast with
     /// [`ValidationError::NotLocalClient`](crate::session::ValidationError::NotLocalClient).
     pub client_flags: u32,
-    /// Deadline for the TCP connect attempt (audit C7: a server that
+    /// Deadline for the TCP connect attempt (a server that
     /// accepts but never answers must not hang the actor forever).
     pub connect_timeout: Duration,
     /// Total budget for the whole handshake (negotiation + client name +
@@ -45,11 +45,11 @@ pub struct SessionConfig {
     /// ([`SessionFault::WriteTimeout`](crate::session::SessionFault::WriteTimeout)):
     /// the kernel may have taken part of the frame, so "not delivered"
     /// cannot be claimed and silently retrying would duplicate side
-    /// effects (audit A1).
+    /// effects.
     pub write_timeout: Duration,
     /// Broadcast capacity for event notifications.
     pub event_capacity: usize,
-    /// Command-channel capacity (audit A8). The channel is bounded: a
+    /// Command-channel capacity. The channel is bounded: a
     /// slow or busy actor applies backpressure to senders instead of
     /// accumulating commands without limit. LED frames still coalesce
     /// latest-wins inside the actor.

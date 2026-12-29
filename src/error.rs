@@ -7,7 +7,7 @@
 //! wrapped by the session error as `Error::Protocol`.
 //!
 //! (The old root `Error` enum — a parallel hierarchy with `Io`/`Protocol`/
-//! `Timeout`/`ServerRejected` — was removed in audit P7: two public error
+//! `Timeout`/`ServerRejected` — removed: two public error
 //! trees confused everyone, and only the session one is real.)
 
 use thiserror::Error;

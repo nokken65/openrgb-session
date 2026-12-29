@@ -53,8 +53,8 @@ async fn connect() -> Client {
 
 /// Fetch all controllers and return cloned data for convenience.
 ///
-/// T2: after the C6 fix (`refresh_device_ids` guarantees *usable* state —
-/// ids **and** their descriptors), every id must have a cached descriptor;
+/// `refresh_device_ids` guarantees *usable* state — ids **and** their
+/// descriptors — so every id must have a cached descriptor;
 /// a missing one means the guarantee regressed.
 async fn synced_devices(client: &Client) -> Vec<(DeviceId, Arc<ControllerData>)> {
     client
