@@ -91,9 +91,11 @@
 //! have accepted part of the frame, so delivered bytes cannot be
 //! un-sent and silently retrying them would duplicate side effects
 //! (FLASH ops). The fault fails every queued reply and the actor
-//! reconnects. LED frames coalesce latest-wins per device (the evicted
-//! caller's reply resolves); control and request frames are FIFO and
-//! never dropped.
+//! reconnects. LED frames coalesce by (device, target): a newer frame
+//! for the same target replaces the queued older one in place (the
+//! evicted caller's reply resolves `Ok` — the device is about to
+//! receive an even newer state); every other frame keeps its call
+//! order — FIFO, never dropped.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -173,17 +175,45 @@ pub struct SessionShared {
     pub stats: Stats,
 }
 
-/// One pending frame in the outbound buffer.
+/// One pending frame in the outbound queue.
 struct PendingFrame {
     /// Fully serialized bytes (header + payload).
     bytes: Vec<u8>,
     /// Resolves the caller once the frame is fully written (or failed).
     reply: oneshot::Sender<Result<(), Error>>,
+    /// Coalescing key for LED frames: a newer frame for the same key
+    /// replaces this one in place before it is written. `None` for
+    /// frames that must never be superseded (mode/config/admin/rescan).
+    coalesce: Option<(DeviceId, LedSlot)>,
 }
 
-/// A queued LED frame: the pre-serialized wire payload + the caller's
-/// reply slot (no `Vec<Color>` retained, no serialization at drain).
-type LedFrame = (Vec<u8>, oneshot::Sender<Result<(), Error>>);
+/// The part of a device's LED state a queued frame overwrites — the
+/// coalescing key. Two frames with the same key target the same LEDs;
+/// the newer replaces the older in the queue (latest-wins), so a slow
+/// peer never sees a backlog of stale frames for one target. Frames
+/// with *different* keys keep their queue order: a zone write issued
+/// after a full-device write lands after it, and vice versa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LedSlot {
+    /// Every LED on the device (`UpdateLeds`).
+    All,
+    /// One zone (`UpdateZoneLeds`).
+    Zone(i32),
+    /// One LED (`UpdateSingleLed`).
+    Led(u32),
+}
+
+/// Header + payload as one wire frame, ready for the outbound queue.
+///
+/// No size check: every LED payload is bounded by the `u16` color
+/// counter at serialization (≤ 256 KiB with the header), far below
+/// [`MAX_PACKET_SIZE`](crate::protocol::MAX_PACKET_SIZE).
+fn led_frame_bytes(packet: PacketId, device: DeviceId, payload: Vec<u8>) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(16 + payload.len());
+    bytes.extend_from_slice(&Header::new(packet, device, payload.len() as u32).serialize());
+    bytes.extend_from_slice(&payload);
+    bytes
+}
 
 /// The actor's mutable state.
 struct Actor {
@@ -205,10 +235,11 @@ struct Actor {
     out_off: usize,
     /// Replies for the frames currently sitting in `out_buf`.
     out_replies: Vec<oneshot::Sender<Result<(), Error>>>,
-    /// Latest-wins LED frames awaiting serialization.
-    led_frames: HashMap<DeviceId, LedFrame>,
-    /// FIFO control frames awaiting serialization.
-    control_queue: VecDeque<PendingFrame>,
+    /// Outbound frames awaiting serialization, in call order. LED
+    /// frames coalesce by (device, target) at push time — see
+    /// [`Actor::push_out_frame`] — so the queue holds at most one
+    /// frame per LED target plus every non-coalescable frame.
+    out_queue: VecDeque<PendingFrame>,
     /// Commands that arrived while a reply was being awaited and must
     /// wait for it to finish (request-type commands; write-only ones are
     /// served during the wait instead). Drained in arrival order by
@@ -341,8 +372,7 @@ impl Actor {
             out_buf: Vec::new(),
             out_off: 0,
             out_replies: Vec::new(),
-            led_frames: HashMap::new(),
-            control_queue: VecDeque::new(),
+            out_queue: VecDeque::new(),
             deferred: VecDeque::new(),
             ids: Vec::new(),
             cache: BTreeMap::new(),
@@ -442,9 +472,10 @@ impl Actor {
                         // Queue with the other outbound frames; the
                         // post-iteration drain flushes them in order.
                         let (tx, _rx) = oneshot::channel();
-                        self.control_queue.push_back(PendingFrame {
+                        self.out_queue.push_back(PendingFrame {
                             bytes: ack,
                             reply: tx,
+                            coalesce: None,
                         });
                     }
                     LoopOutcome::Continue
@@ -677,9 +708,10 @@ impl Actor {
         for (header, body) in skipped {
             if let Some(ack) = self.handle_frame(header, body) {
                 let (tx, _rx) = oneshot::channel();
-                self.control_queue.push_back(PendingFrame {
+                self.out_queue.push_back(PendingFrame {
                     bytes: ack,
                     reply: tx,
+                    coalesce: None,
                 });
             }
         }
@@ -735,15 +767,12 @@ impl Actor {
         self.connected_at = None;
     }
 
-    /// Fail and clear every queued outbound frame (queued writes plus
-    /// coalesced LED frames) with `e`. Their callers get the error;
+    /// Fail and clear every queued outbound frame (LED frames included
+    /// — they share the queue) with `e`. Their callers get the error;
     /// nothing is flushed to a socket they were not meant for.
     fn drain_queues_error(&mut self, e: Error) {
-        while let Some(frame) = self.control_queue.pop_front() {
+        while let Some(frame) = self.out_queue.pop_front() {
             let _ = frame.reply.send(Err(e.clone_err()));
-        }
-        for (_, (_, tx)) in self.led_frames.drain() {
-            let _ = tx.send(Err(e.clone_err()));
         }
     }
 
@@ -781,8 +810,17 @@ impl Actor {
         cmd_rx: &mut mpsc::Receiver<Command>,
     ) -> LoopOutcome {
         match cmd {
-            c
-            @ (Command::SetLeds { .. } | Command::SendControl { .. } | Command::Rescan { .. }) => {
+            // Write-only commands are served while a reply is pending;
+            // everything else is deferred to `serve_commands` (handled
+            // by the request waits polling `cmd_rx`). This list mirrors
+            // [`Command::is_write_only`] — the two must agree, or a
+            // command would be deferred here but served during a wait
+            // there (and vice versa).
+            c @ (Command::SetLeds { .. }
+            | Command::SetZoneLeds { .. }
+            | Command::SetSingleLed { .. }
+            | Command::SendControl { .. }
+            | Command::Rescan { .. }) => {
                 self.handle_write_command(c);
             }
 
@@ -902,19 +940,55 @@ impl Actor {
                 // PendingWrite are usable, and high-FPS loops must not
                 // pay a snapshot swap per frame.
                 self.freshness.insert(device, Freshness::PendingWrite);
-                // Latest-wins: a queued frame for this device is
-                // superseded by the newer one. The evicted caller's
-                // reply must still resolve — dropping the sender would
-                // leave it parked on a dead oneshot, surfacing as a
-                // bogus session shutdown. Ok is honest here: the device
-                // is about to receive an even newer state.
-                if let Some((_, evicted)) = self.led_frames.insert(device, (payload, reply)) {
-                    let _ = evicted.send(Ok(()));
-                    self.shared
-                        .stats
-                        .frames_coalesced
-                        .fetch_add(1, Ordering::Relaxed);
+                let bytes = led_frame_bytes(PacketId::UpdateLeds, device, payload);
+                self.push_out_frame(PendingFrame {
+                    bytes,
+                    reply,
+                    coalesce: Some((device, LedSlot::All)),
+                });
+            }
+
+            Command::SetZoneLeds {
+                device,
+                zone_idx,
+                color_count,
+                payload,
+                reply,
+            } => {
+                // Validation stays authoritative in the actor: the
+                // inlet only guaranteed a fresh descriptor, the cache
+                // may have moved on since. The frame size is bounded
+                // by the u16 color counter, far below the wire limit.
+                if let Err(e) =
+                    self.validate_write(device, Target::Zone(zone_idx), Some(color_count))
+                {
+                    let _ = reply.send(Err(e));
+                    return;
                 }
+                let bytes = led_frame_bytes(PacketId::UpdateZoneLeds, device, payload);
+                self.push_out_frame(PendingFrame {
+                    bytes,
+                    reply,
+                    coalesce: Some((device, LedSlot::Zone(zone_idx))),
+                });
+            }
+
+            Command::SetSingleLed {
+                device,
+                led_idx,
+                payload,
+                reply,
+            } => {
+                if let Err(e) = self.validate_write(device, Target::SingleLed(led_idx), None) {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+                let bytes = led_frame_bytes(PacketId::UpdateSingleLed, device, payload);
+                self.push_out_frame(PendingFrame {
+                    bytes,
+                    reply,
+                    coalesce: Some((device, LedSlot::Led(led_idx))),
+                });
             }
 
             Command::SendControl {
@@ -944,7 +1018,13 @@ impl Actor {
                 let mut bytes = Vec::with_capacity(16 + payload.len());
                 bytes.extend_from_slice(&header.serialize());
                 bytes.extend_from_slice(&payload);
-                self.control_queue.push_back(PendingFrame { bytes, reply });
+                // Mode/config/admin frames are never superseded: every
+                // one of them matters, so no coalescing key.
+                self.out_queue.push_back(PendingFrame {
+                    bytes,
+                    reply,
+                    coalesce: None,
+                });
                 // Remember the requested mode so the Ack can patch
                 // the cached `active_mode` (a silent server that never
                 // pushes a descriptor update would otherwise leave the
@@ -982,13 +1062,43 @@ impl Actor {
                 let header = Header::new(PacketId::RequestRescanDevices, DeviceId(0), 0);
                 let mut bytes = Vec::with_capacity(16);
                 bytes.extend_from_slice(&header.serialize());
-                self.control_queue.push_back(PendingFrame { bytes, reply });
+                self.out_queue.push_back(PendingFrame {
+                    bytes,
+                    reply,
+                    coalesce: None,
+                });
             }
 
             // The caller filters with `Command::is_write_only`; anything
             // else waits for a reply and must not land here.
             _ => unreachable!("handle_write_command got a non-write-only command"),
         }
+    }
+
+    /// Queue an outbound frame, coalescing LED frames by
+    /// (device, target): a newer frame for the same target replaces
+    /// the queued older one **in place** — latest-wins — so a slow
+    /// peer never sees a backlog of stale frames for one target, and
+    /// the caller's relative position among queued frames survives
+    /// (frames for *different* targets keep their call order).
+    ///
+    /// The evicted caller's reply must still resolve — dropping the
+    /// sender would leave it parked on a dead oneshot, surfacing as a
+    /// bogus session shutdown. `Ok` is honest here: the device is
+    /// about to receive an even newer state.
+    fn push_out_frame(&mut self, frame: PendingFrame) {
+        if let Some(key) = frame.coalesce {
+            if let Some(pos) = self.out_queue.iter().position(|f| f.coalesce == Some(key)) {
+                let evicted = std::mem::replace(&mut self.out_queue[pos], frame);
+                let _ = evicted.reply.send(Ok(()));
+                self.shared
+                    .stats
+                    .frames_coalesced
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        self.out_queue.push_back(frame);
     }
 
     /// Validate a write against the device list and the cached geometry.
@@ -1026,10 +1136,7 @@ impl Actor {
         let deadline = tokio::time::sleep(Duration::from_secs(1));
         tokio::pin!(deadline);
         loop {
-            if self.led_frames.is_empty()
-                && self.control_queue.is_empty()
-                && self.out_off >= self.out_buf.len()
-            {
+            if self.out_queue.is_empty() && self.out_off >= self.out_buf.len() {
                 break;
             }
             tokio::select! {

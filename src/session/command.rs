@@ -50,6 +50,42 @@ pub enum Command {
         reply: oneshot::Sender<Result<(), Error>>,
     },
 
+    /// `UpdateZoneLeds` frame, already serialized at the inlet. The
+    /// actor validates `zone_idx` and the color count against the
+    /// cached geometry before queueing; the frame then coalesces with
+    /// any queued frame for the same zone (latest-wins).
+    SetZoneLeds {
+        /// Target device.
+        device: DeviceId,
+        /// Zone the colors apply to (the wire field is unsigned —
+        /// negatives are rejected at serialization, but the validator
+        /// keeps the signed view for its diagnostics).
+        zone_idx: i32,
+        /// Color count, checked against the zone's LED count.
+        color_count: usize,
+        /// Serialized `UpdateZoneLeds` payload.
+        payload: Vec<u8>,
+        /// Resolves once the frame is accepted by the kernel (or was
+        /// coalesced away — then it resolves `Ok(())` immediately).
+        reply: oneshot::Sender<Result<(), Error>>,
+    },
+
+    /// `UpdateSingleLed` frame, already serialized at the inlet. The
+    /// actor validates `led_idx` against the cached LED count before
+    /// queueing; the frame then coalesces with any queued frame for the
+    /// same LED (latest-wins).
+    SetSingleLed {
+        /// Target device.
+        device: DeviceId,
+        /// LED index, checked against the device's LED count.
+        led_idx: u32,
+        /// Serialized `UpdateSingleLed` payload.
+        payload: Vec<u8>,
+        /// Resolves once the frame is accepted by the kernel (or was
+        /// coalesced away — then it resolves `Ok(())` immediately).
+        reply: oneshot::Sender<Result<(), Error>>,
+    },
+
     /// Request-and-reply: send a packet, wait for its response payload.
     Request {
         /// Packet to send.
@@ -131,7 +167,11 @@ impl Command {
     pub(super) fn is_write_only(&self) -> bool {
         matches!(
             self,
-            Command::SetLeds { .. } | Command::SendControl { .. } | Command::Rescan { .. }
+            Command::SetLeds { .. }
+                | Command::SetZoneLeds { .. }
+                | Command::SetSingleLed { .. }
+                | Command::SendControl { .. }
+                | Command::Rescan { .. }
         )
     }
 }

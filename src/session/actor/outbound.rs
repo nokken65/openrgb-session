@@ -8,7 +8,6 @@ use std::sync::atomic::Ordering;
 
 use tokio::io::AsyncWriteExt;
 
-use crate::protocol::{Header, PacketId};
 use crate::session::errors::{CloneFault, Error, SessionFault};
 
 use super::Actor;
@@ -113,34 +112,28 @@ impl Actor {
         }
     }
 
-    /// Serialize LED frames + control frames into `out_buf`.
-    /// Returns false when there is nothing pending.
+    /// Serialize queued frames into `out_buf`. Returns false when there
+    /// is nothing pending.
     pub(super) fn serialize_pending(&mut self) -> bool {
-        if self.led_frames.is_empty() && self.control_queue.is_empty() {
+        if self.out_queue.is_empty() {
             return false;
         }
         self.out_buf.clear();
         self.out_off = 0;
         self.out_replies.clear();
 
-        // Control frames first (FIFO, ordering matters for config ops).
-        while let Some(frame) = self.control_queue.pop_front() {
+        // One FIFO for every outbound frame, in call order: a later
+        // call is never overtaken by an earlier one queued after it —
+        // that ordering is what makes a full-device write issued after
+        // a zone write win their overlap. LED frames coalesce by
+        // (device, target) at push time (see `Actor::push_out_frame`),
+        // so the queue holds at most one frame per LED target.
+        //
+        // Frames are pre-serialized at the inlet, so this is a pure
+        // memcpy.
+        while let Some(frame) = self.out_queue.pop_front() {
             self.out_buf.extend_from_slice(&frame.bytes);
             self.out_replies.push(frame.reply);
-        }
-
-        // Then LED frames (latest state wins; older queued frames for the
-        // same device were already replaced at insert time).
-        //
-        // Frames are pre-serialized at the inlet
-        // (`set_leds_unchecked` → `UpdateLeds::serialize_colors`), so
-        // this is a pure memcpy — and the size bound came with it: the
-        // `u16` counter was validated there, far below `MAX_PACKET_SIZE`.
-        for (device, (payload, tx)) in self.led_frames.drain() {
-            let header = Header::new(PacketId::UpdateLeds, device, payload.len() as u32);
-            self.out_buf.extend_from_slice(&header.serialize());
-            self.out_buf.extend_from_slice(&payload);
-            self.out_replies.push(tx);
         }
 
         true

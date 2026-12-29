@@ -37,9 +37,17 @@ fn open_cmd_rx() -> (mpsc::Sender<Command>, mpsc::Receiver<Command>) {
 /// `UpdateLeds::serialize_colors`) behind a header carrying the
 /// *target* device. The old (wrong) layout was u32 1 + u32 device +
 /// u32 count + colors with a hardcoded DeviceId(0) header.
-#[test]
-fn golden_update_leds_frame() {
+// Uses the feature-gated `test-utils` mock descriptor.
+#[cfg(feature = "test-utils")]
+#[tokio::test]
+async fn golden_update_leds_frame() {
     let mut actor = test_actor();
+    actor.ids = vec![DeviceId(1)];
+    actor.cache_controller_data(
+        DeviceId(1),
+        Arc::new(ControllerData::mock_simple("KB", 2)),
+        vec![],
+    );
     let (tx, mut rx) = oneshot::channel();
     // The inlet-serialized payload for two colors (red, green).
     let payload: Vec<u8> = vec![
@@ -48,7 +56,17 @@ fn golden_update_leds_frame() {
         0xFF, 0x00, 0x00, 0x00, // red
         0x00, 0xFF, 0x00, 0x00, // green
     ];
-    actor.led_frames.insert(DeviceId(1), (payload, tx));
+    let (_cmd_tx, mut cmd_rx) = open_cmd_rx();
+    actor
+        .handle_command(
+            Command::SetLeds {
+                device: DeviceId(1),
+                payload,
+                reply: tx,
+            },
+            &mut cmd_rx,
+        )
+        .await;
 
     assert!(actor.serialize_pending());
 
@@ -231,7 +249,7 @@ async fn partial_frame_survives_command_handling() {
         )
         .await;
     assert!(matches!(outcome, LoopOutcome::Continue));
-    assert_eq!(actor.control_queue.len(), 1);
+    assert_eq!(actor.out_queue.len(), 1);
 
     // Resume: the rest arrives; the frame must reassemble intact.
     peer.write_all(&frame[split..]).await.unwrap();
@@ -239,7 +257,7 @@ async fn partial_frame_survives_command_handling() {
     assert_eq!(h.packet_id, PacketId::Ack);
     assert_eq!(body, payload);
     // ...and the command state was not clobbered by the read.
-    assert_eq!(actor.control_queue.len(), 1);
+    assert_eq!(actor.out_queue.len(), 1);
 }
 
 /// Regression: a session fault clears the socket halves *and they
@@ -262,19 +280,22 @@ async fn fault_clears_socket_and_fails_waiters() {
     let (ltx, mut lrx) = oneshot::channel();
     // Minimal valid UpdateLeds payload (0 colors) — content is
     // irrelevant, the fault must fail the reply anyway.
-    actor
-        .led_frames
-        .insert(DeviceId(1), (vec![6, 0, 0, 0, 0, 0], ltx));
+    actor.out_queue.push_back(PendingFrame {
+        bytes: led_frame_bytes(PacketId::UpdateLeds, DeviceId(1), vec![6, 0, 0, 0, 0, 0]),
+        reply: ltx,
+        coalesce: Some((DeviceId(1), LedSlot::All)),
+    });
     let (ctx, mut crx) = oneshot::channel();
-    actor.control_queue.push_back(PendingFrame {
+    actor.out_queue.push_back(PendingFrame {
         bytes: vec![0; 16],
         reply: ctx,
+        coalesce: None,
     });
 
     actor.on_fault(Error::Session(SessionFault::Eof));
 
     assert!(actor.read.is_none() && actor.write.is_none());
-    assert!(actor.led_frames.is_empty() && actor.control_queue.is_empty());
+    assert!(actor.out_queue.is_empty());
     match crx.try_recv() {
         Ok(Err(Error::Session(SessionFault::Eof))) => {}
         other => panic!("control reply must get the fault, got {other:?}"),
@@ -328,6 +349,7 @@ async fn first_connect_failure_kills_actor() {
 #[cfg(feature = "test-utils")]
 mod mock {
     use super::*;
+    use crate::protocol::packets::ZoneData;
     use crate::protocol::ControllerList;
     use crate::session::Client;
     use crate::test_utils::MockServer;
@@ -701,7 +723,10 @@ mod mock {
             matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
             "accepted write resolves the reply after the flush"
         );
-        assert!(actor.led_frames.contains_key(&DeviceId(1)));
+        assert!(actor
+            .out_queue
+            .iter()
+            .any(|f| f.coalesce == Some((DeviceId(1), LedSlot::All))));
         assert_eq!(actor.freshness[&DeviceId(1)], Freshness::PendingWrite);
     }
 
@@ -810,9 +835,10 @@ mod mock {
         actor.read = Some(read);
         actor.write = Some(write);
         let (tx, mut rx) = oneshot::channel();
-        actor.control_queue.push_back(PendingFrame {
+        actor.out_queue.push_back(PendingFrame {
             bytes: vec![0u8; 256 * 1024], // far beyond the send buffer
             reply: tx,
+            coalesce: None,
         });
 
         // The drain surfaces the *real* fault to its caller, not a
@@ -1044,7 +1070,357 @@ mod mock {
         );
         // The newer frame is the one queued; its reply still waits
         // for the drain.
-        assert!(actor.led_frames.contains_key(&DeviceId(1)));
+        assert!(actor
+            .out_queue
+            .iter()
+            .any(|f| f.coalesce == Some((DeviceId(1), LedSlot::All))));
+        assert!(matches!(
+            rx2.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+
+    /// A mock with two zones (1 + 3 of 4 LEDs): `mock_simple` only ever
+    /// builds a single-zone controller, and the zone-ordering test
+    /// needs a second, distinct zone index.
+    fn mock_two_zones() -> ControllerData {
+        let mut data = ControllerData::mock_simple("KB", 4);
+        let template = data.zones.remove(0);
+        data.zones = vec![1u32, 3]
+            .into_iter()
+            .map(|count| ZoneData {
+                leds_min: count,
+                leds_max: count,
+                leds_count: count,
+                ..template.clone()
+            })
+            .collect();
+        data
+    }
+
+    /// `UpdateZoneLeds` payload: u32 data_size, u32 zone_idx, u16
+    /// num_colors, colors (4 bytes each). The actor does not parse it —
+    /// validation runs on the command's `zone_idx`/`color_count` fields —
+    /// but the bytes stay realistic for byte-level assertions.
+    fn zone_payload(zone: u32, colors: &[u8]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(10 + colors.len());
+        v.extend_from_slice(&((10 + colors.len()) as u32).to_le_bytes());
+        v.extend_from_slice(&zone.to_le_bytes());
+        v.extend_from_slice(&((colors.len() / 4) as u16).to_le_bytes());
+        v.extend_from_slice(colors);
+        v
+    }
+
+    /// Zone writes coalesce *per zone*: a second frame for the same
+    /// zone replaces the queued one in place (the evicted caller
+    /// resolves `Ok`), while an out-of-range zone is refused by the
+    /// actor's validation backstop and never reaches the queue.
+    #[tokio::test]
+    async fn zone_writes_coalesce_per_zone() {
+        let mut actor = test_actor();
+        actor.ids = vec![DeviceId(1)];
+        actor.cache_controller_data(
+            DeviceId(1),
+            Arc::new(ControllerData::mock_simple("KB", 2)),
+            vec![],
+        );
+        let (_cmd_tx, mut cmd_rx) = open_cmd_rx();
+        let colors = [0x01u8, 0x02, 0x03, 0x00, 0x04, 0x05, 0x06, 0x00];
+
+        let (tx1, mut rx1) = oneshot::channel();
+        actor
+            .handle_command(
+                Command::SetZoneLeds {
+                    device: DeviceId(1),
+                    zone_idx: 0,
+                    color_count: 2,
+                    payload: zone_payload(0, &colors),
+                    reply: tx1,
+                },
+                &mut cmd_rx,
+            )
+            .await;
+        // Same zone again before any drain: the first frame is
+        // superseded in place (latest-wins).
+        let (tx2, mut rx2) = oneshot::channel();
+        let newer = zone_payload(0, &[0x0A, 0x0B, 0x0C, 0x00, 0x0D, 0x0E, 0x0F, 0x00]);
+        actor
+            .handle_command(
+                Command::SetZoneLeds {
+                    device: DeviceId(1),
+                    zone_idx: 0,
+                    color_count: 2,
+                    payload: newer.clone(),
+                    reply: tx2,
+                },
+                &mut cmd_rx,
+            )
+            .await;
+
+        assert!(
+            matches!(rx1.try_recv(), Ok(Ok(()))),
+            "the evicted zone caller must resolve"
+        );
+        assert_eq!(
+            actor.shared.stats.frames_coalesced.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(actor.out_queue.len(), 1, "same-zone frames coalesce");
+        // The queued frame carries the *newer* payload.
+        assert!(actor.out_queue[0]
+            .bytes
+            .windows(newer.len())
+            .any(|w| w == &newer[..]));
+        assert!(matches!(
+            rx2.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        // The actor re-validates: a zone the device does not have is
+        // refused and leaves the queue untouched.
+        let (tx3, mut rx3) = oneshot::channel();
+        actor
+            .handle_command(
+                Command::SetZoneLeds {
+                    device: DeviceId(1),
+                    zone_idx: 99,
+                    color_count: 2,
+                    payload: zone_payload(99, &colors),
+                    reply: tx3,
+                },
+                &mut cmd_rx,
+            )
+            .await;
+        assert!(matches!(
+            rx3.try_recv(),
+            Ok(Err(Error::Validation(ValidationError::ZoneIndex {
+                idx: 99,
+                count: 1
+            })))
+        ));
+        assert_eq!(actor.out_queue.len(), 1);
+        assert_eq!(
+            actor.shared.stats.frames_coalesced.load(Ordering::Relaxed),
+            1
+        );
+    }
+
+    /// Frames for *different* targets keep their call order: zone,
+    /// full-device, and second-zone writes queue side by side, and a
+    /// late same-zone rewrite replaces its frame **in place** — its
+    /// position among the other frames survives (a full-device write
+    /// issued after a zone write must still win their overlap).
+    #[tokio::test]
+    async fn led_frames_keep_call_order_across_targets() {
+        let mut actor = test_actor();
+        actor.ids = vec![DeviceId(1)];
+        actor.cache_controller_data(DeviceId(1), Arc::new(mock_two_zones()), vec![]);
+        let (_cmd_tx, mut cmd_rx) = open_cmd_rx();
+
+        // Zone 0 (1 LED), then the whole device (4 LEDs), then zone 1.
+        let (tx0, _rx0) = oneshot::channel();
+        actor
+            .handle_command(
+                Command::SetZoneLeds {
+                    device: DeviceId(1),
+                    zone_idx: 0,
+                    color_count: 1,
+                    payload: zone_payload(0, &[0x01, 0x02, 0x03, 0x00]),
+                    reply: tx0,
+                },
+                &mut cmd_rx,
+            )
+            .await;
+        // Full-device write: u32 data_size, u16 count, 4 colors.
+        let mut all_payload = vec![0x16, 0x00, 0x00, 0x00, 0x04, 0x00];
+        for i in 0..4u32 {
+            all_payload.extend_from_slice(&[i as u8, 0x80, 0xFF, 0x00]);
+        }
+        let (txall, _rxall) = oneshot::channel();
+        actor
+            .handle_command(
+                Command::SetLeds {
+                    device: DeviceId(1),
+                    payload: all_payload,
+                    reply: txall,
+                },
+                &mut cmd_rx,
+            )
+            .await;
+        let (tx1, _rx1) = oneshot::channel();
+        actor
+            .handle_command(
+                Command::SetZoneLeds {
+                    device: DeviceId(1),
+                    zone_idx: 1,
+                    color_count: 3,
+                    payload: zone_payload(
+                        1,
+                        &[
+                            0x01, 0x02, 0x03, 0x00, 0x04, 0x05, 0x06, 0x00, 0x07, 0x08, 0x09, 0x00,
+                        ],
+                    ),
+                    reply: tx1,
+                },
+                &mut cmd_rx,
+            )
+            .await;
+        assert_eq!(
+            actor
+                .out_queue
+                .iter()
+                .map(|f| f.coalesce)
+                .collect::<Vec<_>>(),
+            vec![
+                Some((DeviceId(1), LedSlot::Zone(0))),
+                Some((DeviceId(1), LedSlot::All)),
+                Some((DeviceId(1), LedSlot::Zone(1))),
+            ]
+        );
+
+        // A late rewrite of zone 0 replaces its frame *in place* —
+        // position 0, ahead of the full-device frame.
+        let (tx0b, _rx0b) = oneshot::channel();
+        let newer = zone_payload(0, &[0xAA, 0xBB, 0xCC, 0x00]);
+        actor
+            .handle_command(
+                Command::SetZoneLeds {
+                    device: DeviceId(1),
+                    zone_idx: 0,
+                    color_count: 1,
+                    payload: newer.clone(),
+                    reply: tx0b,
+                },
+                &mut cmd_rx,
+            )
+            .await;
+        assert_eq!(
+            actor
+                .out_queue
+                .iter()
+                .map(|f| f.coalesce)
+                .collect::<Vec<_>>(),
+            vec![
+                Some((DeviceId(1), LedSlot::Zone(0))),
+                Some((DeviceId(1), LedSlot::All)),
+                Some((DeviceId(1), LedSlot::Zone(1))),
+            ],
+            "the replacement must keep the original position"
+        );
+        assert_eq!(
+            actor.shared.stats.frames_coalesced.load(Ordering::Relaxed),
+            1
+        );
+
+        // The drain preserves the queue order on the wire.
+        assert!(actor.serialize_pending());
+        assert_eq!(actor.out_queue.len(), 0);
+        let packet_at =
+            |off: usize| u32::from_le_bytes(actor.out_buf[off + 8..off + 12].try_into().unwrap());
+        assert_eq!(packet_at(0), 1051); // UpdateZoneLeds (the newer zone-0 payload)
+        assert!(actor.out_buf[16..].starts_with(&newer[..]));
+        assert_eq!(packet_at(30), 1050); // UpdateLeds
+        assert_eq!(packet_at(68), 1051); // UpdateZoneLeds (zone 1)
+    }
+
+    /// Single-LED frames coalesce per LED index; the actor's
+    /// validation backstop refuses an out-of-range index without
+    /// touching the queue.
+    #[tokio::test]
+    async fn single_led_frames_coalesce_per_led() {
+        let mut actor = test_actor();
+        actor.ids = vec![DeviceId(1)];
+        actor.cache_controller_data(
+            DeviceId(1),
+            Arc::new(ControllerData::mock_simple("KB", 2)),
+            vec![],
+        );
+        let (_cmd_tx, mut cmd_rx) = open_cmd_rx();
+
+        let led_payload = |idx: u32, color: u32| -> Vec<u8> {
+            let mut v = Vec::with_capacity(8);
+            v.extend_from_slice(&idx.to_le_bytes());
+            v.extend_from_slice(&color.to_le_bytes());
+            v
+        };
+
+        let (tx1, mut rx1) = oneshot::channel();
+        actor
+            .handle_command(
+                Command::SetSingleLed {
+                    device: DeviceId(1),
+                    led_idx: 0,
+                    payload: led_payload(0, 0x00FF0000),
+                    reply: tx1,
+                },
+                &mut cmd_rx,
+            )
+            .await;
+        // Same LED again: superseded in place.
+        let (tx2, mut rx2) = oneshot::channel();
+        actor
+            .handle_command(
+                Command::SetSingleLed {
+                    device: DeviceId(1),
+                    led_idx: 0,
+                    payload: led_payload(0, 0x0000FF00),
+                    reply: tx2,
+                },
+                &mut cmd_rx,
+            )
+            .await;
+        assert!(matches!(rx1.try_recv(), Ok(Ok(()))));
+        assert_eq!(
+            actor.shared.stats.frames_coalesced.load(Ordering::Relaxed),
+            1
+        );
+        // A different LED is a different target: both frames stay.
+        let (tx3, _rx3) = oneshot::channel();
+        actor
+            .handle_command(
+                Command::SetSingleLed {
+                    device: DeviceId(1),
+                    led_idx: 1,
+                    payload: led_payload(1, 0x000000FF),
+                    reply: tx3,
+                },
+                &mut cmd_rx,
+            )
+            .await;
+        assert_eq!(actor.out_queue.len(), 2);
+        assert_eq!(
+            actor
+                .out_queue
+                .iter()
+                .map(|f| f.coalesce)
+                .collect::<Vec<_>>(),
+            vec![
+                Some((DeviceId(1), LedSlot::Led(0))),
+                Some((DeviceId(1), LedSlot::Led(1))),
+            ]
+        );
+
+        // Out-of-range index: refused, queue untouched.
+        let (tx4, mut rx4) = oneshot::channel();
+        actor
+            .handle_command(
+                Command::SetSingleLed {
+                    device: DeviceId(1),
+                    led_idx: 7,
+                    payload: led_payload(7, 0),
+                    reply: tx4,
+                },
+                &mut cmd_rx,
+            )
+            .await;
+        assert!(matches!(
+            rx4.try_recv(),
+            Ok(Err(Error::Validation(ValidationError::LedIndex {
+                idx: 7,
+                count: 2
+            })))
+        ));
+        assert_eq!(actor.out_queue.len(), 2);
         assert!(matches!(
             rx2.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)

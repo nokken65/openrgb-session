@@ -392,8 +392,11 @@ impl Actor {
         bytes.extend_from_slice(&Header::new(packet, device, size).serialize());
         bytes.extend_from_slice(payload);
         let (tx, rx) = oneshot::channel();
-        self.control_queue
-            .push_back(PendingFrame { bytes, reply: tx });
+        self.out_queue.push_back(PendingFrame {
+            bytes,
+            reply: tx,
+            coalesce: None,
+        });
         Ok(rx)
     }
 
@@ -583,9 +586,10 @@ impl Actor {
     async fn route_and_flush(&mut self, header: Header, body: Vec<u8>) -> Result<(), Error> {
         if let Some(ack) = self.handle_frame(header, body) {
             let (tx, _rx) = oneshot::channel();
-            self.control_queue.push_back(PendingFrame {
+            self.out_queue.push_back(PendingFrame {
                 bytes: ack,
                 reply: tx,
+                coalesce: None,
             });
             self.drain_outbound().await?;
         }

@@ -132,7 +132,10 @@ that sends commands via mpsc and receives replies via oneshot.
   fault (`SessionFault::WriteTimeout`): the kernel may have taken part of
   the frame, so "not delivered" cannot be claimed — the actor reconnects
   instead of silently retrying (which could duplicate FLASH ops).
-  High-FPS loops can queue frames with latest-wins coalescing per device.
+  High-FPS loops can queue frames with latest-wins coalescing per
+  (device, LED target) — a newer frame for the same LEDs replaces the
+  queued older one, while frames for different targets keep their call
+  order.
 - **Keepalive on idle sessions.** Fresh connections enable TCP keepalive
   (OS default probe timings), so a dead peer on an otherwise idle session
   is eventually noticed even without traffic; auto-reconnect then takes

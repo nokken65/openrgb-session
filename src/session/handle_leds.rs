@@ -6,10 +6,9 @@
 //! and `set_leds.colors.len()` are now checked, not trusted.
 
 use crate::protocol::packets::{UpdateLeds, UpdateSingleLed, UpdateZoneLeds};
-use crate::protocol::{ByteWriter, Color, DeviceId, PacketId};
+use crate::protocol::{ByteWriter, Color, DeviceId};
 use crate::session::errors::Error;
 use crate::session::handle::{actor_gone, Client};
-use crate::session::validation::Target;
 
 impl Client {
     /// Update all LED colors on one controller (fire-and-forget).
@@ -78,7 +77,16 @@ impl Client {
     /// many zones and you're only touching a few.
     ///
     /// `zone_idx` is signed for consistency with the other zone-addressed
-    /// methods; a negative index is rejected by the validator.
+    /// methods; a negative index is rejected at serialization — the wire
+    /// field is unsigned.
+    ///
+    /// **Fire-and-forget**, like [`set_leds`](Self::set_leds): waiting
+    /// for server ACKs would add a full round-trip per frame.
+    /// Consecutive calls for the same zone coalesce (latest-wins) — a
+    /// slow server never sees a backlog of stale frames for one zone.
+    /// A full-device write and a zone write for the same device keep
+    /// their call order, so whichever was issued last wins the
+    /// overlapping LEDs.
     pub async fn set_zone_leds(
         &self,
         device: DeviceId,
@@ -89,13 +97,16 @@ impl Client {
         let mut w = ByteWriter::new();
         UpdateZoneLeds::serialize(zone_idx, colors, &mut w).map_err(Error::Protocol)?;
         let payload = w.into_bytes();
-        self.send_control(
-            PacketId::UpdateZoneLeds,
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.send_cmd_pub(crate::session::command::Command::SetZoneLeds {
             device,
+            zone_idx,
+            color_count: colors.len(),
             payload,
-            Some((Target::Zone(zone_idx), Some(colors.len()))),
-        )
-        .await
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(actor_gone)?
     }
 
     /// Update a single LED by its index in the controller's LED array.
@@ -103,6 +114,9 @@ impl Client {
     /// Smallest LED packet (16-byte header + 8-byte payload), but the
     /// server processes it one at a time — for many LEDs, prefer
     /// [`set_leds`](Self::set_leds).
+    ///
+    /// **Fire-and-forget**, like [`set_leds`](Self::set_leds):
+    /// consecutive calls for the same LED coalesce (latest-wins).
     ///
     /// # Validation
     ///
@@ -129,13 +143,15 @@ impl Client {
         let mut w = ByteWriter::new();
         UpdateSingleLed::serialize(led_idx, color, &mut w);
         let payload = w.into_bytes();
-        self.send_control(
-            PacketId::UpdateSingleLed,
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.send_cmd_pub(crate::session::command::Command::SetSingleLed {
             device,
+            led_idx,
             payload,
-            Some((Target::SingleLed(led_idx), None)),
-        )
-        .await
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(actor_gone)?
     }
 
     /// Set every LED on a controller to the same color.
@@ -143,6 +159,10 @@ impl Client {
     /// Uses the cached layout to determine the LED count; fetches the
     /// descriptor first when it is missing or stale — a packet sized against
     /// a stale layout would silently write the wrong number of colors.
+    ///
+    /// **Fire-and-forget**, like [`set_leds`](Self::set_leds): coalesces
+    /// with other full-device writes for the same device
+    /// (latest-wins).
     pub async fn set_all_leds(&self, device: DeviceId, color: Color) -> Result<(), Error> {
         let desc = self.ensure_descriptor(device).await?;
         let count = desc.leds.len();
@@ -156,12 +176,13 @@ impl Client {
         let mut w = ByteWriter::new();
         UpdateLeds::serialize_repeated(color, count, &mut w).map_err(Error::Protocol)?;
         let payload = w.into_bytes();
-        self.send_control(
-            PacketId::UpdateLeds,
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.send_cmd_pub(crate::session::command::Command::SetLeds {
             device,
             payload,
-            Some((Target::AllLeds, Some(count))),
-        )
-        .await
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(actor_gone)?
     }
 }
