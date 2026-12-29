@@ -25,7 +25,10 @@ Async Rust client for the [OpenRGB SDK](https://openrgb.org/), **protocol v6 onl
 
 - **OpenRGB >= 1.1** (protocol v6). Older servers are rejected at connect
   with `ProtocolError::UnsupportedProtocolVersion`.
-- **Rust >= 1.81** (pinned by `thiserror` 2).
+- **Rust >= 1.81** (pinned by `thiserror` 2). The committed lockfile
+  pins tokio 1.53.5 — tokio 1.54+ requires Rust 1.85, so if a fresh
+  `cargo update` breaks a build on an older toolchain, pin it back:
+  `cargo update -p tokio --precise 1.53.5`.
 
 ## Quick start
 

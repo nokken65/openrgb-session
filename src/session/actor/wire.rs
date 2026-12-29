@@ -521,12 +521,14 @@ impl Actor {
                     // Ack: the data is the answer — resolve with it.
                     match data.take() {
                         Some(body) => return Ok(body),
-                        // Unreachable in practice: the timer is only
-                        // armed once data has arrived, and a request
-                        // that never receives data is cut by the
-                        // request deadline long before the disarmed
-                        // value. Re-arm instead of spinning on a
-                        // fired timer.
+                        // Fires unarmed only when `request_timeout`
+                        // exceeds the 24 h disarmed value: the timer
+                        // is armed when data arrives, and a request
+                        // that never receives data is otherwise cut
+                        // by its own deadline first. No data means no
+                        // answer to resolve with — re-arm instead of
+                        // spinning on a fired timer; the request
+                        // deadline still ends the wait.
                         None => envelope
                             .as_mut()
                             .reset(tokio::time::Instant::now() + ENVELOPE_DISARMED),
