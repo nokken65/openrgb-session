@@ -27,6 +27,35 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # Design notes (audit v3 §1.3 — considered, rejected)
+//!
+//! The audit proposed replacing string fingerprints with a deterministic
+//! hash (SHA-256/SipHash) over all fields, plus a `bus_type` component.
+//! Both were rejected deliberately:
+//!
+//! - **Hashing loses the human-readable diff.** `resync()` returns
+//!   `DeviceChanges` keyed by fingerprint — the readable form is what
+//!   makes change reports, logs and user configs debuggable ("which
+//!   device changed?" should not require a lookup table). Collision
+//!   *risk* from concatenation is already handled explicitly, not
+//!   silently: identical fingerprints surface as
+//!   [`LookupError::Ambiguous`](crate::session::LookupError::Ambiguous),
+//!   and `resync` keeps both ids and warns on ambiguity. A hash would
+//!   make collisions *less* likely but equally impossible to detect or
+//!   explain — trading a handled failure mode for an opaque one.
+//! - **`bus_type` / MAC do not exist in protocol v6.**
+//!   `ControllerData` carries `device_type`, `name`, `vendor`,
+//!   `description`, `version`, `serial`, `location`, modes/zones/leds/
+//!   colors, flags and configuration — no bus type, no MAC address.
+//!   The `location` string is the server's own bus/port description and
+//!   is already part of the fallback chain; adding a field the wire does
+//!   not carry is impossible without inventing data.
+//! - The port-instability concern (same device, different `location`
+//!   after replug) is real but orthogonal: `serial` remains the first
+//!   and most stable component, and the fallback order
+//!   (serial → location → type) is deterministic and documented on
+//!   [`ControllerData::fingerprint`](crate::ControllerData::fingerprint).
 
 use crate::protocol::{ControllerData, DeviceId};
 

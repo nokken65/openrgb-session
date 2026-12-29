@@ -4,6 +4,29 @@
 //! changes, LED/mode signals from other clients, ACKs, detection progress,
 //! profile and log notifications.
 //!
+//! # Consistency contract (audit v3 §1.4)
+//!
+//! **The [`Snapshot`](crate::Snapshot) is the source of truth; the event
+//! stream is a best-effort notification layer.** The actor applies every
+//! event's *semantics* to the snapshot before broadcasting it, so a
+//! dropped or lagged notification never means a missed state change —
+//! only a missed heads-up.
+//!
+//! Consequences for consumers:
+//!
+//! - Event-driven reactions must be **idempotent** and must **reconcile
+//!   against the snapshot** (pull), not trust that every event was
+//!   delivered (push). E.g. "on `DeviceListUpdated`, refresh and re-read
+//!   the snapshot" — not "assume the event I missed never happened".
+//! - After an [`Event::Lagged`] marker (or a raw
+//!   `RecvError::Lagged`), treat your event view as incomplete: call
+//!   [`refresh_device_ids`](crate::session::Client::refresh_device_ids) /
+//!   [`resync`](crate::session::Client::resync) or re-read
+//!   [`Client::snapshot`](crate::session::Client::snapshot) before acting.
+//! - The broadcast channel is unsuitable for carrying *critical commands*
+//!   (it can drop); it is exactly right for wake-up triggers whose
+//!   authoritative state lives in the snapshot.
+//!
 //! # Example
 //!
 //! ```no_run
@@ -218,6 +241,12 @@ pub enum Event {
     /// [`refresh_device_ids`] or re-fetch controller data). Callers
     /// reading the raw [`Client::subscribe`](crate::session::Client::subscribe)
     /// channel get tokio's `RecvError::Lagged` instead.
+    ///
+    /// Per the module's consistency contract (audit v3 §1.4), the
+    /// snapshot remains the source of truth: after a lag, reconcile
+    /// against [`Client::snapshot`](crate::session::Client::snapshot)
+    /// (or resync) rather than assuming the dropped events were
+    /// inconsequential.
     ///
     /// [`refresh_device_ids`]: crate::session::Client::refresh_device_ids
     Lagged {

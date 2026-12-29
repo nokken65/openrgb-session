@@ -16,14 +16,30 @@
 //! mid-frame loses no socket bytes.
 //!
 //! Requests are handled *inline* inside command processing (the actor is
-//! the only writer, so there is no re-entrancy: while a request awaits its
-//! reply, no other command runs — this is the single-in-flight design that
-//! makes the v6 (packet_id, device_id) reply matching unambiguous).
+//! the only writer, so there is no re-entrancy: while a command runs, no
+//! other command starts). Commands are therefore serialized — but *within*
+//! a command, descriptor fetches pipeline (audit v3 §1.1):
+//! [`Actor::fetch_controller_data_batch`] puts every request on the wire
+//! before awaiting the first reply. Reply matching stays unambiguous
+//! because each in-flight request within a batch is unique by
+//! (packet_id, device_id) — the same key the server echoes in its reply
+//! header.
 //!
-//! There is exactly one in-flight request at a time, so the reply-matching
-//! ambiguity between *concurrent* requests cannot arise. A request timeout
-//! is a [`SessionFault`] — the session is dropped and re-established; no
-//! tombstones, no TTL, no `reset_tombstones`.
+//! A request timeout (an *idle* deadline for batches, reset per received
+//! frame) is a [`SessionFault`] — the session is dropped and
+//! re-established; no tombstones, no TTL, no `reset_tombstones`.
+//!
+//! # Design notes (considered, deferred)
+//!
+//! Audit v3 §1.2 proposed decomposing the actor into `Connection` /
+//! `DeviceCache` / `OutboundQueue` components. Deferred deliberately:
+//! the production code is ~1600 lines (the rest of the file is tests),
+//! isolated unit tests without a mock server already exist
+//! (`test_actor()` + golden-wire tests), and the single-owner design is
+//! what makes the COW snapshot, the write deadlines and the fault
+//! semantics provably simple — splitting it across components would
+//! reintroduce shared-state reasoning for no measurable gain at this
+//! size. Revisit if the module outgrows ~2500 production lines.
 //!
 //! # Write model
 //!

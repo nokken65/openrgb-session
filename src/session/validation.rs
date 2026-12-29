@@ -6,6 +6,27 @@
 //! This closes the gap where `Command` batches could bypass validation that
 //! single-method calls performed.
 //!
+//! # Design notes (audit v3 §4.1 — already the current design)
+//!
+//! The audit proposed duplicating snapshot-only validation on the handle
+//! side (fast-fail *before* the command round trip), keeping the actor
+//! check as a race backstop. That is exactly the shape the code already
+//! has, e.g. [`set_leds`](crate::session::Client::set_leds):
+//!
+//! - **Handle side (advisory, cheap):** structural checks against the
+//!   snapshot the handle already holds — LED count, color count — so an
+//!   obviously wrong call fails without a command round trip.
+//! - **Actor side (authoritative):** the same rules re-checked inside
+//!   the actor against the cache *at command time*, because the snapshot
+//!   the handle read may be superseded by the time the command arrives
+//!   (a push, another client, a resync). A handle-side check alone could
+//!   both false-reject (stale-but-will-be-valid) and false-accept
+//!   (valid-then-invalidated), so it never replaces the actor check.
+//!
+//! The cost of the authoritative check is negligible (an mpsc round trip
+//! is microseconds; the wire I/O that follows dominates), and keeping
+//! the rules in one place prevents handle/actor drift.
+//!
 //! # Target enum
 //!
 //! Each write operation specifies a `Target` describing what it's modifying.

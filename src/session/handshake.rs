@@ -108,7 +108,8 @@ pub(crate) async fn write_frame(
 /// Send a request frame and read the matching reply frame.
 ///
 /// Handshake-only: the actor's steady-state request path lives in the
-/// actor loop itself (single in-flight slot). Frames that are *not* the
+/// actor loop itself (serialized commands, pipelined descriptor batches —
+/// see the actor module docs). Frames that are *not* the
 /// expected reply (server pushes during negotiation) are collected into
 /// `skipped` — the actor replays them through `handle_frame` after the
 /// handshake so nothing is lost (audit A5).

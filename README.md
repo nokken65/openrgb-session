@@ -141,15 +141,24 @@ that sends commands via mpsc and receives replies via oneshot.
   is eventually noticed even without traffic; auto-reconnect then takes
   over. Client capability flags (including the local-client request) are
   configurable via `SessionConfig::client_flags`.
-- **One in-flight request at a time.** The actor serializes requests, so
-  concurrent requests cannot interleave. A request timeout invalidates the
-  session (`SessionFault::RequestTimeout`) and triggers auto-reconnect.
-- **Events are best-effort notifications.** Server-initiated packets
-  (`DeviceListUpdated`, `SignalUpdate`, `Ack`, profile notifications, log
-  entries, detection progress) are applied to the snapshot *inside the actor*
-  before broadcasting. A missed notification never means a missed state
-  change — only a missed heads-up. Subscribe with `client.subscribe()` or
-  wait with `client.next_event()`.
+- **Serialized commands, pipelined batches.** The actor processes one
+  *command* at a time, so no two commands interleave their state changes.
+  Within a command, descriptor fetches pipeline (audit v3 §1.1): every
+  request goes on the wire before the first reply is awaited, and replies
+  are matched by the (packet_id, device_id) header pair — a `resync()` of
+  N devices costs ~2×RTT instead of N+1 sequential round trips. A request
+  timeout (an idle deadline for batches) invalidates the session
+  (`SessionFault::RequestTimeout`) and triggers auto-reconnect.
+- **Events are best-effort notifications; the snapshot is the source of
+  truth.** Server-initiated packets (`DeviceListUpdated`, `SignalUpdate`,
+  `Ack`, profile notifications, log entries, detection progress) are
+  applied to the snapshot *inside the actor* before broadcasting. A missed
+  notification never means a missed state change — only a missed heads-up.
+  Event-driven reactions must therefore be **idempotent and reconcile
+  against the snapshot** (pull), never trust that every event was
+  delivered (push); after `Event::Lagged`, resync or re-read the snapshot
+  before acting. Subscribe with `client.subscribe()` or wait with
+  `client.next_event()`.
 - **Fingerprints.** `DeviceId` is a per-session handle that can change after
   `rescan_devices`. Use `ControllerData::fingerprint()` (derived from
   serial/location/name) as a stable key across rescans. `resync()` atomically
