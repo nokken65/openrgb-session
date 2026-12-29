@@ -46,12 +46,26 @@ pub struct SessionConfig {
     pub handshake_timeout: Duration,
     /// Per-request reply deadline.
     pub request_timeout: Duration,
+    /// Total (non-resettable) budget for one pipelined descriptor
+    /// batch fetch inside the actor. [`request_timeout`](Self::request_timeout)
+    /// is an *idle* deadline reset by every received frame — including
+    /// unrelated pushes — so a server that pushes often enough would
+    /// otherwise keep a stalled batch alive forever. This budget
+    /// bounds the whole batch regardless of traffic. Expiry is a
+    /// session fault, like a request timeout.
+    pub batch_timeout: Duration,
     /// Per-drain write deadline. Expiry is a *session fault*
     /// ([`SessionFault::WriteTimeout`](crate::session::SessionFault::WriteTimeout)):
     /// the kernel may have taken part of the frame, so "not delivered"
     /// cannot be claimed and silently retrying would duplicate side
     /// effects.
     pub write_timeout: Duration,
+    /// Total budget for one outbound drain pass: every
+    /// single write is bounded by [`write_timeout`](Self::write_timeout),
+    /// but a peer that accepts bytes dribblingly (a little every few
+    /// seconds) would otherwise stretch the drain — and with it the
+    /// actor loop — indefinitely. Expiry is a session fault.
+    pub drain_timeout: Duration,
     /// Broadcast capacity for event notifications.
     pub event_capacity: usize,
     /// Command-channel capacity. The channel is bounded: a
@@ -72,7 +86,9 @@ impl Default for SessionConfig {
             connect_timeout: Duration::from_secs(5),
             handshake_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(5),
+            batch_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(5),
+            drain_timeout: Duration::from_secs(30),
             event_capacity: DEFAULT_EVENT_CAPACITY,
             command_capacity: DEFAULT_COMMAND_CAPACITY,
             auto_reconnect: true,

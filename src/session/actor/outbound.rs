@@ -17,18 +17,34 @@ impl Actor {
     /// Serialize queued frames into `out_buf` and write with a deadline.
     ///
     /// # Write deadlines
-    /// A fired deadline is a *session fault*
+    /// Every single write is bounded by `write_timeout`, and the whole
+    /// drain pass by the total `drain_timeout` budget — a peer that
+    /// accepts bytes dribblingly (a little every few seconds) would
+    /// otherwise stretch the pass, and with it the actor loop,
+    /// indefinitely. A fired deadline is a *session fault*
     /// ([`SessionFault::WriteTimeout`](crate::session::SessionFault::WriteTimeout)):
     /// the kernel may have accepted part of the frame, so the bytes cannot
     /// be un-sent and silently retrying them would duplicate side effects
     /// (FLASH ops). The fault fails every queued reply and the actor
     /// reconnects.
     pub(super) async fn drain_outbound(&mut self) {
+        let started = std::time::Instant::now();
         loop {
             // Serialize pending work into out_buf when exhausted.
             if self.out_off >= self.out_buf.len() && !self.serialize_pending() {
                 return; // nothing to send
             }
+
+            let spent = started.elapsed();
+            if spent >= self.cfg.drain_timeout {
+                // Same reasoning as a fired per-write deadline: partial
+                // delivery cannot be ruled out, so the session faults.
+                self.on_fault(Error::Session(SessionFault::WriteTimeout(
+                    self.cfg.drain_timeout,
+                )));
+                return;
+            }
+            let write_budget = self.cfg.write_timeout.min(self.cfg.drain_timeout - spent);
 
             let write = match self.write.as_mut() {
                 Some(w) => w,
@@ -39,7 +55,7 @@ impl Actor {
             };
 
             let remaining = &self.out_buf[self.out_off..];
-            let result = tokio::time::timeout(self.cfg.write_timeout, write.write(remaining)).await;
+            let result = tokio::time::timeout(write_budget, write.write(remaining)).await;
 
             match result {
                 Ok(Ok(0)) => {

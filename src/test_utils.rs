@@ -219,6 +219,9 @@ struct MockStateInner {
     /// Devices whose descriptor fetches are rejected until released
     /// (see [`MockState::withhold_descriptor`]).
     withhold_descriptors: Vec<DeviceId>,
+    /// Devices whose `RequestControllerData` gets *no answer at all*
+    /// until released (see [`MockState::stall_descriptor`]).
+    stalled_descriptors: Vec<DeviceId>,
     protocol_version: u32,
     server_flags: u32,
     /// Capability flags the last connecting client sent in
@@ -234,6 +237,7 @@ impl MockState {
             inner: Mutex::new(MockStateInner {
                 devices: Vec::new(),
                 withhold_descriptors: Vec::new(),
+                stalled_descriptors: Vec::new(),
                 protocol_version: 6,
                 server_flags: server_flag::SUPPORTS_RGBCONTROLLER
                     | server_flag::SUPPORTS_PROFILEMANAGER
@@ -279,6 +283,25 @@ impl MockState {
             .lock()
             .await
             .withhold_descriptors
+            .retain(|i| *i != id);
+    }
+
+    /// Make `RequestControllerData` for `id` fall into a black hole:
+    /// the server stays silent instead of answering (neither data nor
+    /// Ack). The device still shows up in the controller list.
+    /// Simulates a hung plugin/driver — the client's only escape is a
+    /// deadline. Undo with
+    /// [`release_stalled_descriptor`](Self::release_stalled_descriptor).
+    pub async fn stall_descriptor(&self, id: DeviceId) {
+        self.inner.lock().await.stalled_descriptors.push(id);
+    }
+
+    /// Undo [`stall_descriptor`](Self::stall_descriptor).
+    pub async fn release_stalled_descriptor(&self, id: DeviceId) {
+        self.inner
+            .lock()
+            .await
+            .stalled_descriptors
             .retain(|i| *i != id);
     }
 
@@ -448,6 +471,11 @@ async fn handle_packet(
             ))
         }
         PacketId::RequestControllerData => {
+            if inner.stalled_descriptors.contains(&header.device_id) {
+                // Black hole: no answer at all — only a client-side
+                // deadline can escape this.
+                return None;
+            }
             if inner.withhold_descriptors.contains(&header.device_id) {
                 // Refuse the fetch with an error Ack, like a server that
                 // cannot supply the descriptor (status 1 = generic error).

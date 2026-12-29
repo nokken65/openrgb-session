@@ -5,8 +5,13 @@
 //! - **Connecting** — TCP connect + handshake + `RequestControllerCount`.
 //!   A failed *first* connect exits the actor (the handle side observes
 //!   `dead` and reports the failure — no orphan retry loops); later
-//!   failures retry with exponential backoff when `auto_reconnect`, and
-//!   the backoff wait keeps watching the command channel: if every
+//!   failures — and session faults — retry with a jittered exponential
+//!   backoff when `auto_reconnect` is set. The interval returns to its
+//!   minimum only after [`BACKOFF_RESET_AFTER`] of stable connection, so
+//!   a server that accepts and immediately drops connections cannot keep
+//!   the actor retrying at full speed, and a fault after a long stable
+//!   run does not inherit an elevated interval from earlier flapping.
+//!   The backoff wait keeps watching the command channel: if every
 //!   `Client` handle drops while the actor retries, it exits instead of
 //!   outliving its handles.
 //! - **Steady state** — one `tokio::select!` over:
@@ -39,9 +44,14 @@
 //! (packet_id, device_id) — the same key the server echoes in its reply
 //! header.
 //!
-//! A request timeout (an *idle* deadline for batches, reset per received
-//! frame) is a [`SessionFault`] — the session is dropped and
+//! A request timeout is a [`SessionFault`] — the session is dropped and
 //! re-established; no tombstones, no TTL, no `reset_tombstones`.
+//! Descriptor batches are guarded by *two* deadlines: the idle
+//! `request_timeout` (reset per received frame — a slow-but-alive batch
+//! of N devices does not have to fit one window) and the total
+//! `batch_timeout` (never reset — unrelated pushes cannot keep a
+//! stalled batch alive forever). Outbound drains carry the same pair:
+//! `write_timeout` per write, `drain_timeout` for the whole pass.
 //!
 //! # Design notes (considered, deferred)
 //!
@@ -103,6 +113,29 @@ use crate::session::validation::{validate, Target};
 /// Reconnect backoff bounds.
 const BACKOFF_MIN: Duration = Duration::from_millis(250);
 const BACKOFF_MAX: Duration = Duration::from_secs(8);
+
+/// A session that stays connected this long has proven itself stable:
+/// the retry interval goes back to [`BACKOFF_MIN`]. Without this reset
+/// the interval would stay elevated by earlier flapping forever; and
+/// without the stability gate (a plain "reset on every successful
+/// handshake") a server that accepts and immediately drops connections
+/// would trap the actor in a connect → fault → reconnect loop at the
+/// minimum interval.
+const BACKOFF_RESET_AFTER: Duration = Duration::from_secs(30);
+
+/// Pseudo-jitter of ±25% for a backoff sleep, so several sessions
+/// retrying against the same recovering server do not synchronize into
+/// a reconnect storm. Derived from clock nanoseconds — no RNG
+/// dependency.
+fn jittered_backoff(d: Duration) -> Duration {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    // Permille factor in 750..=1250.
+    let factor = 750 + nanos % 501;
+    d * factor / 1000
+}
 
 /// Shared state every `Client` handle clones cheaply.
 ///
@@ -204,13 +237,28 @@ struct Actor {
     /// `EmptyAckForDataRequest`.
     ///
     /// Every Ack consumption goes through [`Actor::handle_frame`],
-    /// which clears the mark — whoever reads the frame first owns it,
-    /// so marks never go stale. Cleared wholesale on every (re)connect:
+    /// which clears the mark. Cleared wholesale on every (re)connect:
     /// a fresh stream cannot carry replies to this generation's
     /// requests.
+    ///
+    /// The marks carry no TTL and no size cap, deliberately. Against a
+    /// conforming server — one that answers *every* v6 request with a
+    /// `[reply][Ack]` pair, in FIFO order per client, as OpenRGB does —
+    /// a mark's owed Ack is always the next inbound frame for that
+    /// pair, so it cannot outlive the mark. A non-conforming peer (a
+    /// plugin that skips the completion Ack) can leak one: the leak is
+    /// self-healing, because the next session fault reconnects and a
+    /// reconnect clears every mark. The worst a leaked mark can do in
+    /// the meantime is absorb an *out-of-order* Ack — which again
+    /// requires a non-conforming peer — misclassifying that one reply
+    /// as a timeout; the reconnect that follows heals it.
     outstanding_data_acks: HashSet<(u32, DeviceId)>,
 
     backoff: Duration,
+    /// When the current session's connect+sync completed, or `None`
+    /// once the stability gate has credited it (see
+    /// [`BACKOFF_RESET_AFTER`]).
+    connected_at: Option<std::time::Instant>,
 }
 
 /// Spawn the session actor.
@@ -278,6 +326,7 @@ impl Actor {
             generation: 0,
             outstanding_data_acks: HashSet::new(),
             backoff: BACKOFF_MIN,
+            connected_at: None,
         }
     }
 
@@ -335,32 +384,9 @@ impl Actor {
                         if !self.cfg.auto_reconnect {
                             return;
                         }
-                        // Wait out the backoff while still watching the
-                        // command channel: if every `Client` handle
-                        // drops during the wait, there is nobody left
-                        // to serve — retrying a dead server forever
-                        // would violate "the session never outlives its
-                        // handles". Commands that arrive meanwhile are
-                        // served normally (they fail honestly: there is
-                        // no socket yet).
-                        let backoff = tokio::time::sleep(self.backoff);
-                        tokio::pin!(backoff);
-                        loop {
-                            tokio::select! {
-                                _ = &mut backoff => break,
-                                cmd = cmd_rx.recv() => match cmd {
-                                    None => return,
-                                    Some(cmd) => {
-                                        if let LoopOutcome::Exit =
-                                            self.handle_command(cmd).await
-                                        {
-                                            return;
-                                        }
-                                    }
-                                },
-                            }
+                        if !self.retry_backoff(&mut cmd_rx).await {
+                            return;
                         }
-                        self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
                         continue;
                     }
                 }
@@ -407,6 +433,19 @@ impl Actor {
                     // may have queued frames; a fired write deadline resumes
                     // here).
                     self.drain_outbound().await;
+                    // A command that faulted the session (write deadline,
+                    // IO error) would otherwise reconnect at once in
+                    // phase 1 — give it the same backoff treatment as the
+                    // frame-error path below, so a flapping server cannot
+                    // spin the actor at full speed.
+                    if self.read.is_none() || self.write.is_none() {
+                        if !self.cfg.auto_reconnect {
+                            return;
+                        }
+                        if !self.retry_backoff(&mut cmd_rx).await {
+                            return;
+                        }
+                    }
                 }
                 LoopOutcome::Reconnect => {
                     // A fault drops the session; reconnecting is the
@@ -416,9 +455,68 @@ impl Actor {
                     if !self.cfg.auto_reconnect {
                         return;
                     }
+                    // Wait out the backoff before retrying: a server that
+                    // accepts and immediately drops the connection would
+                    // otherwise turn connect → fault → reconnect into a
+                    // full-speed loop (each cycle with a full handshake,
+                    // cache wipe and snapshot publication).
+                    if !self.retry_backoff(&mut cmd_rx).await {
+                        return;
+                    }
                 }
             }
         }
+    }
+
+    /// Credit stability to the retry interval: once the current session
+    /// has stayed connected for [`BACKOFF_RESET_AFTER`], the interval
+    /// goes back to [`BACKOFF_MIN`] — a fault after a long stable run
+    /// must not inherit an elevated interval from an earlier flapping
+    /// episode.
+    fn settle_backoff(&mut self, now: std::time::Instant) {
+        if let Some(connected_at) = self.connected_at {
+            if now.duration_since(connected_at) >= BACKOFF_RESET_AFTER {
+                self.backoff = BACKOFF_MIN;
+                self.connected_at = None;
+            }
+        }
+    }
+
+    /// Wait out the current backoff while still serving the command
+    /// channel. Returns `false` when the actor must exit: every handle
+    /// dropped (there is nobody left to serve — retrying a dead server
+    /// forever would violate "the session never outlives its handles")
+    /// or a command asked to exit. Commands arriving during the wait are
+    /// served normally (they fail honestly: there is no socket yet).
+    async fn wait_backoff(&mut self, cmd_rx: &mut mpsc::Receiver<Command>) -> bool {
+        let backoff = tokio::time::sleep(jittered_backoff(self.backoff));
+        tokio::pin!(backoff);
+        loop {
+            tokio::select! {
+                _ = &mut backoff => return true,
+                cmd = cmd_rx.recv() => match cmd {
+                    None => return false,
+                    Some(cmd) => {
+                        if let LoopOutcome::Exit = self.handle_command(cmd).await {
+                            return false;
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    /// The whole backoff procedure before a retry: credit stability,
+    /// sleep out the jittered interval, then double for the next round
+    /// (capped at [`BACKOFF_MAX`]). Returns `false` when the actor must
+    /// exit instead of retrying.
+    async fn retry_backoff(&mut self, cmd_rx: &mut mpsc::Receiver<Command>) -> bool {
+        self.settle_backoff(std::time::Instant::now());
+        if !self.wait_backoff(cmd_rx).await {
+            return false;
+        }
+        self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
+        true
     }
 
     /// Read the next inbound frame through the persistent framer.
@@ -454,6 +552,14 @@ impl Actor {
     }
 
     /// Connect, handshake, sync IDs, publish snapshot.
+    ///
+    /// There is no separate total budget: every phase carries its own
+    /// deadline — TCP connect (`connect_timeout`), handshake
+    /// (`handshake_timeout`), ID refresh and any single request
+    /// (`request_timeout`), descriptor batches (`batch_timeout` total +
+    /// `request_timeout` idle) and every write including the drains on
+    /// this path (`write_timeout` per write, `drain_timeout` total) —
+    /// so the whole connect is bounded by the sum of those.
     async fn connect_and_sync(&mut self) -> Result<(), Error> {
         // A fresh stream cannot carry replies to the previous generation's
         // requests — drop any stray-Ack attribution marks so they can
@@ -550,7 +656,12 @@ impl Actor {
         }
 
         self.publish_snapshot();
-        self.backoff = BACKOFF_MIN;
+        // Deliberately *not* resetting the retry interval here: a server
+        // that accepts and immediately drops the connection would
+        // otherwise keep the actor retrying at the minimum interval
+        // forever. The interval returns to [`BACKOFF_MIN`] only after
+        // [`BACKOFF_RESET_AFTER`] of stability (`settle_backoff`).
+        self.connected_at = Some(std::time::Instant::now());
         Ok(())
     }
 

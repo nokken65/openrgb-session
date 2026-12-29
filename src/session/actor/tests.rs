@@ -106,6 +106,43 @@ fn handle_frame_returns_ack_only_for_profile_about_to_load() {
         .is_none());
 }
 
+/// The jitter keeps the sleep inside ±25% of the requested interval —
+/// enough to desynchronize retrying sessions, never enough to matter
+/// on its own.
+#[test]
+fn jittered_backoff_stays_within_bounds() {
+    let base = Duration::from_millis(1000);
+    for _ in 0..1000 {
+        let j = jittered_backoff(base);
+        assert!(
+            j >= Duration::from_millis(750) && j <= Duration::from_millis(1250),
+            "jittered backoff out of bounds: {j:?}"
+        );
+    }
+}
+
+/// The retry interval returns to the minimum only after a long stable
+/// connection — a short-lived session must not earn the reset (that is
+/// what made a connect → fault → reconnect loop run at the minimum
+/// interval forever).
+#[test]
+fn settle_backoff_resets_only_after_stability() {
+    let mut actor = test_actor();
+    actor.backoff = Duration::from_secs(4);
+    let now = std::time::Instant::now();
+    actor.connected_at = Some(now);
+
+    // 10s of uptime: not stable yet, the interval stays.
+    actor.settle_backoff(now + Duration::from_secs(10));
+    assert_eq!(actor.backoff, Duration::from_secs(4));
+    assert!(actor.connected_at.is_some());
+
+    // 30s+: stable — the interval goes back to the minimum.
+    actor.settle_backoff(now + BACKOFF_RESET_AFTER);
+    assert_eq!(actor.backoff, BACKOFF_MIN);
+    assert!(actor.connected_at.is_none());
+}
+
 /// Regression: freshly connected streams carry SO_KEEPALIVE, and
 /// TCP_NODELAY — set *after* the keepalive round trip (the round trip
 /// can reset other socket options; the pre-actor client hit exactly
@@ -1626,5 +1663,84 @@ mod mock {
         );
 
         server.shutdown().await;
+    }
+}
+
+/// Timeout-budget regressions: a server that stays connected but
+/// black-holes one descriptor request must be fenced off by the batch
+/// deadlines instead of wedging the actor.
+#[cfg(feature = "test-utils")]
+mod budget {
+    use super::*;
+    use crate::protocol::ControllerData;
+    use crate::session::Client;
+    use crate::test_utils::MockServer;
+
+    /// The stalled descriptor never answers, so only the *total* batch
+    /// budget can end the resync — the idle deadline alone would let a
+    /// server that keeps the connection "alive" stall the actor
+    /// forever.
+    #[tokio::test]
+    async fn stalled_descriptor_hits_total_batch_budget() {
+        let server = MockServer::start().await.unwrap();
+        server
+            .state()
+            .add_device(DeviceId(1), ControllerData::mock_simple("KB", 2))
+            .await;
+        let cfg = SessionConfig {
+            addr: server.addr().into(),
+            // The idle deadline is huge: only the total budget can end
+            // this resync while the connection stays up.
+            request_timeout: Duration::from_secs(60),
+            batch_timeout: Duration::from_secs(1),
+            auto_reconnect: false,
+            ..Default::default()
+        };
+        let client = Client::connect_with(cfg).await.unwrap();
+
+        // Black-hole one device's descriptor: its request never gets
+        // an answer, the others answer promptly.
+        let ids = client.device_ids().await;
+        server.state().stall_descriptor(ids[0]).await;
+
+        let started = std::time::Instant::now();
+        let result = client.resync().await;
+        let elapsed = started.elapsed();
+        match result {
+            Err(Error::Session(SessionFault::RequestTimeout(d))) => {
+                assert_eq!(d, Duration::from_secs(1));
+            }
+            other => panic!("expected the total batch budget to fault, got {other:?}"),
+        }
+        // The total budget (1s) ended it — not the idle one (60s).
+        assert!(elapsed < Duration::from_secs(10), "took {elapsed:?}");
+    }
+
+    /// Mirror image: with the total budget out of the way, the *idle*
+    /// deadline fences off the stalled request.
+    #[tokio::test]
+    async fn stalled_descriptor_hits_idle_deadline() {
+        let server = MockServer::start().await.unwrap();
+        server
+            .state()
+            .add_device(DeviceId(1), ControllerData::mock_simple("KB", 2))
+            .await;
+        let cfg = SessionConfig {
+            addr: server.addr().into(),
+            request_timeout: Duration::from_millis(300),
+            batch_timeout: Duration::from_secs(60), // must not fire first
+            auto_reconnect: false,
+            ..Default::default()
+        };
+        let client = Client::connect_with(cfg).await.unwrap();
+        let ids = client.device_ids().await;
+        server.state().stall_descriptor(ids[0]).await;
+
+        match client.resync().await {
+            Err(Error::Session(SessionFault::RequestTimeout(d))) => {
+                assert_eq!(d, Duration::from_millis(300));
+            }
+            other => panic!("expected the idle deadline to fault, got {other:?}"),
+        }
     }
 }

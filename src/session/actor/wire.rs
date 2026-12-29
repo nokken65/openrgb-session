@@ -53,10 +53,14 @@ impl Actor {
     /// per-client send queue answers in order, but header matching keeps
     /// correctness independent of that.
     ///
-    /// Timeout: `request_timeout` acts as an *idle* deadline, reset on
-    /// every received frame — a batch of N slow-but-alive devices does
-    /// not have to fit one request window, while a server that goes
-    /// silent mid-batch still faults the session.
+    /// Timeout: two deadlines guard the batch.
+    /// `request_timeout` is an *idle* deadline, reset on every received
+    /// frame — a batch of N slow-but-alive devices does not have to fit
+    /// one request window, while a server that goes silent mid-batch
+    /// still faults the session. `batch_timeout` is the *total* budget:
+    /// it is never reset, so a server that keeps the batch "alive" with
+    /// unrelated pushes cannot stall the actor forever. Either expiry
+    /// is a session fault.
     ///
     /// Per-device problems (unparseable reply, rejecting Ack) do not
     /// abort the batch: the device stays uncached and every failure is
@@ -99,27 +103,40 @@ impl Actor {
             }
         }
 
-        let deadline = tokio::time::sleep(self.cfg.request_timeout);
-        tokio::pin!(deadline);
+        let idle = tokio::time::sleep(self.cfg.request_timeout);
+        tokio::pin!(idle);
+        // Total budget: never reset, so unrelated pushes cannot extend
+        // the batch window (the idle deadline above resets on *any*
+        // received frame).
+        let total = tokio::time::sleep(self.cfg.batch_timeout);
+        tokio::pin!(total);
         let mut failed: Vec<(DeviceId, Error)> = Vec::new();
         while !pending.is_empty() {
             enum BatchTick {
                 Frame(Result<(Header, Vec<u8>), Error>),
                 Timeout,
+                TotalTimeout,
             }
             let tick = tokio::select! {
                 frame = self.next_frame() => BatchTick::Frame(frame),
-                _ = &mut deadline => BatchTick::Timeout,
+                _ = &mut idle => BatchTick::Timeout,
+                _ = &mut total => BatchTick::TotalTimeout,
             };
             match tick {
+                BatchTick::TotalTimeout => {
+                    let e = Error::Session(SessionFault::RequestTimeout(self.cfg.batch_timeout));
+                    let clone = e.clone_err();
+                    self.on_fault(e);
+                    return Err(clone);
+                }
                 BatchTick::Frame(Ok((header, body))) => {
                     self.shared
                         .stats
                         .bytes_rx
                         .fetch_add((header.packet_size as u64) + 16, Ordering::Relaxed);
-                    // Any progress extends the batch window (idle deadline).
-                    deadline
-                        .as_mut()
+                    // Any progress extends the idle window; the total
+                    // budget keeps running regardless.
+                    idle.as_mut()
                         .reset(tokio::time::Instant::now() + self.cfg.request_timeout);
 
                     // An Ack for one of the pending requests resolves it
