@@ -40,13 +40,18 @@
 //!    call can bypass the validator.
 //! 5. **Serialized commands, pipelined batches** — the actor processes
 //!    one *command* at a time, so no two commands can interleave their
-//!    state changes. Within a command, descriptor fetches pipeline: every
+//!    state changes. The one exception is by design: while a reply is
+//!    awaited, write-only commands (LED frames, rescan) and pure
+//!    in-memory queries are served immediately — they never wait on the
+//!    wire, which is what keeps animations flowing behind a slow
+//!    request. Within a command, descriptor fetches pipeline: every
 //!    request goes on the wire before the first
 //!    reply is awaited, and replies are matched by the (packet_id,
 //!    device_id) header pair — unique per in-flight batch — so the
-//!    ambiguity between concurrent requests still cannot arise. A request
-//!    timeout invalidates the session ([`SessionFault::RequestTimeout`])
-//!    and the actor reconnects.
+//!    ambiguity between concurrent requests still cannot arise. A
+//!    request that receives no data before its deadline invalidates
+//!    the session ([`SessionFault::RequestTimeout`]); whether the actor
+//!    then reconnects depends on `auto_reconnect`.
 //! 6. **Bounded write deadlines** — a fired write deadline is a session
 //!    fault ([`SessionFault::WriteTimeout`]): the kernel may have taken
 //!    part of the frame, so "not delivered" cannot be claimed and

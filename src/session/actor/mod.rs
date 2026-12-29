@@ -297,10 +297,14 @@ struct Actor {
     /// serials from bad firmware) collapse to one entry — the resync
     /// diff already treats collisions at set level.
     ///
-    /// Bounded by the hardware: at most one entry per observed
-    /// fingerprint that is not currently cached, so the map can never
-    /// grow beyond the number of devices the session has ever seen —
-    /// there is no eviction policy because there is nothing to evict.
+    /// Bounded by hardware behaviour, not by policy: the two departure
+    /// paths above are the only exits. At most one entry per observed
+    /// fingerprint that is not currently cached — but "observed"
+    /// includes history: identity-flapping firmware, or a device that
+    /// vanishes while resyncs keep failing (failed fetches keep the
+    /// entry on purpose), can retain entries indefinitely. There is
+    /// deliberately no eviction policy: a wrong eviction would lose a
+    /// device a later resync could still identify.
     retired: HashMap<DeviceFingerprint, (DeviceId, Arc<ControllerData>)>,
     /// Device → FIFO of mode indices whose `UpdateMode` Ack has not
     /// been seen yet. On the Ack the cached descriptor's `active_mode`

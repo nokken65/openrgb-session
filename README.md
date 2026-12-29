@@ -205,9 +205,14 @@ that sends commands via mpsc and receives replies via oneshot.
 
 ## Connection semantics
 
-- **Request timeouts.** Every request is bounded by a deadline (default 5s,
-  configurable via `SessionConfig::request_timeout`). A timeout triggers
-  `SessionFault::RequestTimeout` and auto-reconnect.
+- **Request timeouts.** Every request is bounded by an idle deadline
+  (default 5s, configurable via `SessionConfig::request_timeout`) that
+  every frame received for it resets. A request that receives no data
+  within the deadline invalidates the session
+  (`SessionFault::RequestTimeout`); whether the actor then reconnects
+  depends on `auto_reconnect`. A request whose data *did* arrive
+  resolves with it even if the server never sends the completion `Ack`
+  — see *Known limitations* for the trade that implies.
 - **Cancellation is harmless.** The caller's future only parks on a oneshot;
   dropping it never cancels a network operation or mutates session state.
   No poison guards, no tombstones.
@@ -278,6 +283,16 @@ that sends commands via mpsc and receives replies via oneshot.
   empty location collide by `name|vendor|device_type`. `find_by_fingerprint`
   returns `LookupError::Ambiguous` in this case — the caller decides, the
   library never guesses.
+- **Completion-Ack window.** A conforming v6 server answers every request
+  with a final `Ack` after the data. The actor keeps reading for a short
+  bounded window (250 ms) after the data arrives and consumes that `Ack`
+  inside the wait — without it, back-to-back requests sharing the
+  (packet, device) header could cross-match their replies. Two
+  consequences: a peer that never sends the completion `Ack` costs every
+  request the window, and an `Ack` arriving after it can be misread as
+  the answer to a later same-kind request. The latter is an accepted
+  trade for non-conforming peers; conforming ones always send the `Ack`
+  in time.
 
 ## Reconnect with exponential backoff
 

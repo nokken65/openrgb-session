@@ -27,7 +27,10 @@ pub enum Freshness {
     Confirmed,
 
     /// Write in flight, not yet confirmed by server or SignalUpdate.
-    /// Layout-dependent ops should wait or return LayoutUnavailable.
+    /// The layout stays usable — layout-dependent ops proceed (see
+    /// [`Snapshot::layout_available`]) — it is the LED *colors* that
+    /// are not yet confirmed; the server's UPDATELEDS echo clears
+    /// this state.
     PendingWrite,
 
     /// Cache is stale — layout-dependent ops re-fetch before use.
