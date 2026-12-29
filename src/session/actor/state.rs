@@ -122,8 +122,8 @@ impl Actor {
                 true
             }
             // `Event::Lagged` never arrives here: lag is a *receiver-side*
-            // condition, and `Client::next_event` delivers the marker to
-            // the lagging caller itself. Subscriber lag does
+            // condition, and each event stream delivers the marker to
+            // its own lagging consumer. Subscriber lag does
             // not affect the actor's cache.
             _ => false,
         }

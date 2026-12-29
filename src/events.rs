@@ -240,7 +240,8 @@ pub enum Event {
     ///
     /// The broadcast channel uses a drop-*oldest* policy for lagging
     /// receivers (the newest state always wins, which matters for
-    /// animation frames and `DeviceListUpdated`). `Client::next_event()`
+    /// animation frames and `DeviceListUpdated`).
+    /// [`EventStream::next`](crate::session::EventStream::next)
     /// resolves with this marker instead of an I/O error so consumers
     /// know their view may be incomplete and should re-sync (e.g. call
     /// [`refresh_device_ids`] or re-fetch controller data). Callers
@@ -266,8 +267,8 @@ pub enum Event {
     /// dropped, a failed first connect, or a fatal session fault with
     /// `auto_reconnect` disabled.
     ///
-    /// Without it, a consumer waiting on
-    /// [`next_event`](crate::session::Client::next_event) (or a raw
+    /// Without it, a consumer waiting on an
+    /// [`event stream`](crate::session::Client::event_stream) (or a raw
     /// [`subscribe`](crate::session::Client::subscribe) channel) would
     /// hang forever after the actor dies: the broadcast sender is kept
     /// alive by every `Client` handle, so the channel never reports

@@ -26,8 +26,8 @@
 //! On **every** exit path the actor sends [`Event::SessionClosed`] to
 //! the broadcast stream before marking itself dead: the sender lives in
 //! [`SessionShared`] (an `Arc` every handle holds), so without a
-//! terminal event a `next_event()` waiter would hang forever after the
-//! actor dies while its handle is still alive.
+//! terminal event a stream waiter would hang forever after the actor
+//! dies while its handle is still alive.
 //!
 //! The socket halves and the framer live in the actor struct for the whole
 //! loop: nothing is taken out and restored, so a reconnect or fault can
@@ -158,12 +158,6 @@ pub struct SessionShared {
     /// every exit path, so stream consumers can observe session death
     /// even while a `Client` handle keeps this sender alive.
     pub events: broadcast::Sender<Event>,
-    /// Persistent subscription backing `Client::next_event`: created at
-    /// spawn so the stream starts from the first event of the session,
-    /// and shared by all `Client` handles (queue semantics — each event
-    /// is delivered to exactly one caller). A caller that falls behind
-    /// sees the documented [`Event::Lagged`] marker.
-    pub events_rx: tokio::sync::Mutex<broadcast::Receiver<Event>>,
     /// Set once the actor has exited (graceful close or fatal error).
     pub dead: AtomicBool,
     /// Atomic operation counters for [`Stats`].
@@ -288,11 +282,13 @@ pub fn spawn(
     // pile up thousands of commands during a 5s inline request).
     let (cmd_tx, cmd_rx) = mpsc::channel(cfg.command_capacity.max(1));
     let (first_tx, first_rx) = oneshot::channel();
-    let (events, first_events_rx) = broadcast::channel(cfg.event_capacity.max(1));
+    // No receiver is kept: events are best-effort heads-ups (the
+    // snapshot is the truth), and a send with zero receivers simply
+    // drops the event.
+    let (events, _) = broadcast::channel(cfg.event_capacity.max(1));
     let shared = Arc::new(SessionShared {
         snapshot: arc_swap::ArcSwap::from_pointee(Snapshot::empty()),
         events,
-        events_rx: tokio::sync::Mutex::new(first_events_rx),
         dead: AtomicBool::new(false),
         stats: Stats::default(),
     });

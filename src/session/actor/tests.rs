@@ -7,11 +7,10 @@
 use super::*;
 
 fn test_shared() -> Arc<SessionShared> {
-    let (events, rx) = broadcast::channel(4);
+    let (events, _rx) = broadcast::channel(4);
     Arc::new(SessionShared {
         snapshot: arc_swap::ArcSwap::from_pointee(Snapshot::empty()),
         events,
-        events_rx: tokio::sync::Mutex::new(rx),
         dead: AtomicBool::new(false),
         stats: Stats::default(),
     })
@@ -506,7 +505,7 @@ mod mock {
     /// The actor announces its own exit with a terminal
     /// [`Event::SessionClosed`]: the broadcast sender lives in
     /// `SessionShared` (an `Arc` every handle holds), so without it a
-    /// `next_event()` waiter would hang forever on a dead session.
+    /// stream waiter would hang forever on a dead session.
     #[tokio::test]
     async fn actor_exit_emits_terminal_session_closed_event() {
         let server = MockServer::start().await.unwrap();

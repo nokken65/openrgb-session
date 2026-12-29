@@ -18,7 +18,7 @@
 //!
 //! // Inject an event, verify client sees it:
 //! server.emit_device_list_updated().await?;
-//! let ev = client.next_event().await?;
+//! let ev = client.event_stream().next().await?;
 //!
 //! server.shutdown().await;
 //! ```
@@ -592,7 +592,7 @@ mod tests {
     use crate::error::ProtocolError;
     use crate::events::AckStatus;
     use crate::session::SessionError;
-    use crate::session::{Client, Op, SessionConfig};
+    use crate::session::{Client, Op, SessionConfig, SessionFault};
     use crate::Event;
     use std::time::Duration;
 
@@ -1216,8 +1216,7 @@ mod tests {
 
     /// Regression: a subscription that fell behind the broadcast buffer
     /// resolves with the documented `Event::Lagged` marker — not an I/O
-    /// error (the old code mapped `RecvError::Lagged` to `Error::Io`, and
-    /// `next_event`'s per-call subscription could never lag at all).
+    /// error (the old code mapped `RecvError::Lagged` to `Error::Io`).
     #[tokio::test]
     async fn lagged_subscription_gets_marker() {
         let server = MockServer::start().await.unwrap();
@@ -1229,19 +1228,19 @@ mod tests {
         };
         let client = Client::connect_with(cfg).await.unwrap();
 
-        // Push a burst through the one-slot channel: the persistent
-        // next_event subscription is guaranteed to lag behind.
+        // Subscribe *before* the burst: with one slot the stream is
+        // guaranteed to lag behind.
+        let mut stream = client.event_stream();
         for _ in 0..3 {
             server.emit_device_list_updated().await.unwrap();
         }
 
-        // MockServer announces SetServerName on connect (like a real
-        // server), so the first buffered event may be that one — drain
-        // until the burst's Lagged marker shows up (bounded).
+        // The first recv on a lagged receiver surfaces the marker;
+        // drain until it shows up (bounded).
         let ev = loop {
-            let ev = tokio::time::timeout(Duration::from_secs(2), client.next_event())
+            let ev = tokio::time::timeout(Duration::from_secs(2), stream.next())
                 .await
-                .expect("next_event must not hang on a lagged subscription")
+                .expect("event stream must not hang on a lagged subscription")
                 .expect("lag must surface as Ok(Event::Lagged), not an error");
             if matches!(ev, Event::Lagged { .. }) {
                 break ev;
@@ -1252,6 +1251,91 @@ mod tests {
             "expected a Lagged marker, got {ev:?}"
         );
 
+        server.shutdown().await;
+    }
+
+    /// Regression: event streams fan out — every stream owns its own
+    /// subscription and receives *all* events; a stream nobody polls
+    /// must not block another one.
+    #[tokio::test]
+    async fn event_streams_fan_out() {
+        let server = MockServer::start().await.unwrap();
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+
+        let mut fast = client.event_stream();
+        let mut idle = client.event_stream();
+
+        server.emit_device_list_updated().await.unwrap();
+
+        // Poll the fast stream first; the idle one has never been polled
+        // but its subscription exists, so the event is buffered for it.
+        let ev_fast = tokio::time::timeout(Duration::from_secs(2), fast.next())
+            .await
+            .expect("active stream must not hang")
+            .expect("event stream must not error");
+        let ev_idle = tokio::time::timeout(Duration::from_secs(2), idle.next())
+            .await
+            .expect("idle stream must still receive the event")
+            .expect("event stream must not error");
+
+        assert!(
+            matches!(ev_fast, Event::DeviceListUpdated),
+            "expected DeviceListUpdated on the active stream, got {ev_fast:?}"
+        );
+        assert!(
+            matches!(ev_idle, Event::DeviceListUpdated),
+            "expected DeviceListUpdated on the idle stream, got {ev_idle:?}"
+        );
+
+        server.shutdown().await;
+    }
+
+    /// Regression: `close()` is bounded by `close_timeout` even when
+    /// the actor is stuck in a long inline request — the Close command
+    /// waits behind it in the queue, and cleanup must not hang forever.
+    #[tokio::test]
+    async fn close_is_bounded_when_actor_is_stuck() {
+        let server = MockServer::start().await.unwrap();
+        server
+            .state()
+            .add_device(DeviceId(1), ControllerData::mock_simple("KB", 2))
+            .await;
+        let cfg = SessionConfig {
+            addr: server.addr().into(),
+            close_timeout: Duration::from_millis(200),
+            // The actor's escape deadline must be *longer* than the close
+            // budget, so the actor is still stuck when close expires —
+            // and short enough that the test doesn't wait for it.
+            request_timeout: Duration::from_secs(1),
+            batch_timeout: Duration::from_secs(60),
+            auto_reconnect: false,
+            ..Default::default()
+        };
+        let client = Client::connect_with(cfg).await.unwrap();
+        let id = DeviceId(1);
+        server.state().stall_descriptor(id).await;
+
+        // Kick off a resync that stalls on the black-holed descriptor;
+        // the actor will sit inside it, so the queued Close waits.
+        let stuck = {
+            let c = client.clone();
+            tokio::spawn(async move { c.resync().await })
+        };
+        // Give the actor time to pick the resync up and get stuck.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let closed = tokio::time::timeout(Duration::from_secs(2), client.close()).await;
+        match closed {
+            Err(_) => panic!("close() must be bounded by close_timeout"),
+            Ok(Err(SessionError::Session(SessionFault::Shutdown))) => {}
+            Ok(other) => panic!("expected SessionFault::Shutdown, got {other:?}"),
+        }
+
+        // The black-holed request is only escapable via the actor's own
+        // deadline; once it fires the session faults and the resync
+        // resolves. (Releasing the stall now would not help: the mock
+        // server decides per request, and this one was already swallowed.)
+        let _ = stuck.await;
         server.shutdown().await;
     }
 

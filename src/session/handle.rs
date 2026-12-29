@@ -34,15 +34,16 @@ pub struct Client {
     /// a busy actor applies backpressure instead of accumulating
     /// commands without limit.
     cmd_tx: mpsc::Sender<Command>,
-    /// Kept for `Debug` output and potential future per-handle options.
-    _cfg: SessionConfig,
+    /// Configuration the session was created with; `close()` reads
+    /// `close_timeout` from it, `Debug` prints the identity fields.
+    cfg: SessionConfig,
 }
 
 impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Client")
-            .field("addr", &self._cfg.addr)
-            .field("client_name", &self._cfg.client_name)
+            .field("addr", &self.cfg.addr)
+            .field("client_name", &self.cfg.client_name)
             .finish()
     }
 }
@@ -69,7 +70,7 @@ impl Client {
             Ok(Ok(())) => Ok(Self {
                 shared,
                 cmd_tx,
-                _cfg: cfg,
+                cfg,
             }),
             Ok(Err(e)) => Err(e),
             // The actor died before reporting (panic/abort): its sender is
@@ -136,37 +137,16 @@ impl Client {
         self.shared.events.subscribe()
     }
 
-    /// Wait for the next event notification.
+    /// Start an independent event stream — see [`EventStream`].
     ///
-    /// Uses the session's persistent subscription (created at connect,
-    /// shared by all `Client` handles): events queue up from the first
-    /// moment of the session, and each event is delivered to exactly one
-    /// caller. A subscription that falls behind the broadcast buffer
-    /// resolves with the documented [`Event::Lagged`] marker instead of
-    /// an I/O error — the caller's view may be incomplete and should
-    /// re-sync. For independent views of the stream use
-    /// [`Client::subscribe`].
-    ///
-    /// When the session actor exits, the last event is
-    /// [`Event::SessionClosed`] (returned as `Ok`); subsequent calls
-    /// resolve with a channel-closed error. A waiter therefore never
-    /// hangs forever on a dead session just because this `Client`
-    /// handle is still alive.
-    pub async fn next_event(&self) -> Result<Event, Error> {
-        // The guard is held across the await on purpose: this is the
-        // single consumer of the persistent stream. Dropping the future
-        // mid-wait drops the guard too — both the mutex and the broadcast
-        // recv are cancel-safe, so nothing is lost (README: cancellation
-        // is harmless).
-        let mut rx = self.shared.events_rx.lock().await;
-        match rx.recv().await {
-            Ok(ev) => Ok(ev),
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
-                Ok(Event::Lagged { count })
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                Err(Error::Io(std::io::Error::other("event channel closed")))
-            }
+    /// Each call subscribes afresh: every stream sees **all** events
+    /// from the moment it is created, and streams never compete with
+    /// each other — one slow consumer cannot park or block another.
+    /// Events broadcast before the call are not replayed; the snapshot
+    /// is the source of truth for state already applied.
+    pub fn event_stream(&self) -> EventStream {
+        EventStream {
+            rx: self.shared.events.subscribe(),
         }
     }
 
@@ -336,27 +316,31 @@ impl Client {
 
     /// Graceful close: bounded write flush, then the actor exits.
     ///
-    /// Waits (bounded) for the actor task to actually finish, so a returned
-    /// `Ok` means the session is gone — no lying, no leaked task.
+    /// The wait is bounded by [`close_timeout`](SessionConfig::close_timeout):
+    /// an actor stuck in a long inline request will not reach the Close
+    /// command until that request finishes, and shutdown must not hang
+    /// forever because of it. A returned `Ok` means the session is gone —
+    /// no lying, no leaked task. On expiry this returns
+    /// [`Error::Session(SessionFault::Shutdown)`] — the actor may still
+    /// be winding down; it exits on its own once the channel closes or
+    /// the stuck request resolves.
     pub async fn close(self) -> Result<(), Error> {
+        let deadline = tokio::time::Instant::now() + self.cfg.close_timeout;
         let (tx, rx) = oneshot::channel();
         if self.cmd_tx.send(Command::Close { reply: tx }).await.is_ok() {
-            // The actor replies after its bounded flush; an `Err` here just
-            // means it already died.
-            let _ = rx.await;
+            // The actor replies after its bounded flush. Bound the wait
+            // on the same deadline as the polling loop below: the reply
+            // is only a fast path, `dead` is the truth.
+            let _ = tokio::time::timeout_at(deadline, rx).await;
         }
-        let deadline = tokio::time::sleep(Duration::from_secs(2));
-        tokio::pin!(deadline);
         loop {
             if self.shared.dead.load(std::sync::atomic::Ordering::SeqCst) {
                 return Ok(());
             }
-            tokio::select! {
-                _ = &mut deadline => {
-                    return Err(Error::Session(SessionFault::Shutdown));
-                }
-                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::Session(SessionFault::Shutdown));
             }
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 
@@ -418,6 +402,46 @@ impl Client {
 impl Client {
     pub(crate) async fn send_cmd_pub(&self, cmd: Command) -> Result<(), Error> {
         self.send_cmd(cmd).await
+    }
+}
+
+/// An independent event stream: created by [`Client::event_stream`],
+/// each one is its own subscription to the session's event broadcast.
+///
+/// **Fan-out semantics**: every stream receives *all* events from the
+/// moment it is created; streams never compete with each other, and a
+/// slow consumer cannot park or block another one — each stream owns
+/// its subscription, so no waiter can freeze the others.
+///
+/// Cancel-safe: dropping a stream (or a pending [`next`](Self::next)
+/// future) loses nothing but that stream's own position — broadcast
+/// `recv` is cancel-safe by contract.
+///
+/// A stream that falls behind the broadcast buffer resolves with the
+/// [`Event::Lagged`] marker instead of an error — its view may be
+/// incomplete, so reconcile against the snapshot (or resync) before
+/// acting.
+#[derive(Debug)]
+pub struct EventStream {
+    rx: broadcast::Receiver<Event>,
+}
+
+impl EventStream {
+    /// Wait for the next event.
+    ///
+    /// Resolves with [`Event::SessionClosed`] as the actor exits (the
+    /// last event it ever sends); subsequent calls resolve with a
+    /// channel-closed error. Dropping the stream ends the subscription.
+    pub async fn next(&mut self) -> Result<Event, Error> {
+        match self.rx.recv().await {
+            Ok(ev) => Ok(ev),
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
+                Ok(Event::Lagged { count })
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                Err(Error::Io(std::io::Error::other("event channel closed")))
+            }
+        }
     }
 }
 

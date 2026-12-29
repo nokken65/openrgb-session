@@ -80,6 +80,13 @@ pub struct SessionConfig {
     pub drain_timeout: Duration,
     /// Broadcast capacity for event notifications.
     pub event_capacity: usize,
+    /// Budget for [`close`](crate::session::Client::close): how long the
+    /// caller waits for the actor to exit before giving up with
+    /// [`SessionFault::Shutdown`](crate::session::SessionFault::Shutdown).
+    /// The actor's own write flush is separately bounded; this covers the
+    /// whole round trip, including a Close command queued behind a long
+    /// inline request. Defaults to 5 seconds.
+    pub close_timeout: Duration,
     /// Largest incoming frame the client will accept, in bytes. A frame
     /// whose header claims more fails the session *before* its payload
     /// buffer is allocated, so a bogus (or hostile) header cannot make
@@ -163,6 +170,12 @@ impl SessionConfig {
         self
     }
 
+    /// Set the [`close`](crate::session::Client::close) budget.
+    pub fn with_close_timeout(mut self, d: Duration) -> Self {
+        self.close_timeout = d;
+        self
+    }
+
     /// Set the largest accepted incoming frame (see
     /// [`max_frame_size`](Self::max_frame_size)). Values above the
     /// protocol's wire limit are effectively treated as that limit.
@@ -197,6 +210,7 @@ impl Default for SessionConfig {
             write_timeout: Duration::from_secs(5),
             drain_timeout: Duration::from_secs(30),
             event_capacity: DEFAULT_EVENT_CAPACITY,
+            close_timeout: Duration::from_secs(5),
             max_frame_size: MAX_PACKET_SIZE,
             command_capacity: DEFAULT_COMMAND_CAPACITY,
             auto_reconnect: true,

@@ -67,7 +67,7 @@ async fn main() -> Result<(), Error> {
 | **Plugins** | `plugin_list`, `plugin_specific` |
 | **Log manager** | `get_log_level`, `set_log_level`, `get_log_buffer`, `clear_log_buffer` |
 | **Device info** | `i2c_bus_info`, `hid_device_info`, `usb_device_info`, `serial_ports`, `usb_serial_ports`, `rescan_devices` |
-| **Events** | `subscribe`, `next_event`, `Event::signal_update_colors`, `Event::signal_update_data` |
+| **Events** | `subscribe`, `event_stream`, `Event::signal_update_colors`, `Event::signal_update_data` |
 | **Stats** | `stats()` → `StatsSnapshot` (counters for bytes, faults, reconnects, etc.) |
 | **Color utils** | `Color::from_hsv`, `lerp`, `gradient`, `scale`, `to_hex`, `from_hex`, `to_u32`, `from_u32`, named constants |
 | **Constants** | `device_type`, `mode_flag`, `controller_flag`, `zone_flag`, `segment_flag`, `client_flag`, `server_flag`, `signal_reason` |
@@ -156,8 +156,9 @@ that sends commands via mpsc and receives replies via oneshot.
   `resync()`. Event-driven reactions must therefore be **idempotent and
   reconcile against the snapshot** (pull), never trust that every event
   was delivered (push); after `Event::Lagged`, resync or re-read the
-  snapshot before acting. Subscribe with `client.subscribe()` or wait
-  with `client.next_event()`.
+  snapshot before acting. Subscribe with `client.subscribe()` or read
+  an independent fan-out stream with `client.event_stream()` (every
+  stream sees all events; slow consumers never block each other).
 - **Fingerprints.** `DeviceId` is a per-session handle that can change after
   `rescan_devices`. Use `ControllerData::fingerprint()` (derived from
   serial/location/name) as a stable key across rescans. `resync()` atomically
@@ -193,20 +194,24 @@ that sends commands via mpsc and receives replies via oneshot.
   and triggers auto-reconnect: the kernel may have taken part of the
   frame, so the session cannot honestly claim "not delivered".
 - **Event overflow.** The broadcast channel is bounded (`event_capacity`,
-  default 1024); on overflow the oldest events are dropped and
-  `next_event()` resolves with an `Event::Lagged { count }` marker
-  reporting how many were lost (raw `subscribe()` callers see tokio's
-  `RecvError::Lagged` instead). Because the actor applies event
-  *semantics* to the snapshot before broadcasting, a missed notification
-  never means a missed state change.
+  default 1024); on overflow the oldest events are dropped for lagging
+  receivers, and `EventStream::next()` resolves with an
+  `Event::Lagged { count }` marker reporting how many were lost (raw
+  `subscribe()` callers see tokio's `RecvError::Lagged` instead).
+  Because the actor applies event *semantics* to the snapshot before
+  broadcasting, a missed notification never means a missed state
+  change.
 - **Terminal event.** When the session actor exits — graceful `close()`,
   all handles dropped, failed first connect, or a fatal fault with
   `auto_reconnect` disabled — its last event is `Event::SessionClosed`.
-  `next_event()` returns it as `Ok` (later calls report a closed
+  Event streams return it as `Ok` (later calls report a closed
   channel), so a waiter never hangs on a dead session just because the
   caller still holds a `Client` handle.
-- **Shutdown is bounded.** `close()` bounds the write half-close with a short
-  deadline so a wedged socket cannot hang cleanup.
+- **Shutdown is bounded.** `close()` waits for the actor to exit under
+  `SessionConfig::close_timeout` (default 5s): a wedged socket or a
+  Close command queued behind a long inline request cannot hang
+  cleanup forever — the wait expires with an honest
+  `SessionFault::Shutdown` error.
 
 ## Protocol notes
 
@@ -235,9 +240,9 @@ that sends commands via mpsc and receives replies via oneshot.
 - **Single connection.** One `Client` = one TCP stream (owned by the session
   actor). The `Client` handle is `Clone + Send + Sync`, so multiple tasks
   can share it freely — no mutex needed.
-- **`subscribe` / `next_event` are cancel-safe.** They park on a broadcast
-  channel; dropping the future mid-wait loses nothing, so they are safe to
-  use in `tokio::select!`.
+- **`subscribe` / `event_stream` are cancel-safe.** They park on a broadcast
+  channel; dropping the future (or the stream) mid-wait loses nothing, so
+  they are safe to use in `tokio::select!`.
 - **No v4/v5 support.** By design.
 - **`plugin_specific` returns raw bytes.** Reply format is plugin-defined;
   parsing is on the caller (see each plugin's SDK docs, e.g. Effects plugin).
