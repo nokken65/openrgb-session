@@ -81,13 +81,13 @@ fn arb_mode() -> impl Strategy<Value = ModeData> {
         (
             arb_short_string(),
             any::<u32>(),
+            any::<bool>(),
             any::<u32>(),
-            any::<u32>(),
+            any::<bool>(),
             any::<u32>(),
             any::<u32>(),
         ),
         (
-            any::<u32>(),
             any::<u32>(),
             any::<u32>(),
             any::<u32>(),
@@ -98,16 +98,44 @@ fn arb_mode() -> impl Strategy<Value = ModeData> {
     )
         .prop_map(
             |(
-                (name, flags, speed_min, speed_max, brightness_min, brightness_max),
-                (colors_min, colors_max, speed, brightness, direction, color_mode, colors),
+                (
+                    name,
+                    flags,
+                    invert_speed,
+                    speed_raw,
+                    invert_brightness,
+                    brightness_raw,
+                    direction,
+                ),
+                (colors_min, colors_max, speed, brightness, color_mode, colors),
             )| {
-                // Keep ranges sane (min <= max) and clamp current values
-                // into their ranges so serialize()'s validate_ranges() passes.
-                let speed_max = speed_min.saturating_add(speed_max % 1000);
-                let brightness_max = brightness_min.saturating_add(brightness_max % 1000);
-                let speed = speed_min + (speed % (speed_max - speed_min + 1));
-                let brightness =
-                    brightness_min + (brightness % (brightness_max - brightness_min + 1));
+                // Ranges may be advertised inverted (min > max) — a
+                // convention some controllers use. The orientation is
+                // picked at random, while the current value is kept
+                // inside the *sorted* range: serialize()'s validation
+                // then passes, and parse()'s clamp into the sorted
+                // range is a no-op — so the round-trip equality must
+                // hold for either orientation.
+                let speed_a = speed_raw % 1000;
+                let speed_b = speed_a.saturating_add(speed_raw % 1000);
+                let (speed_lo, speed_hi) = (speed_a.min(speed_b), speed_a.max(speed_b));
+                let (speed_min, speed_max) = if invert_speed {
+                    (speed_hi, speed_lo)
+                } else {
+                    (speed_lo, speed_hi)
+                };
+                let speed = speed_lo + (speed % (speed_hi - speed_lo + 1));
+
+                let bright_a = brightness_raw % 1000;
+                let bright_b = bright_a.saturating_add(brightness_raw % 1000);
+                let (bright_lo, bright_hi) = (bright_a.min(bright_b), bright_a.max(bright_b));
+                let (brightness_min, brightness_max) = if invert_brightness {
+                    (bright_hi, bright_lo)
+                } else {
+                    (bright_lo, bright_hi)
+                };
+                let brightness = bright_lo + (brightness % (bright_hi - bright_lo + 1));
+
                 ModeData {
                     name,
                     flags,
