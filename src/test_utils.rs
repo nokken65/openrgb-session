@@ -215,6 +215,9 @@ pub struct MockState {
 
 struct MockStateInner {
     devices: Vec<(DeviceId, ControllerData)>,
+    /// Devices whose descriptor fetches are rejected until released
+    /// (see [`MockState::withhold_descriptor`]).
+    withhold_descriptors: Vec<DeviceId>,
     protocol_version: u32,
     server_flags: u32,
     /// Capability flags the last connecting client sent in
@@ -229,6 +232,7 @@ impl MockState {
         Self {
             inner: Mutex::new(MockStateInner {
                 devices: Vec::new(),
+                withhold_descriptors: Vec::new(),
                 protocol_version: 6,
                 server_flags: server_flag::SUPPORTS_RGBCONTROLLER
                     | server_flag::SUPPORTS_PROFILEMANAGER
@@ -256,6 +260,25 @@ impl MockState {
     /// Remove a device by ID.
     pub async fn remove_device(&self, id: DeviceId) {
         self.inner.lock().await.devices.retain(|(i, _)| *i != id);
+    }
+
+    /// Reject `RequestControllerData` for `id` with an error Ack until
+    /// [`release_descriptor`](Self::release_descriptor) is called. The
+    /// device still shows up in the controller list — only its
+    /// descriptor is unavailable. Simulates a device the client knows
+    /// about but has no cached descriptor for (e.g. a fetch that failed
+    /// during connect).
+    pub async fn withhold_descriptor(&self, id: DeviceId) {
+        self.inner.lock().await.withhold_descriptors.push(id);
+    }
+
+    /// Undo [`withhold_descriptor`](Self::withhold_descriptor).
+    pub async fn release_descriptor(&self, id: DeviceId) {
+        self.inner
+            .lock()
+            .await
+            .withhold_descriptors
+            .retain(|i| *i != id);
     }
 
     /// Number of devices currently registered.
@@ -424,6 +447,14 @@ async fn handle_packet(
             ))
         }
         PacketId::RequestControllerData => {
+            if inner.withhold_descriptors.contains(&header.device_id) {
+                // Refuse the fetch with an error Ack, like a server that
+                // cannot supply the descriptor (status 1 = generic error).
+                let mut w = ByteWriter::new();
+                w.write_u32(header.packet_id.as_raw());
+                w.write_u32(1);
+                return Some((PacketId::Ack, header.device_id, w.into_bytes()));
+            }
             let data = inner
                 .devices
                 .iter()
@@ -765,6 +796,54 @@ mod tests {
             ),
             "expected a ModeIndex rejection, got {err:?}"
         );
+
+        server.shutdown().await;
+    }
+
+    /// Regression: a mode op on a known-but-uncached device fetches the
+    /// descriptor lazily instead of failing with `NoSuchDevice`. The
+    /// mode methods used to validate against the cache without fetching
+    /// first, so a device present in the list but missing from the
+    /// cache (a tolerated fetch failure during connect) was reported
+    /// as nonexistent.
+    #[tokio::test]
+    async fn mode_op_fetches_missing_descriptor() {
+        let server = MockServer::start().await.unwrap();
+        server
+            .state()
+            .add_device(DeviceId(1), ControllerData::mock_simple("KB", 2))
+            .await;
+        // Withhold the descriptor during connect: the device stays in
+        // the list, its initial fetch fails (tolerated per-device), so
+        // the cache ends up without it.
+        server.state().withhold_descriptor(DeviceId(1)).await;
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+        assert!(client.device_ids().await.contains(&DeviceId(1)));
+
+        // The fetch works now; set_mode must re-fetch on its own
+        // (no prior controller_data() call — the cache is still empty).
+        server.state().release_descriptor(DeviceId(1)).await;
+        let local = ControllerData::mock_simple("KB", 2);
+        client
+            .set_mode(DeviceId(1), 0, &local.modes[0])
+            .await
+            .unwrap();
+        // The write resolves once the bytes are in the kernel; the mock
+        // reads them asynchronously, so poll briefly for the log entry.
+        let mut saw_update_mode = false;
+        for _ in 0..400 {
+            saw_update_mode = server
+                .state()
+                .received()
+                .await
+                .iter()
+                .any(|(p, d, _)| *p == PacketId::UpdateMode && *d == DeviceId(1));
+            if saw_update_mode {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(saw_update_mode, "UpdateMode never reached the wire");
 
         server.shutdown().await;
     }

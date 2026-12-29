@@ -9,7 +9,6 @@ use crate::protocol::packets::{UpdateLeds, UpdateSingleLed, UpdateZoneLeds};
 use crate::protocol::{ByteWriter, Color, DeviceId, PacketId};
 use crate::session::errors::Error;
 use crate::session::handle::{actor_gone, Client};
-use crate::session::snapshot::Freshness;
 use crate::session::validation::Target;
 
 impl Client {
@@ -29,12 +28,11 @@ impl Client {
     /// fails with [`crate::session::ValidationError`] and the session stays
     /// healthy.
     pub async fn set_leds(&self, device: DeviceId, colors: &[Color]) -> Result<(), Error> {
-        ensure_layout_ready(self, device).await?;
-        // The descriptor may have been fetched by ensure_layout_ready
-        // (or refreshed by an event) — take the count from the snapshot
-        // *after* it, never from a stale pre-fetch one.
-        let snap = self.snapshot().await;
-        let count = snap.controller(device).map_or(0, |c| c.leds.len());
+        // Size the packet against the descriptor `ensure_descriptor`
+        // returned — it is post-fetch/post-event by construction, never a
+        // stale pre-fetch snapshot.
+        let desc = self.ensure_descriptor(device).await?;
+        let count = desc.leds.len();
         if count == 0 {
             return Err(Error::Validation(
                 crate::session::errors::ValidationError::NoLeds(device),
@@ -87,7 +85,7 @@ impl Client {
         zone_idx: i32,
         colors: &[Color],
     ) -> Result<(), Error> {
-        ensure_layout_ready(self, device).await?;
+        self.ensure_descriptor(device).await?;
         let mut w = ByteWriter::new();
         UpdateZoneLeds::serialize(zone_idx, colors, &mut w).map_err(Error::Protocol)?;
         let payload = w.into_bytes();
@@ -113,10 +111,8 @@ impl Client {
     /// [`crate::session::ValidationError::LedIndex`] and never reaches
     /// the wire.
     pub async fn set_led(&self, device: DeviceId, led_idx: u32, color: Color) -> Result<(), Error> {
-        ensure_layout_ready(self, device).await?;
-        // Count from the post-ensure snapshot.
-        let snap = self.snapshot().await;
-        let count = snap.controller(device).map_or(0, |c| c.leds.len());
+        let desc = self.ensure_descriptor(device).await?;
+        let count = desc.leds.len();
         if count == 0 {
             return Err(Error::Validation(
                 crate::session::errors::ValidationError::NoLeds(device),
@@ -148,10 +144,8 @@ impl Client {
     /// descriptor first when it is missing or stale — a packet sized against
     /// a stale layout would silently write the wrong number of colors.
     pub async fn set_all_leds(&self, device: DeviceId, color: Color) -> Result<(), Error> {
-        ensure_layout_ready(self, device).await?;
-        // Count from the post-ensure snapshot.
-        let snap = self.snapshot().await;
-        let count = snap.controller(device).map_or(0, |c| c.leds.len());
+        let desc = self.ensure_descriptor(device).await?;
+        let count = desc.leds.len();
         if count == 0 {
             return Err(Error::Validation(
                 crate::session::errors::ValidationError::NoLeds(device),
@@ -169,25 +163,5 @@ impl Client {
             Some((Target::AllLeds, Some(count))),
         )
         .await
-    }
-}
-
-/// Ensure the cached layout for `device` is usable.
-///
-/// - Missing entry → fetch from the wire (and cache).
-/// - `Stale` → fetch fresh data (a wrong-sized packet is never sent).
-/// - `Confirmed` / `PendingWrite` → use as-is.
-async fn ensure_layout_ready(client: &Client, device: DeviceId) -> Result<(), Error> {
-    let freshness = client.freshness(device).await;
-    match freshness {
-        Some(Freshness::Stale) | None => {
-            // Stale or absent: fetch the authoritative descriptor.
-            let _ = client.controller_data(device).await?;
-            Ok(())
-        }
-        Some(_) => {
-            // Confirmed or PendingWrite: layout is trustworthy.
-            Ok(())
-        }
     }
 }

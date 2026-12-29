@@ -538,10 +538,10 @@ impl Actor {
 
         // Download every missing descriptor before the session is
         // usable. Without this the cache is empty right after connect and
-        // the first geometry-dependent call (set_custom_mode, set_leds,
-        // …) fails with NoSuchDevice; the handle side also reads LED
-        // counts from the snapshot. A failed fetch is not fatal: the
-        // device falls back to lazy fetching (`ensure_layout_ready`).
+        // the first geometry-dependent call (set_leds, set_mode, …)
+        // would pay a lazy fetch of its own; the handle side also reads
+        // LED counts from the snapshot. A failed fetch is not fatal: the
+        // device falls back to lazy fetching (`ensure_descriptor`).
         self.fetch_missing_descriptors().await?;
 
         self.publish_snapshot();
@@ -660,10 +660,13 @@ impl Actor {
                 self.control_queue.push_back(PendingFrame { bytes, reply });
                 // Cache-mutating packets (resize/configure/…) change
                 // the server-side structure; mark the descriptor Stale
-                // *before* the write lands so the next layout-dependent
-                // call re-fetches instead of acting on a possibly wrong
-                // cached layout. The old code stayed Confirmed through a
-                // zone resize and then sent wrong-sized LED packets.
+                // before the write lands. A stock OpenRGB server then
+                // pushes the new full descriptor via its update signal,
+                // which clears the mark on arrival; if nothing signals
+                // (silent server, or a write the server ignores), the
+                // next layout-dependent call re-fetches and
+                // self-heals. Either way a wrong-sized packet is never
+                // sent on the strength of a possibly-wrong cache.
                 if packet.mutates_cache() {
                     self.freshness.insert(device, Freshness::Stale);
                     self.publish_snapshot();
@@ -755,7 +758,7 @@ impl Actor {
         // The geometry may have changed server-side (resize/config/…)
         // and the cache has not been re-fetched yet — refuse instead of
         // validating against a possibly wrong layout. The handle side
-        // re-fetches on Stale (`ensure_layout_ready`), so this is a
+        // re-fetches on Stale (`ensure_descriptor`), so this is a
         // backstop for direct `send_control` callers.
         if self.freshness.get(&device) == Some(&Freshness::Stale) {
             return Err(Error::Validation(ValidationError::LayoutUnavailable(

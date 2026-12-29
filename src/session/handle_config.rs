@@ -11,7 +11,6 @@ use crate::protocol::packets::{configure, configure_zone, ZoneData, ZoneSegment}
 use crate::protocol::{ByteWriter, DeviceId, PacketId};
 use crate::session::errors::{Error, ValidationError};
 use crate::session::handle::Client;
-use crate::session::snapshot::Freshness;
 use crate::session::validation::Target;
 
 impl Client {
@@ -26,7 +25,7 @@ impl Client {
     /// automatically, and drops the cached entry on a rejecting `Ack` —
     /// no manual cache juggling is needed by the caller.
     pub async fn set_hidden(&self, device: DeviceId, hidden: bool) -> Result<(), Error> {
-        self.ensure_fresh(device).await?;
+        self.ensure_descriptor(device).await?;
         let mut w = ByteWriter::new();
         configure::serialize_set_hidden(hidden, &mut w);
         let payload = w.into_bytes();
@@ -48,7 +47,7 @@ impl Client {
         new_flags: u32,
         display_name: &str,
     ) -> Result<(), Error> {
-        let controller = self.ensure_fresh(device).await?;
+        let controller = self.ensure_descriptor(device).await?;
         if controller.flags & controller_flag::MANUALLY_CONFIGURABLE_NAME == 0 {
             return Err(Error::Validation(ValidationError::FeatureNotSupported(
                 device,
@@ -73,7 +72,7 @@ impl Client {
         device: DeviceId,
         json: &str,
     ) -> Result<(), Error> {
-        let controller = self.ensure_fresh(device).await?;
+        let controller = self.ensure_descriptor(device).await?;
         if controller.flags & controller_flag::MANUALLY_CONFIGURABLE_DEVICE_SPECIFIC == 0 {
             return Err(Error::Validation(ValidationError::FeatureNotSupported(
                 device,
@@ -103,7 +102,7 @@ impl Client {
         zone_idx: i32,
         json: &str,
     ) -> Result<(), Error> {
-        let controller = self.ensure_fresh(device).await?;
+        let controller = self.ensure_descriptor(device).await?;
         if controller.flags & controller_flag::MANUALLY_CONFIGURABLE_DEVICE_SPECIFIC == 0 {
             return Err(Error::Validation(ValidationError::FeatureNotSupported(
                 device,
@@ -142,7 +141,7 @@ impl Client {
         zone_idx: i32,
         new_size: i32,
     ) -> Result<(), Error> {
-        let controller = self.ensure_fresh(device).await?;
+        let controller = self.ensure_descriptor(device).await?;
         let idx = usize::try_from(zone_idx).map_err(|_| ValidationError::NegativeValue {
             field: "zone_idx",
             value: i64::from(zone_idx),
@@ -179,7 +178,7 @@ impl Client {
     ///
     /// Requires `zone_flag::MANUALLY_CONFIGURABLE_SEGMENTS` on the zone.
     pub async fn clear_segments(&self, device: DeviceId, zone_idx: i32) -> Result<(), Error> {
-        let controller = self.ensure_fresh(device).await?;
+        let controller = self.ensure_descriptor(device).await?;
         Self::require_zone_flag(
             device,
             &controller,
@@ -207,7 +206,7 @@ impl Client {
         zone_idx: i32,
         segment: &ZoneSegment,
     ) -> Result<(), Error> {
-        let controller = self.ensure_fresh(device).await?;
+        let controller = self.ensure_descriptor(device).await?;
         Self::require_zone_flag(
             device,
             &controller,
@@ -241,7 +240,7 @@ impl Client {
         zone_idx: i32,
         zone: &ZoneData,
     ) -> Result<(), Error> {
-        let controller = self.ensure_fresh(device).await?;
+        let controller = self.ensure_descriptor(device).await?;
         let any_configurable = zone_flag::MANUALLY_CONFIGURABLE_SIZE
             | zone_flag::MANUALLY_CONFIGURABLE_SIZE_EFFECTS_ONLY
             | zone_flag::MANUALLY_CONFIGURABLE_NAME
@@ -264,23 +263,6 @@ impl Client {
     }
 
     // ── Helpers ─────────────────────────────────────────────────────────
-
-    /// Return a cached descriptor, fetching from the wire when missing or
-    /// stale (a config call with no descriptor to check flags against is
-    /// useless).
-    async fn ensure_fresh(
-        &self,
-        device: DeviceId,
-    ) -> Result<std::sync::Arc<crate::protocol::packets::ControllerData>, Error> {
-        let snap = self.snapshot().await;
-        let stale = matches!(snap.freshness(device), Some(Freshness::Stale) | None);
-        if stale || !snap.controllers.contains_key(&device) {
-            return self.controller_data(device).await;
-        }
-        Ok(std::sync::Arc::clone(
-            snap.controllers.get(&device).expect("checked above"),
-        ))
-    }
 
     /// Check a capability flag on a zone's descriptor.
     fn require_zone_flag(

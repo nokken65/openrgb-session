@@ -227,6 +227,32 @@ impl Client {
         rx.await.map_err(actor_gone)?
     }
 
+    /// Return the cached descriptor for `device`, fetching it from the
+    /// wire when it is missing or stale.
+    ///
+    /// The single "layout ready" gate for geometry-dependent operations:
+    /// a call that validates against the cached layout must never see a
+    /// missing descriptor (which would surface as a misleading
+    /// `NoSuchDevice`) or a stale one (refused with `LayoutUnavailable`).
+    /// A fetch failure propagates — the caller decides whether it is
+    /// fatal for that call.
+    pub(crate) async fn ensure_descriptor(
+        &self,
+        device: DeviceId,
+    ) -> Result<Arc<ControllerData>, Error> {
+        let snap = self.snapshot().await;
+        if matches!(snap.freshness(device), Some(Freshness::Stale) | None)
+            || !snap.controllers.contains_key(&device)
+        {
+            return self.controller_data(device).await;
+        }
+        Ok(Arc::clone(
+            snap.controllers
+                .get(&device)
+                .expect("presence checked above"),
+        ))
+    }
+
     /// Pipelined descriptor fetch — internal batch path
     /// behind `ensure_cache_complete`: every request goes on the wire
     /// before the first reply is awaited (~1×RTT for the whole batch).

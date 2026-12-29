@@ -33,6 +33,7 @@
 //! The validator checks geometry (LED count, zone indices, mode indices) against
 //! the cached controller data.
 
+use crate::consts::mode_flag;
 use crate::protocol::{ControllerData, DeviceId};
 use crate::session::errors::ValidationError;
 
@@ -67,7 +68,13 @@ pub enum Target {
     /// Device-specific zone configuration.
     DeviceSpecificZone(i32),
 
-    /// Save mode to flash (mode_idx).
+    /// Save mode to flash (mode_idx). The mode must advertise
+    /// [`mode_flag::CAN_SAVE`] and must not auto-save
+    /// ([`mode_flag::AUTO_SAVES`]) — the server never checks these flags,
+    /// so the gate lives here.
+    ///
+    /// [`mode_flag::CAN_SAVE`]: crate::consts::mode_flag::CAN_SAVE
+    /// [`mode_flag::AUTO_SAVES`]: crate::consts::mode_flag::AUTO_SAVES
     SaveMode(i32),
 
     /// Set custom mode.
@@ -85,6 +92,7 @@ pub enum Target {
 /// - Layout is available (not stale)
 /// - Geometry matches (LED count, zone indices, mode indices)
 /// - Color count matches expected
+/// - Save-mode capability (`CAN_SAVE` set, not `AUTO_SAVES`)
 ///
 /// # Example
 ///
@@ -185,6 +193,23 @@ pub fn validate(
 
         Target::SaveMode(mode_idx) => {
             check_mode_idx(mode_idx, c)?;
+            // The server saves blindly — it never looks at these flags —
+            // so this gate is the only protection against impossible or
+            // pointless flash writes. `check_mode_idx` verified the
+            // bounds, so the index is safe.
+            let mode = &c.modes[mode_idx as usize];
+            if mode.flags & mode_flag::AUTO_SAVES != 0 {
+                return Err(ValidationError::FeatureNotSupported(
+                    device_id,
+                    "mode saves automatically (MODE_FLAG_AUTO_SAVES) — no explicit save needed",
+                ));
+            }
+            if mode.flags & mode_flag::CAN_SAVE == 0 {
+                return Err(ValidationError::FeatureNotSupported(
+                    device_id,
+                    "mode cannot be saved (MODE_FLAG_CAN_SAVE not set)",
+                ));
+            }
         }
 
         Target::CustomMode => {
@@ -295,6 +320,14 @@ mod tests {
             display_name: String::new(),
             configuration: String::new(),
         }
+    }
+
+    /// [`mock_controller`] with its single mode's flags set to
+    /// `mode_flags` (the mock's mode otherwise advertises nothing).
+    fn mock_controller_with_mode_flags(mode_flags: u32) -> ControllerData {
+        let mut c = mock_controller();
+        c.modes[0].flags = mode_flags;
+        c
     }
 
     #[test]
@@ -502,5 +535,57 @@ mod tests {
             }
             _ => panic!("Expected ModeIndex error"),
         }
+    }
+
+    /// A mode without `CAN_SAVE` cannot be persisted — reject before the
+    /// packet is built. (The server never checks this flag itself.)
+    #[test]
+    fn validate_save_mode_requires_can_save_flag() {
+        let c = mock_controller(); // mock's mode flags = 0
+        let result = validate(DeviceId(1), Some(&c), Target::SaveMode(0), None);
+        match result {
+            Err(ValidationError::FeatureNotSupported(id, msg)) => {
+                assert_eq!(id, DeviceId(1));
+                assert!(msg.contains("CAN_SAVE"), "unexpected message: {msg}");
+            }
+            other => panic!("expected FeatureNotSupported, got {other:?}"),
+        }
+    }
+
+    /// A mode that saves automatically makes an explicit save pointless —
+    /// reject with a distinct message. Checked before `CAN_SAVE` so the
+    /// message names the real reason when both flags are involved.
+    #[test]
+    fn validate_save_mode_rejects_auto_save() {
+        let c = mock_controller_with_mode_flags(mode_flag::AUTO_SAVES);
+        let result = validate(DeviceId(1), Some(&c), Target::SaveMode(0), None);
+        match result {
+            Err(ValidationError::FeatureNotSupported(id, msg)) => {
+                assert_eq!(id, DeviceId(1));
+                assert!(msg.contains("AUTO_SAVES"), "unexpected message: {msg}");
+            }
+            other => panic!("expected FeatureNotSupported, got {other:?}"),
+        }
+    }
+
+    /// Both flags set: auto-save wins — it is the more specific reason.
+    #[test]
+    fn validate_save_mode_auto_save_checked_before_can_save() {
+        let c = mock_controller_with_mode_flags(mode_flag::CAN_SAVE | mode_flag::AUTO_SAVES);
+        let result = validate(DeviceId(1), Some(&c), Target::SaveMode(0), None);
+        match result {
+            Err(ValidationError::FeatureNotSupported(_, msg)) => {
+                assert!(msg.contains("AUTO_SAVES"), "unexpected message: {msg}");
+            }
+            other => panic!("expected FeatureNotSupported, got {other:?}"),
+        }
+    }
+
+    /// The happy path: `CAN_SAVE` without `AUTO_SAVES` passes the gate.
+    #[test]
+    fn validate_save_mode_with_can_save_ok() {
+        let c = mock_controller_with_mode_flags(mode_flag::CAN_SAVE);
+        let result = validate(DeviceId(1), Some(&c), Target::SaveMode(0), None);
+        assert!(result.is_ok(), "expected Ok, got {result:?}");
     }
 }

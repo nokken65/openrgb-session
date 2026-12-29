@@ -28,7 +28,18 @@ pub enum Freshness {
     /// Layout-dependent ops should wait or return LayoutUnavailable.
     PendingWrite,
 
-    /// Cache is stale — must re-fetch before layout-dependent ops.
+    /// Cache is stale — layout-dependent ops re-fetch before use.
+    ///
+    /// Set when a write (mode/zone/config change) goes out without
+    /// being followed by the server's layout refresh. A stock OpenRGB
+    /// server (protocol v6) pushes a full descriptor via its update
+    /// signal right after applying such a write, which clears `Stale`
+    /// on arrival — so in practice the entry rarely stays stale for
+    /// long. Against servers that do not signal (or for writes the
+    /// server ignores outright — e.g. resizing a zone that does not
+    /// support manual size), the mark persists until the next
+    /// layout-dependent call, which then costs one extra fetch and
+    /// self-heals. Either way a wrong-sized packet is never sent.
     Stale,
 }
 
