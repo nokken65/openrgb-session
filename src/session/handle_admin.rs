@@ -31,13 +31,13 @@ impl Client {
     /// Profile/settings writes require it; checked client-side so remote
     /// clients fail fast with `ValidationError::NotLocalClient` instead of
     /// paying a round-trip for the server's error ACK.
-    pub async fn is_local_client(&self) -> bool {
+    pub fn is_local_client(&self) -> bool {
         self.server_flags() & server_flag::LOCAL_CLIENT != 0
     }
 
     /// Fail fast unless the server granted local-client status.
-    async fn require_local_client(&self) -> Result<(), Error> {
-        if self.is_local_client().await {
+    fn require_local_client(&self) -> Result<(), Error> {
+        if self.is_local_client() {
             Ok(())
         } else {
             Err(Error::Validation(ValidationError::NotLocalClient))
@@ -59,7 +59,7 @@ impl Client {
     /// Requires local client status — fails fast with
     /// `ValidationError::NotLocalClient` for remote clients.
     pub async fn save_profile(&self, name: &str) -> Result<(), Error> {
-        self.require_local_client().await?;
+        self.require_local_client()?;
         let mut w = ByteWriter::new();
         crate::protocol::packets::serialize_profile_name(name, &mut w)?;
         let payload = w.into_bytes();
@@ -178,7 +178,7 @@ impl Client {
 
     /// Delete a profile by name. Requires local client status.
     pub async fn delete_profile(&self, name: &str) -> Result<(), Error> {
-        self.require_local_client().await?;
+        self.require_local_client()?;
         let mut w = ByteWriter::new();
         crate::protocol::packets::serialize_profile_name(name, &mut w)?;
         let payload = w.into_bytes();
@@ -188,7 +188,7 @@ impl Client {
 
     /// Upload a JSON-formatted profile to the server. Requires local client status.
     pub async fn upload_profile(&self, json: &str) -> Result<(), Error> {
-        self.require_local_client().await?;
+        self.require_local_client()?;
         let mut w = ByteWriter::new();
         crate::protocol::packets::serialize_json(json, &mut w)?;
         let payload = w.into_bytes();
@@ -247,7 +247,7 @@ impl Client {
 
     /// Replace settings (JSON string). Requires local client status.
     pub async fn set_settings(&self, json: &str) -> Result<(), Error> {
-        self.require_local_client().await?;
+        self.require_local_client()?;
         let mut w = ByteWriter::new();
         settings::serialize_settings_json(json, &mut w)?;
         let payload = w.into_bytes();
@@ -257,7 +257,7 @@ impl Client {
 
     /// Merge-patch settings (JSON string). Requires local client status.
     pub async fn modify_settings(&self, json: &str) -> Result<(), Error> {
-        self.require_local_client().await?;
+        self.require_local_client()?;
         let mut w = ByteWriter::new();
         settings::serialize_settings_json(json, &mut w)?;
         let payload = w.into_bytes();
@@ -267,7 +267,7 @@ impl Client {
 
     /// Persist settings to disk. Requires local client status.
     pub async fn save_settings(&self) -> Result<(), Error> {
-        self.require_local_client().await?;
+        self.require_local_client()?;
         self.send_control(PacketId::SaveSettings, DeviceId(0), Vec::new(), None)
             .await
     }

@@ -19,7 +19,7 @@ async fn main() -> Result<(), Error> {
 
     let flags = client.server_flags();
     println!("server_flags = {flags:#x}");
-    println!("local_client = {}", client.is_local_client().await);
+    println!("local_client = {}", client.is_local_client());
 
     if flags & server_flag::SUPPORTS_PROFILEMANAGER == 0 {
         println!("server does not support ProfileManager — aborting");
@@ -35,7 +35,7 @@ async fn main() -> Result<(), Error> {
         println!("  - {p}");
     }
 
-    if !client.is_local_client().await {
+    if !client.is_local_client() {
         println!("not a local client — save/delete/upload skipped");
         return Ok(());
     }

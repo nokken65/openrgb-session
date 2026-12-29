@@ -29,7 +29,7 @@ async fn main() -> Result<(), Error> {
 
     let flags = client.server_flags();
     println!("server_flags = {flags:#x}");
-    println!("local_client = {}", client.is_local_client().await);
+    println!("local_client = {}", client.is_local_client());
 
     // ── Rescan + wait for DetectionComplete ───────────────────────────
     println!("\n[rescan] requesting device rescan...");
@@ -226,7 +226,7 @@ async fn main() -> Result<(), Error> {
             }
         }
 
-        if client.is_local_client().await {
+        if client.is_local_client() {
             // Safe no-op merge: empty JSON object changes nothing.
             println!("  modify_settings(\"{{}}\") (no-op merge)...");
             match client.modify_settings("{}").await {

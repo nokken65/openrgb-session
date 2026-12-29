@@ -248,7 +248,7 @@ async fn live_server_flags_and_local_status() {
 
     println!(
         "live: server_flags = {flags:#x}, local_client = {}",
-        client.is_local_client().await
+        client.is_local_client()
     );
 }
 
@@ -425,7 +425,7 @@ async fn live_profile_roundtrip() {
     let _g = live_lock().lock().await;
     let client = connect().await;
 
-    if !client.is_local_client().await {
+    if !client.is_local_client() {
         println!("live: not a local client — profile test skipped");
         return;
     }
@@ -689,7 +689,7 @@ async fn live_settings_manager_roundtrip() {
         server_val.chars().take(40).collect::<String>()
     );
 
-    if client.is_local_client().await {
+    if client.is_local_client() {
         // Safe no-op merge + save.
         client.modify_settings("{}").await.unwrap();
         client.save_settings().await.unwrap();
