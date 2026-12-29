@@ -218,6 +218,18 @@ impl Client {
         rx.await.map_err(actor_gone)?
     }
 
+    /// Pipelined descriptor fetch (audit v3 §1.1) — internal batch path
+    /// behind `ensure_cache_complete`: every request goes on the wire
+    /// before the first reply is awaited (~1×RTT for the whole batch).
+    /// Per-device problems are tolerated by the actor (healthy devices
+    /// are still cached); a session fault surfaces here.
+    pub(super) async fn controller_data_batch(&self, devices: Vec<DeviceId>) -> Result<(), Error> {
+        let (tx, rx) = oneshot::channel();
+        self.send_cmd(Command::ControllerDataBatch { devices, reply: tx })
+            .await?;
+        rx.await.map_err(actor_gone)?
+    }
+
     /// Refresh the device list from the server.
     pub async fn refresh_device_ids(&self) -> Result<(), Error> {
         let (tx, rx) = oneshot::channel();
@@ -228,13 +240,13 @@ impl Client {
 
     /// Resync: refresh IDs + re-fetch descriptors; report changes.
     ///
-    /// **Latency (audit F3):** one in-flight request at a time is a
-    /// deliberate design choice, so a resync costs *N+1 sequential round
-    /// trips* (the ID list + one descriptor fetch per device) — budget
-    /// roughly `N × RTT` on top of the localhost baseline. For 10+
-    /// devices prefer reacting to [`Event::DeviceListUpdated`] /
-    /// `DetectionComplete` and resyncing only when the set actually
-    /// changed.
+    /// **Latency (audit v3 §1.1):** the ID list is one round trip, then
+    /// all descriptor requests are *pipelined* — every request goes on
+    /// the wire before the first reply is awaited — so a resync of N
+    /// devices costs ~2×RTT (list + batch) instead of N+1 sequential
+    /// round trips. For 10+ devices prefer reacting to
+    /// [`Event::DeviceListUpdated`] / `DetectionComplete` and resyncing
+    /// only when the set actually changed.
     ///
     /// The resync is **all-or-nothing**: if the refresh or any descriptor
     /// fetch fails, the previous state is restored intact and the error

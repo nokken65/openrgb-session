@@ -181,6 +181,19 @@ pub enum Command {
         reply: oneshot::Sender<Result<Arc<ControllerData>, Error>>,
     },
 
+    /// Pipelined descriptor fetch (audit v3 §1.1): every request goes on
+    /// the wire *before* the first reply is awaited, so a batch of N
+    /// devices costs ~1×RTT instead of N sequential round trips.
+    ControllerDataBatch {
+        /// Devices to fetch (duplicates are harmless — the second reply
+        /// for a device is routed through the event path).
+        devices: Vec<DeviceId>,
+        /// Resolves with the batch outcome: healthy devices are cached;
+        /// per-device parse/rejection problems surface as the first error
+        /// (the session stays healthy for those), session faults abort.
+        reply: oneshot::Sender<Result<(), Error>>,
+    },
+
     /// Refresh the device list from the server.
     RefreshDeviceIds {
         /// Resolves when done.
@@ -708,15 +721,24 @@ impl Actor {
     /// whole connect/refresh.
     async fn fetch_missing_descriptors(&mut self) -> Result<(), Error> {
         let ids = self.ids.clone();
-        for id in ids {
-            if self.cache.contains_key(&id) {
-                continue;
-            }
-            if let Err(e) = self.fetch_controller_data(id).await {
-                log::warn!("failed to fetch descriptor for {id:?}: {e}");
-            }
-            if self.read.is_none() || self.write.is_none() {
-                return Err(Error::Session(SessionFault::Shutdown));
+        // §1.1: one pipelined batch instead of N sequential round trips.
+        let missing: Vec<DeviceId> = ids
+            .iter()
+            .copied()
+            .filter(|id| !self.cache.contains_key(id))
+            .collect();
+        if !missing.is_empty() {
+            if let Err(e) = self.fetch_controller_data_batch(&missing).await {
+                // A *session* fault (timeout/EoF) drops the socket —
+                // surface Shutdown so the caller retries the whole
+                // connect/refresh. Per-device problems (unparseable
+                // reply, rejection) are logged inside the batch and
+                // skipped here: lazy fetching on the handle side covers
+                // them, and one bad device must not fail the refresh.
+                if self.read.is_none() || self.write.is_none() {
+                    return Err(Error::Session(SessionFault::Shutdown));
+                }
+                log::warn!("descriptor batch fetch: {e}");
             }
         }
         Ok(())
@@ -851,6 +873,11 @@ impl Actor {
                 let _ = reply.send(result);
             }
 
+            Command::ControllerDataBatch { devices, reply } => {
+                let result = self.fetch_controller_data_batch(&devices).await;
+                let _ = reply.send(result);
+            }
+
             Command::RefreshDeviceIds { reply } => {
                 // C6: a refresh guarantees the snapshot is *usable* —
                 // ids and their descriptors (live tests and examples
@@ -951,21 +978,157 @@ impl Actor {
         Ok(arc)
     }
 
-    /// Send a request and await its reply, bounded by the request deadline.
+    /// Pipelined descriptor fetch (audit v3 §1.1): every
+    /// `RequestControllerData` goes out *before* the first reply is
+    /// awaited, so a resync/refresh of N devices costs ~1×RTT for the
+    /// batch instead of N sequential round trips. Replies are matched by
+    /// the (packet_id, device) pair in the header — the server's
+    /// per-client send queue answers in order, but header matching keeps
+    /// correctness independent of that.
     ///
-    /// A timeout is [`SessionFault::RequestTimeout`] — the session is
-    /// dropped (the server may have received the request, and a late reply
-    /// would be indistinguishable from one to a future request).
+    /// Timeout: `request_timeout` acts as an *idle* deadline, reset on
+    /// every received frame — a batch of N slow-but-alive devices does
+    /// not have to fit one request window, while a server that goes
+    /// silent mid-batch still faults the session.
     ///
-    /// The socket halves are borrowed from `self` per iteration (never
-    /// taken — audit C2), and frame reads go through the persistent
-    /// framer, so a timeout drop loses no stream bytes (audit C1).
-    async fn request_on_wire(
+    /// Per-device problems (unparseable reply, rejecting Ack) do not
+    /// abort the batch: the device stays uncached and the first error is
+    /// returned once every reply arrived (callers decide — resync rolls
+    /// back, searches tolerate). Session faults (timeout, IO, socket
+    /// death) fault the session and abort immediately.
+    async fn fetch_controller_data_batch(&mut self, ids: &[DeviceId]) -> Result<(), Error> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        // One payload for every request: the protocol version (P1).
+        let mut w = ByteWriter::new();
+        w.write_u32(handshake::PROTOCOL_VERSION);
+        let payload = w.into_bytes();
+
+        let mut pending: HashSet<DeviceId> = ids.iter().copied().collect();
+        for id in ids {
+            self.send_request_frame(PacketId::RequestControllerData, *id, &payload)
+                .await?;
+        }
+
+        let deadline = tokio::time::sleep(self.cfg.request_timeout);
+        tokio::pin!(deadline);
+        let mut first_err: Option<Error> = None;
+        while !pending.is_empty() {
+            enum BatchTick {
+                Frame(Result<(Header, Vec<u8>), Error>),
+                Timeout,
+            }
+            let tick = tokio::select! {
+                frame = self.next_frame() => BatchTick::Frame(frame),
+                _ = &mut deadline => BatchTick::Timeout,
+            };
+            match tick {
+                BatchTick::Frame(Ok((header, body))) => {
+                    self.shared
+                        .stats
+                        .bytes_rx
+                        .fetch_add((header.packet_size as u64) + 16, Ordering::Relaxed);
+                    // Any progress extends the batch window (idle deadline).
+                    deadline
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + self.cfg.request_timeout);
+
+                    // An Ack for one of the pending requests resolves it
+                    // exactly like in `request_on_wire`: OK status → the
+                    // data never arrived, non-OK → server rejection.
+                    if header.packet_id == PacketId::Ack {
+                        if let Some((acked, status)) = parse_ack_pair(&body) {
+                            if acked == PacketId::RequestControllerData.as_raw()
+                                && pending.contains(&header.device_id)
+                            {
+                                let device = header.device_id;
+                                let _ = self.handle_frame(header, body);
+                                pending.remove(&device);
+                                let e = if status == 0 {
+                                    Error::Protocol(
+                                        crate::error::ProtocolError::EmptyAckForDataRequest,
+                                    )
+                                } else {
+                                    Error::ServerRejected {
+                                        packet: PacketId::RequestControllerData,
+                                        device,
+                                        status: AckStatus::from_raw(status),
+                                    }
+                                };
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    if header.packet_id == PacketId::RequestControllerData
+                        && pending.remove(&header.device_id)
+                    {
+                        let mut r = ByteReader::new(&body);
+                        match ControllerData::parse(&mut r) {
+                            Ok(data) => {
+                                if !r.is_empty() {
+                                    log::warn!(
+                                        "{} trailing bytes in ControllerData",
+                                        r.remaining()
+                                    );
+                                }
+                                self.cache_controller_data(header.device_id, Arc::new(data));
+                            }
+                            Err(e) => {
+                                log::warn!(
+                                    "unparseable ControllerData for {:?}: {e}",
+                                    header.device_id
+                                );
+                                if first_err.is_none() {
+                                    first_err = Some(Error::Protocol(e));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    // Not a reply — event/push path. Auto-ACKs go through
+                    // the bounded outbound drain (§2.2: never inline).
+                    if let Some(ack) = self.handle_frame(header, body) {
+                        let (tx, _rx) = oneshot::channel();
+                        self.control_queue.push_back(PendingFrame {
+                            bytes: ack,
+                            reply: tx,
+                        });
+                        self.drain_outbound().await;
+                        if self.write.is_none() {
+                            return Err(Error::Session(SessionFault::Shutdown));
+                        }
+                    }
+                }
+                BatchTick::Frame(Err(e)) => return Err(e),
+                BatchTick::Timeout => {
+                    let e = Error::Session(SessionFault::RequestTimeout(self.cfg.request_timeout));
+                    let clone = e.clone_err();
+                    self.on_fault(e);
+                    return Err(clone);
+                }
+            }
+        }
+        self.publish_snapshot();
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Write one request frame: size check (P5), header + payload, tx
+    /// stats. The reply wait lives in [`request_on_wire`] /
+    /// [`fetch_controller_data_batch`] — splitting the two lets a batch
+    /// put *all* requests on the wire before awaiting any reply.
+    async fn send_request_frame(
         &mut self,
         packet: PacketId,
         device: DeviceId,
         payload: &[u8],
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<(), Error> {
         // P5: one size check for every writer path.
         let size = framing::check_frame_size(payload.len())?;
         {
@@ -986,6 +1149,25 @@ impl Actor {
             .stats
             .bytes_tx
             .fetch_add(16 + payload.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Send a request and await its reply, bounded by the request deadline.
+    ///
+    /// A timeout is [`SessionFault::RequestTimeout`] — the session is
+    /// dropped (the server may have received the request, and a late reply
+    /// would be indistinguishable from one to a future request).
+    ///
+    /// The socket halves are borrowed from `self` per iteration (never
+    /// taken — audit C2), and frame reads go through the persistent
+    /// framer, so a timeout drop loses no stream bytes (audit C1).
+    async fn request_on_wire(
+        &mut self,
+        packet: PacketId,
+        device: DeviceId,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        self.send_request_frame(packet, device, payload).await?;
 
         let deadline = tokio::time::sleep(self.cfg.request_timeout);
         tokio::pin!(deadline);
@@ -1368,9 +1550,11 @@ impl Actor {
     async fn resync_fetch_all(&mut self) -> Result<(), Error> {
         self.refresh_ids_internal().await?;
         let ids = self.ids.clone();
-        for id in ids {
-            self.fetch_controller_data(id).await?;
-        }
+        // §1.1: pipeline the descriptor fetches — ~1×RTT for the whole
+        // batch instead of N sequential round trips. Any error (session
+        // fault or per-device problem) aborts; resync_internal rolls the
+        // state back.
+        self.fetch_controller_data_batch(&ids).await?;
         Ok(())
     }
 
@@ -2431,6 +2615,276 @@ mod tests {
 
             // The server task carries the assertions; awaiting it fails
             // the test on a panic.
+            server.await.unwrap();
+        }
+
+        /// §1.1 (audit v3) regression: descriptor fetches must be
+        /// *pipelined* — every `RequestControllerData` of a batch has to
+        /// arrive before the first reply goes out. This server withholds
+        /// each batch's answers until it has seen all three requests; the
+        /// old sequential code deadlocks against it (request 2 is only
+        /// sent after reply 1), so a regression fails fast via the
+        /// request timeout instead of passing.
+        #[tokio::test]
+        async fn resync_pipelines_descriptor_requests() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+
+                // Handshake: answer the protocol request, then the client
+                // flags (same shape as the A5 test above).
+                loop {
+                    let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                        .await
+                        .unwrap();
+                    match header.packet_id {
+                        PacketId::RequestProtocolVersion => {
+                            let mut w = ByteWriter::new();
+                            w.write_u32(handshake::PROTOCOL_VERSION);
+                            let payload = w.into_bytes();
+                            let h = Header::new(
+                                PacketId::RequestProtocolVersion,
+                                DeviceId(0),
+                                payload.len() as u32,
+                            );
+                            stream.write_all(&h.serialize()).await.unwrap();
+                            stream.write_all(&payload).await.unwrap();
+                        }
+                        PacketId::SetClientFlags => {
+                            let mut w = ByteWriter::new();
+                            w.write_u32(0);
+                            let payload = w.into_bytes();
+                            let h = Header::new(
+                                PacketId::SetServerFlags,
+                                DeviceId(0),
+                                payload.len() as u32,
+                            );
+                            stream.write_all(&h.serialize()).await.unwrap();
+                            stream.write_all(&payload).await.unwrap();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Two batches of three descriptor requests (initial sync
+                // + resync), each answered only once *all three* have
+                // arrived — pipelining made observable.
+                let mut batch: Vec<DeviceId> = Vec::new();
+                let mut rounds = 0;
+                while rounds < 2 {
+                    let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                        .await
+                        .unwrap();
+                    match header.packet_id {
+                        PacketId::RequestControllerCount => {
+                            let list = ControllerList {
+                                device_ids: vec![DeviceId(1), DeviceId(2), DeviceId(3)],
+                            };
+                            let mut w = ByteWriter::new();
+                            list.serialize(&mut w).unwrap();
+                            let payload = w.into_bytes();
+                            let h = Header::new(
+                                PacketId::RequestControllerCount,
+                                header.device_id,
+                                payload.len() as u32,
+                            );
+                            stream.write_all(&h.serialize()).await.unwrap();
+                            stream.write_all(&payload).await.unwrap();
+                        }
+                        PacketId::RequestControllerData => {
+                            batch.push(header.device_id);
+                            if batch.len() < 3 {
+                                continue;
+                            }
+                            // All three arrived before any answer — now
+                            // reply to all of them (header-matched).
+                            for dev in batch.drain(..) {
+                                let data =
+                                    ControllerData::mock_simple(&format!("Dev{}", dev.raw()), 0);
+                                let mut w = ByteWriter::new();
+                                data.serialize(&mut w).unwrap();
+                                let payload = w.into_bytes();
+                                let h = Header::new(
+                                    PacketId::RequestControllerData,
+                                    dev,
+                                    payload.len() as u32,
+                                );
+                                stream.write_all(&h.serialize()).await.unwrap();
+                                stream.write_all(&payload).await.unwrap();
+                            }
+                            rounds += 1;
+                        }
+                        other => panic!("unexpected packet {other:?}"),
+                    }
+                }
+            });
+
+            let client = Client::connect_with(SessionConfig {
+                addr: addr.into(),
+                request_timeout: Duration::from_secs(2),
+                ..Default::default()
+            })
+            .await
+            .expect("initial sync must pipeline its descriptor batch");
+
+            let changes = client
+                .resync()
+                .await
+                .expect("resync must pipeline its descriptor batch");
+            // Nothing changed between the two identical fetch rounds.
+            assert!(changes.added.is_empty() && changes.removed.is_empty());
+            assert_eq!(changes.unchanged.len(), 3);
+
+            server.await.unwrap();
+        }
+
+        /// §1.1 batch semantics: a per-device problem (unparseable reply)
+        /// surfaces as an error *after* the whole batch was collected, and
+        /// resync rolls the state back intact (audit A6) — the old entry
+        /// for the broken device survives.
+        #[tokio::test]
+        async fn resync_batch_device_error_rolls_back() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+
+                // Handshake (same shape as above).
+                loop {
+                    let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                        .await
+                        .unwrap();
+                    match header.packet_id {
+                        PacketId::RequestProtocolVersion => {
+                            let mut w = ByteWriter::new();
+                            w.write_u32(handshake::PROTOCOL_VERSION);
+                            let payload = w.into_bytes();
+                            let h = Header::new(
+                                PacketId::RequestProtocolVersion,
+                                DeviceId(0),
+                                payload.len() as u32,
+                            );
+                            stream.write_all(&h.serialize()).await.unwrap();
+                            stream.write_all(&payload).await.unwrap();
+                        }
+                        PacketId::SetClientFlags => {
+                            let mut w = ByteWriter::new();
+                            w.write_u32(0);
+                            let payload = w.into_bytes();
+                            let h = Header::new(
+                                PacketId::SetServerFlags,
+                                DeviceId(0),
+                                payload.len() as u32,
+                            );
+                            stream.write_all(&h.serialize()).await.unwrap();
+                            stream.write_all(&payload).await.unwrap();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Round 0 (initial sync): both devices answer validly with
+                // the names the test asserts after rollback. Round 1
+                // (resync): device 1 valid, device 2 answers garbage.
+                let mut round = 0;
+                let mut batch: Vec<(DeviceId, Vec<u8>)> = Vec::new();
+                while round < 2 {
+                    let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                        .await
+                        .unwrap();
+                    match header.packet_id {
+                        PacketId::RequestControllerCount => {
+                            let list = ControllerList {
+                                device_ids: vec![DeviceId(1), DeviceId(2)],
+                            };
+                            let mut w = ByteWriter::new();
+                            list.serialize(&mut w).unwrap();
+                            let payload = w.into_bytes();
+                            let h = Header::new(
+                                PacketId::RequestControllerCount,
+                                header.device_id,
+                                payload.len() as u32,
+                            );
+                            stream.write_all(&h.serialize()).await.unwrap();
+                            stream.write_all(&payload).await.unwrap();
+                        }
+                        PacketId::RequestControllerData => {
+                            batch.push((header.device_id, Vec::new()));
+                            if batch.len() < 2 {
+                                continue;
+                            }
+                            for (dev, _) in batch.drain(..) {
+                                let garbage = round == 1 && dev == DeviceId(2);
+                                let data = ControllerData::mock_simple(
+                                    &format!(
+                                        "{}{}",
+                                        if round == 0 { "Init" } else { "Res" },
+                                        dev.raw()
+                                    ),
+                                    0,
+                                );
+                                let mut w = ByteWriter::new();
+                                if garbage {
+                                    // Lies about its size: unparseable.
+                                    w.write_u32(0xFFFF_FFFF);
+                                } else {
+                                    data.serialize(&mut w).unwrap();
+                                }
+                                let payload = w.into_bytes();
+                                let h = Header::new(
+                                    PacketId::RequestControllerData,
+                                    dev,
+                                    payload.len() as u32,
+                                );
+                                stream.write_all(&h.serialize()).await.unwrap();
+                                stream.write_all(&payload).await.unwrap();
+                            }
+                            round += 1;
+                        }
+                        other => panic!("unexpected packet {other:?}"),
+                    }
+                }
+            });
+
+            let client = Client::connect_with(SessionConfig {
+                addr: addr.into(),
+                request_timeout: Duration::from_secs(2),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            // Initial sync cached both descriptors ("Init1"/"Init2").
+            assert_eq!(
+                client.cached_controller(DeviceId(2)).await.unwrap().name,
+                "Init2"
+            );
+
+            let err = client
+                .resync()
+                .await
+                .expect_err("garbage reply must fail the resync");
+            assert!(
+                matches!(err, Error::Protocol(_)),
+                "expected a protocol error, got {err:?}"
+            );
+
+            // Rollback: the pre-resync entry survives (the batch collected
+            // *all* replies, then resync restored the previous state).
+            let cached = client.cached_controller(DeviceId(2)).await.unwrap();
+            assert_eq!(cached.name, "Init2", "rollback must restore the old entry");
+
+            // The session stayed healthy (a per-device problem is not a
+            // fault) — a second resync round would work; just prove the
+            // handle is still usable.
+            let _ = client.snapshot().await;
+
+            // The server task carries the round assertions; awaiting it
+            // fails the test on a panic.
             server.await.unwrap();
         }
 

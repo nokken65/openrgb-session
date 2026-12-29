@@ -29,10 +29,15 @@
 //! 4. **One validation point** — every write (single or batch) passes
 //!    [`validation::validate`] against the cached geometry before the
 //!    first byte is serialized.
-//! 5. **One in-flight request at a time** — the actor serializes requests,
-//!    so the (packet_id, device_id) ambiguity between concurrent requests
-//!    cannot arise; a request timeout invalidates the session
-//!    ([`SessionFault::RequestTimeout`]) and the actor reconnects.
+//! 5. **Serialized commands, pipelined batches** — the actor processes
+//!    one *command* at a time, so no two commands can interleave their
+//!    state changes. Within a command, descriptor fetches pipeline
+//!    (audit v3 §1.1): every request goes on the wire before the first
+//!    reply is awaited, and replies are matched by the (packet_id,
+//!    device_id) header pair — unique per in-flight batch — so the
+//!    ambiguity between concurrent requests still cannot arise. A request
+//!    timeout invalidates the session ([`SessionFault::RequestTimeout`])
+//!    and the actor reconnects.
 //! 6. **Bounded write deadlines** — a fired write deadline is a session
 //!    fault ([`SessionFault::WriteTimeout`]): the kernel may have taken
 //!    part of the frame, so "not delivered" cannot be claimed and

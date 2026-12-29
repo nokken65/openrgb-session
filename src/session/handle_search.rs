@@ -6,10 +6,12 @@
 //! list is synced first so searches don't miss devices just because their
 //! descriptor hasn't been fetched yet.
 //!
-//! **Latency (audit F3):** the completeness sync costs *N sequential
-//! round trips* (one in-flight request at a time is a deliberate design
-//! choice) — budget roughly `N × RTT` on a cold cache. Once the
-//! descriptors are cached, searches are pure snapshot scans with no I/O.
+//! **Latency (audit v3 §1.1):** the completeness sync is *pipelined* —
+//! the actor sends every descriptor request before awaiting the first
+//! reply, so a cold-cache search costs ~1×RTT for the whole batch (the
+//! pre-pipelining code paid `N × RTT`, one in-flight request at a time).
+//! Once the descriptors are cached, searches are pure snapshot scans
+//! with no I/O.
 //!
 //! **Determinism (audit A10):** the snapshot stores descriptors in a
 //! `BTreeMap` keyed by [`DeviceId`], so every scan runs in ascending
@@ -84,15 +86,18 @@ impl Client {
     async fn ensure_cache_complete(&self) -> Result<(), Error> {
         let snap = self.snapshot().await;
         let missing = snap.ids.iter().any(|id| !snap.controllers.contains_key(id));
-        drop(snap);
-        if missing {
-            // Fetch each descriptor; a failed fetch leaves that device
-            // unsearchable but doesn't fail the whole search.
-            let ids: Vec<DeviceId> = self.device_ids().await.to_vec();
-            for id in ids {
-                let _ = self.controller_data(id).await;
-            }
+        if !missing {
+            return Ok(());
         }
+        let ids: Vec<DeviceId> = snap.ids.iter().copied().collect();
+        drop(snap);
+        // §1.1 (audit v3): one *pipelined* command — the actor puts every
+        // request on the wire before awaiting the first reply, so the
+        // completeness sync costs ~1×RTT for the whole batch instead of
+        // N sequential round trips. A failed fetch leaves that device
+        // unsearchable but doesn't fail the whole search (per-device
+        // tolerance lives in the actor's batch path).
+        let _ = self.controller_data_batch(ids).await;
         Ok(())
     }
 }
