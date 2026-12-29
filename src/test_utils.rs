@@ -415,6 +415,31 @@ async fn handle_connection(
                         log::debug!("MockServer: client write failed, closing connection");
                         break;
                     }
+                    // The real server answers every steady-state data
+                    // reply with a completion Ack right behind it
+                    // (`[data][Ack]`), and the client's reply wait
+                    // reads it as part of the reply envelope. Mirror
+                    // that here so the mock exercises the production
+                    // path; the withhold-rejection path already
+                    // answers with an Ack and is not double-acked
+                    // (`resp_id` would be `PacketId::Ack`).
+                    let wants_ack = matches!(
+                        resp_id,
+                        PacketId::RequestControllerCount | PacketId::RequestControllerData
+                    );
+                    if wants_ack {
+                        let mut aw = ByteWriter::new();
+                        aw.write_u32(header.packet_id.as_raw());
+                        aw.write_u32(0); // status ok
+                        let ack = aw.into_bytes();
+                        let ah = Header::new(PacketId::Ack, header.device_id, ack.len() as u32);
+                        if w.write_all(&ah.serialize()).await.is_err()
+                            || w.write_all(&ack).await.is_err()
+                        {
+                            log::debug!("MockServer: client write failed, closing connection");
+                            break;
+                        }
+                    }
                 }
             }
             Err(e) => {

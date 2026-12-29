@@ -9,6 +9,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 
@@ -21,6 +22,34 @@ use crate::session::framing;
 use crate::session::handshake;
 
 use super::{auto_ack_bytes, parse_ack_pair, Actor, PendingFrame};
+
+/// How long a reply wait keeps reading after its data frame has
+/// arrived, looking for the server's completion Ack (the *reply
+/// envelope*).
+///
+/// The server answers every v6 request with `[data][Ack]`: the Ack
+/// leaves right after the data frame, so it is the next thing on the
+/// wire. Consuming it *inside* the wait — instead of leaving it
+/// inbound — keeps the stream clean: the next request of the same
+/// (packet_id, device) kind never has to tell a stale completion Ack
+/// from its own rejection, which the header alone cannot do.
+///
+/// Expiry is not an error: the data arrived, so the wait resolves
+/// with it. A peer that never sends the completion Ack costs one
+/// window of latency per request; an Ack that shows up later is
+/// routed as a plain event. The alternative — tracking "owed Acks" in
+/// a set that the next same-kind wait consults — assumes the peer
+/// never skips a completion Ack and always sends them in FIFO order:
+/// against a plugin that skips one, a leaked entry absorbs a later
+/// Ack and a request that *did* get its data times out and rebuilds
+/// the session. The envelope resolves on the data unconditionally.
+const ACK_ENVELOPE: Duration = Duration::from_millis(250);
+
+/// Disarm value for the envelope timer: far enough in the future that
+/// it can only fire if the user set `request_timeout` past a day, and
+/// cheap (one timer-wheel entry) compared to `Option` acrobatics in
+/// `select!`.
+const ENVELOPE_DISARMED: Duration = Duration::from_secs(24 * 3600);
 
 impl Actor {
     /// Fetch a controller descriptor from the wire and cache it.
@@ -71,6 +100,11 @@ impl Actor {
     /// reports, searches tolerate).
     /// Session faults (timeout, IO, socket death) fault the session and
     /// abort immediately with `Err`.
+    ///
+    /// After the last data reply the wait drains the batch's completion
+    /// Acks (bounded by [`ACK_ENVELOPE`]) so the stream is clean for the
+    /// next request of the same kind — the same reply-envelope policy
+    /// as [`request_on_wire`].
     pub(super) async fn fetch_controller_data_batch(
         &mut self,
         ids: &[DeviceId],
@@ -85,6 +119,9 @@ impl Actor {
         let payload = w.into_bytes();
 
         let mut pending: HashSet<DeviceId> = ids.iter().copied().collect();
+        // Devices whose data reply arrived and whose completion Ack is
+        // still to come — drained after the main loop (see below).
+        let mut awaiting_ack: HashSet<DeviceId> = HashSet::new();
         // Every request joins the outbound queue first, then a single
         // drain puts the whole batch on the wire (~1×RTT for the batch)
         // — and every write is deadline-bounded like any other frame.
@@ -151,23 +188,17 @@ impl Actor {
                     idle.as_mut()
                         .reset(tokio::time::Instant::now() + self.cfg.request_timeout);
 
-                    // An Ack for one of the pending requests resolves it
-                    // exactly like in `request_on_wire`: OK status → the
-                    // data never arrived, non-OK → server rejection.
+                    // An Ack for one of the batch's devices:
+                    // - data already arrived → it is the completion Ack
+                    //   the reply envelope expects: consume it now so it
+                    //   cannot leak into the next same-kind request.
+                    // - data still owed → resolves the device exactly
+                    //   like in `request_on_wire`: OK status → the data
+                    //   never arrived, non-OK → server rejection.
                     if header.packet_id == PacketId::Ack {
                         if let Some((acked, status)) = parse_ack_pair(&body) {
                             if acked == PacketId::RequestControllerData.as_raw() {
-                                // Stray-Ack attribution (see
-                                // `request_on_wire`): a marked pair means
-                                // a previous same-kind fetch already
-                                // received its data and the completion Ack
-                                // is still inbound — consume it via the
-                                // event path (clears the mark) and keep
-                                // waiting for *our* data replies.
-                                if self
-                                    .outstanding_data_acks
-                                    .contains(&(acked, header.device_id))
-                                {
+                                if awaiting_ack.remove(&header.device_id) {
                                     let _ = self.handle_frame(header, body);
                                     continue;
                                 }
@@ -195,13 +226,10 @@ impl Actor {
                     if header.packet_id == PacketId::RequestControllerData
                         && pending.remove(&header.device_id)
                     {
-                        // The server's completion Ack for this reply is
-                        // still inbound — mark the pair so a stray Ack
-                        // (from this batch's own reply or an earlier
-                        // same-kind fetch) is attributed instead of
-                        // misresolved against a pending device.
-                        self.outstanding_data_acks
-                            .insert((PacketId::RequestControllerData.as_raw(), header.device_id));
+                        // The completion Ack follows the data frame on
+                        // the wire — remember the pair so the drain
+                        // below consumes it before the batch resolves.
+                        awaiting_ack.insert(header.device_id);
                         let mut r = ByteReader::new(&body);
                         match ControllerData::parse(&mut r) {
                             Ok((data, colors)) => {
@@ -227,19 +255,9 @@ impl Actor {
                         }
                         continue;
                     }
-                    // Not a reply — event/push path. Auto-ACKs go through
-                    // the bounded outbound drain (never inline).
-                    if let Some(ack) = self.handle_frame(header, body) {
-                        let (tx, _rx) = oneshot::channel();
-                        self.control_queue.push_back(PendingFrame {
-                            bytes: ack,
-                            reply: tx,
-                        });
-                        self.drain_outbound().await;
-                        if self.write.is_none() {
-                            return Err(Error::Session(SessionFault::Shutdown));
-                        }
-                    }
+                    // Not a reply — event/push path (auto-ACKs flushed
+                    // through the bounded outbound drain, never inline).
+                    self.route_and_flush(header, body).await?;
                 }
                 BatchTick::Frame(Err(e)) => return Err(e),
                 BatchTick::Timeout => {
@@ -250,6 +268,59 @@ impl Actor {
                 }
             }
         }
+
+        // Reply envelope: consume the completion Acks that follow the
+        // last data frames before resolving. Bounded by
+        // [`ACK_ENVELOPE`] — a peer that never sends them costs one
+        // window here, and their late arrival is routed as a plain
+        // event. Commands keep being served throughout.
+        if !awaiting_ack.is_empty() {
+            let drain = tokio::time::sleep(ACK_ENVELOPE);
+            tokio::pin!(drain);
+            while !awaiting_ack.is_empty() {
+                enum DrainTick {
+                    Frame(Result<(Header, Vec<u8>), Error>),
+                    Window,
+                    Cmd(Option<Command>),
+                }
+                let tick = tokio::select! {
+                    frame = self.next_frame() => DrainTick::Frame(frame),
+                    _ = &mut drain => DrainTick::Window,
+                    cmd = cmd_rx.recv() => DrainTick::Cmd(cmd),
+                };
+                match tick {
+                    DrainTick::Window => break,
+                    DrainTick::Cmd(cmd) => {
+                        self.serve_command_while_waiting(cmd).await?;
+                    }
+                    DrainTick::Frame(Ok((header, body))) => {
+                        self.shared
+                            .stats
+                            .bytes_rx
+                            .fetch_add((header.packet_size as u64) + 16, Ordering::Relaxed);
+                        if header.packet_id == PacketId::Ack {
+                            if let Some((acked, _)) = parse_ack_pair(&body) {
+                                if acked == PacketId::RequestControllerData.as_raw()
+                                    && awaiting_ack.remove(&header.device_id)
+                                {
+                                    let _ = self.handle_frame(header, body);
+                                    continue;
+                                }
+                            }
+                        }
+                        self.route_and_flush(header, body).await?;
+                    }
+                    DrainTick::Frame(Err(_)) => {
+                        // The stream died during the Ack drain. Every
+                        // data reply already arrived and was cached,
+                        // so the batch succeeded — the dead socket is
+                        // discovered by the main loop's next read.
+                        break;
+                    }
+                }
+            }
+        }
+
         self.publish_snapshot();
         Ok(failed)
     }
@@ -310,9 +381,19 @@ impl Actor {
 
     /// Send a request and await its reply, bounded by the request deadline.
     ///
-    /// A timeout is [`SessionFault::RequestTimeout`] — the session is
-    /// dropped (the server may have received the request, and a late reply
-    /// would be indistinguishable from one to a future request).
+    /// A timeout — with no data received at all — is
+    /// [`SessionFault::RequestTimeout`]: the session is dropped (the
+    /// server may have received the request, and a late reply would be
+    /// indistinguishable from one to a future request). A request that
+    /// *did* receive its data resolves with it even if the deadline
+    /// fires while the envelope window is still open.
+    ///
+    /// The wait covers the whole *reply envelope*: after the data frame
+    /// arrives it keeps reading for the server's completion Ack (bounded
+    /// by [`ACK_ENVELOPE`]) and resolves only once the Ack is consumed
+    /// or the window expires — so the Ack never leaks into the next
+    /// request of the same kind. Expiry is not an error (the data
+    /// arrived); see the constant's docs for the trade.
     ///
     /// The wait is *responsive*: the select also polls `cmd_rx`, so
     /// write-only commands (LED frames, control packets, rescan) are
@@ -334,17 +415,27 @@ impl Actor {
 
         let deadline = tokio::time::sleep(self.cfg.request_timeout);
         tokio::pin!(deadline);
+        // The data frame, once it arrives, and the envelope timer that
+        // gives its completion Ack a chance to show up (see
+        // `ACK_ENVELOPE`). The timer starts disarmed; the request
+        // deadline always fires before the disarmed value in any
+        // realistic configuration.
+        let mut data: Option<Vec<u8>> = None;
+        let envelope = tokio::time::sleep(ENVELOPE_DISARMED);
+        tokio::pin!(envelope);
         loop {
             // Owned result: the frame future borrows `self`, so mutation
             // happens only after the select resolves.
             enum ReqTick {
                 Frame(Result<(Header, Vec<u8>), Error>),
                 Timeout,
+                Envelope,
                 Cmd(Option<Command>),
             }
             let tick = tokio::select! {
                 frame = self.next_frame() => ReqTick::Frame(frame),
                 _ = &mut deadline => ReqTick::Timeout,
+                _ = &mut envelope => ReqTick::Envelope,
                 cmd = cmd_rx.recv() => ReqTick::Cmd(cmd),
             };
             match tick {
@@ -356,84 +447,93 @@ impl Actor {
                         .stats
                         .bytes_rx
                         .fetch_add((header.packet_size as u64) + 16, Ordering::Relaxed);
-                    // Stray-Ack attribution: an Ack for *this*
-                    // (packet_id, device) pair whose data reply we
-                    // already received for a *previous* request of the
-                    // same kind is still inbound from that request (the
-                    // server's FIFO per-client queue guarantees it
-                    // precedes our data reply). Attribute it to the
-                    // previous request — consume via the event path
-                    // (which clears the mark) — and keep waiting. The
-                    // header alone cannot tell the two Acks apart.
+                    // An Ack for *this* (packet_id, device) pair:
+                    // - data already in hand → it is the completion Ack
+                    //   the envelope is waiting for: consume it and
+                    //   resolve with the data.
+                    // - no data yet → the server rejected the request
+                    //   (or answered without data): a non-OK status
+                    //   becomes `ServerRejected`, an OK ack becomes
+                    //   `EmptyAckForDataRequest`. Routing through
+                    //   `handle_frame` first keeps the event semantics:
+                    //   a rejecting Ack for a cache-mutating packet
+                    //   drops the optimistic cache entry. The session
+                    //   stays healthy — this is a normal server answer,
+                    //   not a fault.
                     if header.packet_id == PacketId::Ack {
                         if let Some((acked, status)) = parse_ack_pair(&body) {
                             if acked == packet.as_raw() && header.device_id == device {
-                                if self.outstanding_data_acks.contains(&(acked, device)) {
-                                    let _ = self.handle_frame(header, body);
-                                    continue;
-                                }
-                                // An Ack for *this* request resolves
-                                // the wait immediately — a non-OK status
-                                // becomes `ServerRejected`, an OK ack for
-                                // a data request becomes
-                                // `EmptyAckForDataRequest` (the data never
-                                // arrived). Routing through `handle_frame`
-                                // first keeps the event semantics: a
-                                // rejecting Ack for a cache-mutating packet
-                                // drops the optimistic cache entry. The
-                                // session stays healthy — this is a normal
-                                // server answer, not a fault.
                                 let _ = self.handle_frame(header, body);
-                                return Err(if status == 0 {
-                                    Error::Protocol(
+                                return match data.take() {
+                                    Some(body) => Ok(body),
+                                    None if status == 0 => Err(Error::Protocol(
                                         crate::error::ProtocolError::EmptyAckForDataRequest,
-                                    )
-                                } else {
-                                    Error::ServerRejected {
+                                    )),
+                                    None => Err(Error::ServerRejected {
                                         packet,
                                         device,
                                         status: AckStatus::from_raw(status),
-                                    }
-                                });
+                                    }),
+                                };
                             }
                         }
                     }
                     if header.packet_id == packet && header.device_id == device {
-                        // The server's completion Ack for this reply is
-                        // still inbound — mark the pair so the *next*
-                        // same-kind request attributes a stray Ack to us
-                        // instead of resolving with it.
-                        self.outstanding_data_acks.insert((packet.as_raw(), device));
-                        return Ok(body);
+                        // The data reply: hold the wait open for the
+                        // completion Ack that follows it on the wire
+                        // instead of resolving now — a leftover Ack
+                        // would be misread by the next same-kind
+                        // request (the header cannot tell the two
+                        // Acks apart).
+                        data = Some(body);
+                        envelope
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + ACK_ENVELOPE);
+                        continue;
                     }
                     // Not the reply — route as event/push.
-                    if let Some(ack) = self.handle_frame(header, body) {
-                        // Never write inline in the read
-                        // loop — a full kernel send buffer would block the
-                        // actor indefinitely (the request deadline does
-                        // not apply to an inline write). Queue the ACK
-                        // like the main loop does and flush through the
-                        // outbound drain: bounded by `write_timeout`,
-                        // partial writes resume, a failure faults the
-                        // session. The server may block the reply we are
-                        // awaiting on this ACK, so flush *now* instead of
-                        // waiting for the post-command drain.
-                        let (tx, _rx) = oneshot::channel();
-                        self.control_queue.push_back(PendingFrame {
-                            bytes: ack,
-                            reply: tx,
-                        });
-                        self.drain_outbound().await;
-                        if self.write.is_none() {
-                            // The drain faulted (write deadline / IO
-                            // error) and dropped the socket; the specific
-                            // fault is recorded in the fault stats.
-                            return Err(Error::Session(SessionFault::Shutdown));
-                        }
+                    self.route_and_flush(header, body).await?;
+                }
+                ReqTick::Frame(Err(e)) => {
+                    // The stream died while the envelope was being
+                    // read. The data arrived *whole* before that, so
+                    // the request itself succeeded — resolving with
+                    // it matches the pre-envelope behavior (the wait
+                    // used to resolve on the data frame and never
+                    // read further). The dead socket is discovered by
+                    // the main loop's next read, which faults and
+                    // reconnects. An error *before* any data arrived
+                    // is a real request failure.
+                    match data.take() {
+                        Some(body) => return Ok(body),
+                        None => return Err(e),
                     }
                 }
-                ReqTick::Frame(Err(e)) => return Err(e),
+                ReqTick::Envelope => {
+                    // The envelope window expired with no completion
+                    // Ack: the data is the answer — resolve with it.
+                    match data.take() {
+                        Some(body) => return Ok(body),
+                        // Unreachable in practice: the timer is only
+                        // armed once data has arrived, and a request
+                        // that never receives data is cut by the
+                        // request deadline long before the disarmed
+                        // value. Re-arm instead of spinning on a
+                        // fired timer.
+                        None => envelope
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + ENVELOPE_DISARMED),
+                    }
+                }
                 ReqTick::Timeout => {
+                    // The request deadline fired. If the data already
+                    // arrived, the request succeeded — resolve with it
+                    // (the envelope window is a courtesy read and its
+                    // expiry is not a fault). Only a request that never
+                    // received any data is a timeout.
+                    if let Some(body) = data.take() {
+                        return Ok(body);
+                    }
                     let e = Error::Session(SessionFault::RequestTimeout(self.cfg.request_timeout));
                     let clone = e.clone_err();
                     self.on_fault(e);
@@ -441,6 +541,30 @@ impl Actor {
                 }
             }
         }
+    }
+
+    /// Route one non-reply frame and flush any auto-ACK it produced.
+    ///
+    /// The auto-ACK never goes inline: a full kernel send buffer would
+    /// block the actor indefinitely (no request deadline applies to an
+    /// inline write). It joins the outbound queue and is flushed
+    /// through the bounded drain instead — `write_timeout`-bounded,
+    /// partial writes resume, a failure faults the session. Returns
+    /// `Err` when the flush faulted the session and dropped the
+    /// socket; the specific fault is recorded in the fault stats.
+    async fn route_and_flush(&mut self, header: Header, body: Vec<u8>) -> Result<(), Error> {
+        if let Some(ack) = self.handle_frame(header, body) {
+            let (tx, _rx) = oneshot::channel();
+            self.control_queue.push_back(PendingFrame {
+                bytes: ack,
+                reply: tx,
+            });
+            self.drain_outbound().await;
+            if self.write.is_none() {
+                return Err(Error::Session(SessionFault::Shutdown));
+            }
+        }
+        Ok(())
     }
 
     /// Serve a command received while a reply is being awaited.
@@ -483,16 +607,6 @@ impl Actor {
     /// writes it immediately (the awaited reply is gated on it), while the
     /// main loop queues it with the other outbound frames.
     pub(super) fn handle_frame(&mut self, header: Header, payload: Vec<u8>) -> Option<Vec<u8>> {
-        // Consuming an Ack clears its outstanding-data mark (stray-Ack
-        // attribution): whoever reads the frame first owns it, so the
-        // marks in `outstanding_data_acks` can never go stale.
-        if header.packet_id == PacketId::Ack {
-            if let Some((acked, _status)) = parse_ack_pair(&payload) {
-                self.outstanding_data_acks
-                    .remove(&(acked, header.device_id));
-            }
-        }
-
         // Auto-ACK packets the server blocks on (the
         // table lives on PacketId::requires_inbound_ack).
         let ack = header

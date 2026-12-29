@@ -1297,19 +1297,21 @@ mod mock {
     /// right after the data frame. When the next request of the *same*
     /// (packet_id, device) kind is sent before that Ack is consumed,
     /// the header alone cannot tell the stale Ack from the new
-    /// request's own — the old code resolved the new wait with the
-    /// stale Ack (`EmptyAckForDataRequest`). `request_on_wire` /
-    /// `fetch_controller_data_batch` now attribute marked Acks to the
-    /// request that earned them and keep waiting.
+    /// request's own — a wait that resolves on any same-pair Ack would
+    /// read the stale one as "the data never arrived"
+    /// (`EmptyAckForDataRequest`). The reply wait therefore keeps
+    /// reading after its data frame arrives (bounded by
+    /// `ACK_ENVELOPE`) and consumes the completion Ack *inside* the
+    /// wait, so the stream is clean for the next request.
     ///
     /// The server below delays each completion Ack by 50 ms so it is
-    /// *still in flight* when the next identical request is being
+    /// *still in flight* when the next identical request would be
     /// processed — exactly the live failure window (a loaded server
     /// leaves the Ack inbound for microseconds-to-milliseconds; the
-    /// delay makes the window deterministic). Round 1's wait reads
-    /// round 0's stale Ack first: under the old code that resolves
-    /// the wait with an error, under the fix it is attributed and
-    /// consumed.
+    /// delay makes the window deterministic). Without the envelope,
+    /// round N's wait reads round N-1's stale Ack first and resolves
+    /// with an error; with it, the Ack is consumed inside round N-1's
+    /// own wait before it resolves.
     #[tokio::test]
     async fn back_to_back_identical_requests_do_not_cross_match_acks() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1434,16 +1436,20 @@ mod mock {
         server.await.unwrap();
     }
 
-    /// Batch-path variant of the stray-Ack regression: the initial
-    /// sync's descriptor fetch leaves completion Acks inbound (the
-    /// server below holds them until the resync's requests are on the
-    /// wire); the resync batch then sees a stale Ack for a device that
-    /// *is* pending in its own batch. Without attribution the old code
-    /// misresolved it as "the data never arrived" (the batch failed and
-    /// rolled back); with attribution the marked Ack is consumed and
-    /// the resync completes.
+    /// Batch-path companion of the reply envelope: a *non-conforming*
+    /// peer withholds the completion Acks past the envelope window —
+    /// they only arrive once the next batch's requests are on the wire.
+    /// The window expires, the batch resolves, and the late Acks then
+    /// land during the next same-kind batch, where the header cannot
+    /// tell them from that batch's own rejections. The trade is
+    /// deliberate and partial-commit: the affected devices are reported
+    /// in [`DeviceChanges::failed`](crate::DeviceChanges::failed)
+    /// ("acknowledged with OK but sent no data"), they keep their
+    /// previous (stale) descriptors, and the session stays healthy. A
+    /// conforming server — OpenRGB sends `[data][Ack]` back-to-back
+    /// from one thread — never hits this.
     #[tokio::test]
-    async fn resync_batch_attributes_stray_acks_from_initial_sync() {
+    async fn withheld_acks_past_envelope_window_report_device_failure() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -1485,8 +1491,12 @@ mod mock {
                 }
             }
 
-            async fn reply_descriptor(stream: &mut tokio::net::TcpStream, dev: DeviceId) {
-                let data = ControllerData::mock_simple(&format!("Dev{}", dev.raw()), 0);
+            async fn reply_descriptor(
+                stream: &mut tokio::net::TcpStream,
+                dev: DeviceId,
+                name: &str,
+            ) {
+                let data = ControllerData::mock_simple(name, 0);
                 let mut w = ByteWriter::new();
                 data.serialize(&[], &mut w).unwrap();
                 let payload = w.into_bytes();
@@ -1524,8 +1534,8 @@ mod mock {
             stream.write_all(&payload).await.unwrap();
 
             // The initial batch: both data replies go out, the
-            // completion Acks are *held* (the regression window —
-            // they must still be inbound when the resync batch runs).
+            // completion Acks are *held* — they must still be inbound
+            // when the resync batch runs (the non-conforming part).
             let mut initial: Vec<DeviceId> = Vec::new();
             while initial.len() < 2 {
                 let (header, _body) = crate::session::framing::read_frame(&mut stream)
@@ -1535,7 +1545,7 @@ mod mock {
                 initial.push(header.device_id);
             }
             for dev in &initial {
-                reply_descriptor(&mut stream, *dev).await;
+                reply_descriptor(&mut stream, *dev, &format!("Dev{}", dev.raw())).await;
             }
 
             // ── Round 1: resync ───────────────────────────────────
@@ -1563,13 +1573,19 @@ mod mock {
                 resync.push(header.device_id);
             }
             // The held Acks land *now* — while the resync batch is
-            // awaiting its (not yet sent) data replies.
+            // awaiting its (not yet sent) data replies. They arrive
+            // after the initial sync's envelope window has expired,
+            // so the resync batch reads them as its own rejections.
             for dev in &resync {
                 send_ack(&mut stream, *dev).await;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
             for dev in &resync {
-                reply_descriptor(&mut stream, *dev).await;
+                // A *different* name than round 0: if these replies
+                // were (wrongly) cached, the cached fingerprints
+                // would change and the resync diff would not report
+                // the devices as unchanged.
+                reply_descriptor(&mut stream, *dev, &format!("New{}", dev.raw())).await;
             }
         });
 
@@ -1584,7 +1600,7 @@ mod mock {
         let changes = client
             .resync()
             .await
-            .expect("resync must attribute the stray Acks and succeed");
+            .expect("a non-conforming peer must not fail the whole resync");
         assert!(changes.added.is_empty(), "added: {:?}", changes.added);
         assert!(changes.removed.is_empty(), "removed: {:?}", changes.removed);
         assert!(
@@ -1592,7 +1608,20 @@ mod mock {
             "id_changed: {:?}",
             changes.id_changed
         );
+        // Both devices keep their previous descriptors (the late "New"
+        // replies are not cached), so the diff sees them as unchanged.
         assert_eq!(changes.unchanged.len(), 2);
+        // …and the misattributed Acks surface as per-device failures.
+        let mut failed_ids: Vec<DeviceId> = changes.failed.iter().map(|f| f.device).collect();
+        failed_ids.sort();
+        assert_eq!(failed_ids, vec![DeviceId(1), DeviceId(2)]);
+        for f in &changes.failed {
+            assert!(
+                f.message.contains("no data"),
+                "unexpected failure message: {}",
+                f.message
+            );
+        }
 
         // The server task carries the round assertions; awaiting it
         // fails the test on a panic.

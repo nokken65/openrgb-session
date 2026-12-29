@@ -95,7 +95,7 @@
 //! caller's reply resolves); control and request frames are FIFO and
 //! never dropped.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -241,40 +241,6 @@ struct Actor {
     server_flags: u32,
     generation: u64,
 
-    /// (acked packet id, device) pairs whose *data* reply has been
-    /// received but whose completion Ack has not been consumed yet
-    /// (stray-Ack attribution).
-    ///
-    /// The server answers every v6 request with `[reply][Ack]` — the
-    /// Ack going out right after the data frame, from the same thread.
-    /// A wait that returns on the data frame leaves the Ack inbound;
-    /// the next request of the *same* (packet_id, device) kind cannot
-    /// tell the stale Ack from its own by the header alone (they are
-    /// identical). The mark records "an Ack for this pair is still
-    /// owed", so a wait that sees such an Ack *before* its own data
-    /// reply attributes it to the previous request (the server's FIFO
-    /// per-client send queue guarantees the stale Ack precedes our
-    /// data) and keeps waiting instead of resolving with
-    /// `EmptyAckForDataRequest`.
-    ///
-    /// Every Ack consumption goes through [`Actor::handle_frame`],
-    /// which clears the mark. Cleared wholesale on every (re)connect:
-    /// a fresh stream cannot carry replies to this generation's
-    /// requests.
-    ///
-    /// The marks carry no TTL and no size cap, deliberately. Against a
-    /// conforming server — one that answers *every* v6 request with a
-    /// `[reply][Ack]` pair, in FIFO order per client, as OpenRGB does —
-    /// a mark's owed Ack is always the next inbound frame for that
-    /// pair, so it cannot outlive the mark. A non-conforming peer (a
-    /// plugin that skips the completion Ack) can leak one: the leak is
-    /// self-healing, because the next session fault reconnects and a
-    /// reconnect clears every mark. The worst a leaked mark can do in
-    /// the meantime is absorb an *out-of-order* Ack — which again
-    /// requires a non-conforming peer — misclassifying that one reply
-    /// as a timeout; the reconnect that follows heals it.
-    outstanding_data_acks: HashSet<(u32, DeviceId)>,
-
     backoff: Duration,
     /// When the current session's connect+sync completed, or `None`
     /// once the stability gate has credited it (see
@@ -352,7 +318,6 @@ impl Actor {
             pending_mode: HashMap::new(),
             server_flags: 0,
             generation: 0,
-            outstanding_data_acks: HashSet::new(),
             backoff: BACKOFF_MIN,
             connected_at: None,
         }
@@ -596,10 +561,6 @@ impl Actor {
         &mut self,
         cmd_rx: &mut mpsc::Receiver<Command>,
     ) -> Result<(), Error> {
-        // A fresh stream cannot carry replies to the previous generation's
-        // requests — drop any stray-Ack attribution marks so they can
-        // never misresolve a wait on this connection.
-        self.outstanding_data_acks.clear();
         // Frames queued while the previous session was down (during
         // backoff, or between a fault and this call) target the *old*
         // session and its DeviceId assignments, which a reconnect may
