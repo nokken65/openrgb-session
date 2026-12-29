@@ -400,7 +400,7 @@ proptest! {
     }
 
     #[test]
-    fn inverted_range_with_out_of_value(
+    fn inverted_range_value_membership(
         speed_min_raw in 1u32..100,
         speed_max_raw in 1u32..100,
         cur_speed in 1u32..200,
@@ -409,8 +409,9 @@ proptest! {
         cur_brightness in 1u32..200,
     ) {
         use openrgb_rs_helper::ProtocolError;
-        // When min > max (inverted range), validate_ranges must report the
-        // inversion error *before* checking if cur is in range.
+        // Ranges may be advertised inverted (min > max); values inside
+        // either orientation are valid, mirroring the server's own
+        // UpdateMode validation.
         let mode = ModeData {
             name: "test".into(),
             flags: 0,
@@ -427,26 +428,30 @@ proptest! {
             colors: vec![],
         };
 
-        let result = mode.validate_ranges();
-        match result {
-            Err(ProtocolError::OutOfRange { field, .. }) => {
-                // If speed range inverted, expect that error first.
-                // Otherwise, check value membership.
-                if speed_min_raw > speed_max_raw {
-                    prop_assert!(field.contains("speed range"));
-                } else if brightness_min_raw > brightness_max_raw {
-                    prop_assert!(field.contains("brightness range"));
-                } else {
-                    // Value out of range
-                    prop_assert!(field == "speed" || field == "brightness");
-                }
-            }
+        let speed_in = if speed_min_raw <= speed_max_raw {
+            speed_min_raw <= cur_speed && cur_speed <= speed_max_raw
+        } else {
+            speed_max_raw <= cur_speed && cur_speed <= speed_min_raw
+        };
+        let brightness_in = if brightness_min_raw <= brightness_max_raw {
+            brightness_min_raw <= cur_brightness && cur_brightness <= brightness_max_raw
+        } else {
+            brightness_max_raw <= cur_brightness && cur_brightness <= brightness_min_raw
+        };
+
+        match mode.validate_ranges() {
             Ok(()) => {
-                // All ranges valid AND all values in range
-                prop_assert!(speed_min_raw <= speed_max_raw);
-                prop_assert!(brightness_min_raw <= brightness_max_raw);
-                prop_assert!(speed_min_raw <= cur_speed && cur_speed <= speed_max_raw);
-                prop_assert!(brightness_min_raw <= cur_brightness && cur_brightness <= brightness_max_raw);
+                // Both values must be inside their (possibly inverted) ranges.
+                prop_assert!(speed_in);
+                prop_assert!(brightness_in);
+            }
+            Err(ProtocolError::OutOfRange { field, .. }) => {
+                // The first failing check is reported.
+                if speed_in {
+                    prop_assert_eq!(field, "brightness");
+                } else {
+                    prop_assert_eq!(field, "speed");
+                }
             }
             Err(_) => {} // Other errors acceptable
         }

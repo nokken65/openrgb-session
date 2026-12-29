@@ -58,12 +58,21 @@ pub struct ModeData {
     /// Capability bitfield — see [`mode_flag`](crate::consts::mode_flag).
     pub flags: u32,
     /// Minimum speed the mode accepts.
+    ///
+    /// May be greater than [`Self::speed_max`]: inverted ranges are a
+    /// legitimate convention some controllers use, and the server accepts
+    /// values inside either orientation (see [`Self::validate_ranges`]).
     pub speed_min: u32,
-    /// Maximum speed the mode accepts.
+    /// Maximum speed the mode accepts. May be less than [`Self::speed_min`]
+    /// (inverted range — see [`Self::speed_min`]).
     pub speed_max: u32,
     /// Minimum brightness the mode accepts.
+    ///
+    /// May be greater than [`Self::brightness_max`] (inverted range — see
+    /// [`Self::speed_min`]).
     pub brightness_min: u32,
-    /// Maximum brightness the mode accepts.
+    /// Maximum brightness the mode accepts. May be less than
+    /// [`Self::brightness_min`] (inverted range — see [`Self::speed_min`]).
     pub brightness_max: u32,
     /// Minimum number of colors the mode accepts.
     pub colors_min: u32,
@@ -102,37 +111,26 @@ impl ModeData {
             colors.push(r.read_u32_color()?);
         }
 
-        // A descriptor from broken firmware can arrive with inverted
-        // min/max ranges. `serialize` would then reject the mode it just
-        // parsed, so it can't be sent back — normalize at parse time
-        // instead (swap and log) so a round-trip stays possible.
-        let (speed_min, speed_max) = if speed_min > speed_max {
-            log::warn!("ModeData {:?}: speed_min > speed_max, swapping", name);
-            (speed_max, speed_min)
-        } else {
-            (speed_min, speed_max)
-        };
-        let (brightness_min, brightness_max) = if brightness_min > brightness_max {
-            log::warn!(
-                "ModeData {:?}: brightness_min > brightness_max, swapping",
-                name
-            );
-            (brightness_max, brightness_min)
-        } else {
-            (brightness_min, brightness_max)
-        };
-        // Clamp current values into the (possibly swapped) ranges so
-        // serialize() of a parsed mode can never fail OutOfRange.
-        // The clamp is observable: warn when it actually
-        // changes a value, mirroring the swap warnings above.
-        if speed < speed_min || speed > speed_max {
+        // Some controllers advertise inverted ranges (min > max) — a
+        // legitimate convention their plugins use, and the OpenRGB server's
+        // own UpdateMode validation accepts values inside either orientation.
+        // The raw values are kept as-is so a round-trip sends back exactly
+        // what the server reported; only the *current* value is clamped into
+        // the (sorted) range, and a clamp that actually changes something is
+        // observable via a warning.
+        let (speed_lo, speed_hi) = (speed_min.min(speed_max), speed_min.max(speed_max));
+        if speed < speed_lo || speed > speed_hi {
             log::warn!("ModeData {name:?}: speed {speed} outside range, clamping");
         }
-        let speed = speed.clamp(speed_min, speed_max);
-        if brightness < brightness_min || brightness > brightness_max {
+        let speed = speed.clamp(speed_lo, speed_hi);
+        let (bright_lo, bright_hi) = (
+            brightness_min.min(brightness_max),
+            brightness_min.max(brightness_max),
+        );
+        if brightness < bright_lo || brightness > bright_hi {
             log::warn!("ModeData {name:?}: brightness {brightness} outside range, clamping");
         }
-        let brightness = brightness.clamp(brightness_min, brightness_max);
+        let brightness = brightness.clamp(bright_lo, bright_hi);
 
         Ok(Self {
             name,
@@ -155,34 +153,17 @@ impl ModeData {
     /// mode's advertised ranges.
     ///
     /// `ModeData`'s fields are public, so callers can put `speed` outside
-    /// `speed_min..=speed_max` (or `brightness` outside
-    /// `brightness_min..=brightness_max`) — the server would receive
-    /// nonsense. This is called by [`Self::serialize`] so every send path is
-    /// covered; call it directly if you want to validate before sending.
+    /// the mode's range (or `brightness` outside it) — the server would
+    /// receive nonsense. This is called by [`Self::serialize`] so every send
+    /// path is covered; call it directly if you want to validate before
+    /// sending.
+    ///
+    /// Ranges may be advertised inverted (`min > max`); values inside either
+    /// orientation are valid, mirroring the OpenRGB server's own validation.
     ///
     /// Returns `Ok(())` when all values are within their ranges.
     pub fn validate_ranges(&self) -> Result<(), ProtocolError> {
-        // Check range sanity (min <= max) FIRST, so the diagnostics
-        // for inverted ranges are unambiguous instead of being masked by
-        // the value-membership checks below (which can never fire on an
-        // inverted range).
-        if self.speed_min > self.speed_max {
-            return Err(ProtocolError::OutOfRange {
-                field: "speed range (min > max)",
-                value: self.speed_min,
-                min: self.speed_min,
-                max: self.speed_max,
-            });
-        }
-        if self.brightness_min > self.brightness_max {
-            return Err(ProtocolError::OutOfRange {
-                field: "brightness range (min > max)",
-                value: self.brightness_min,
-                min: self.brightness_min,
-                max: self.brightness_max,
-            });
-        }
-        if !(self.speed_min..=self.speed_max).contains(&self.speed) {
+        if !Self::value_in_range(self.speed, self.speed_min, self.speed_max) {
             return Err(ProtocolError::OutOfRange {
                 field: "speed",
                 value: self.speed,
@@ -190,7 +171,7 @@ impl ModeData {
                 max: self.speed_max,
             });
         }
-        if !(self.brightness_min..=self.brightness_max).contains(&self.brightness) {
+        if !Self::value_in_range(self.brightness, self.brightness_min, self.brightness_max) {
             return Err(ProtocolError::OutOfRange {
                 field: "brightness",
                 value: self.brightness,
@@ -199,6 +180,16 @@ impl ModeData {
             });
         }
         Ok(())
+    }
+
+    /// Whether `value` lies inside a `min..=max` range that may be
+    /// advertised inverted (`min > max`).
+    fn value_in_range(value: u32, min: u32, max: u32) -> bool {
+        if min <= max {
+            (min..=max).contains(&value)
+        } else {
+            (max..=min).contains(&value)
+        }
     }
 
     /// Serialize into a writer, matching the wire field order.
@@ -271,16 +262,15 @@ mod tests {
         }
     }
 
-    /// A malformed descriptor with inverted
-    /// min/max ranges and out-of-range current values must be normalized
-    /// at parse time (swap + clamp) so serialize() of the parsed mode
-    /// cannot fail. Also verifies validate_ranges reports inverted ranges
-    /// distinctly (min > max message) instead of the value check firing first.
+    /// A descriptor with inverted min/max ranges (a legitimate convention
+    /// some controllers use) must keep its raw ranges through parse, and
+    /// out-of-range current values must be clamped into the sorted range so
+    /// serialize() of the parsed mode cannot fail.
     #[test]
-    fn malformed_ranges_normalized_at_parse() {
+    fn inverted_ranges_preserved_at_parse() {
         // Inverted speed range (100 > 0) and brightness out of range.
         let mode = ModeData {
-            name: "Broken".into(),
+            name: "Inverted".into(),
             flags: 0,
             speed_min: 100,
             speed_max: 0,
@@ -299,7 +289,7 @@ mod tests {
         let bytes = {
             // serialize the *parsed* form instead: build wire bytes manually
             let mut w = ByteWriter::new();
-            w.write_string("Broken").unwrap();
+            w.write_string("Inverted").unwrap();
             w.write_u32(0); // flags
             w.write_u32(100); // speed_min
             w.write_u32(0); // speed_max (inverted)
@@ -316,11 +306,13 @@ mod tests {
         };
         let mut r = ByteReader::new(&bytes);
         let parsed = ModeData::parse(&mut r).unwrap();
-        assert_eq!(parsed.speed_min, 0);
-        assert_eq!(parsed.speed_max, 100);
-        assert_eq!(parsed.brightness_min, 0);
-        assert_eq!(parsed.brightness_max, 200);
-        // Clamped into the swapped ranges.
+        // Ranges are kept exactly as advertised — swapping them would make
+        // the descriptor fail the server's equality checks on UpdateMode.
+        assert_eq!(parsed.speed_min, 100);
+        assert_eq!(parsed.speed_max, 0);
+        assert_eq!(parsed.brightness_min, 200);
+        assert_eq!(parsed.brightness_max, 0);
+        // Current values clamped into the sorted ranges.
         assert!(parsed.speed <= 100);
         assert!(parsed.brightness <= 200);
         // Round-trip must now succeed.
@@ -328,11 +320,11 @@ mod tests {
         parsed.serialize(&mut w).unwrap();
     }
 
-    /// validate_ranges on an inverted range must
-    /// report the range problem, not a misleading value message.
+    /// validate_ranges accepts inverted ranges with values inside either
+    /// orientation, and rejects values outside.
     #[test]
-    fn validate_ranges_reports_inverted_range_first() {
-        let mode = ModeData {
+    fn validate_ranges_handles_inverted_ranges() {
+        let mut mode = ModeData {
             name: "Inverted".into(),
             flags: 0,
             speed_min: 100,
@@ -341,19 +333,19 @@ mod tests {
             brightness_max: 100,
             colors_min: 0,
             colors_max: 0,
-            speed: 50,
+            speed: 50, // inside 0..=100 despite the inversion
             brightness: 50,
             direction: 0,
             color_mode: ColorMode::None,
             colors: vec![],
         };
+        mode.validate_ranges().unwrap();
+
+        mode.speed = 150; // outside 0..=100
         let err = mode.validate_ranges().unwrap_err();
         match err {
             ProtocolError::OutOfRange { field, .. } => {
-                assert!(
-                    field.contains("speed range"),
-                    "expected speed range error, got {field}"
-                );
+                assert_eq!(field, "speed");
             }
             other => panic!("expected OutOfRange, got {other:?}"),
         }
