@@ -91,7 +91,9 @@ impl Actor {
     /// still faults the session. `batch_timeout` is the *total* budget:
     /// it is never reset, so a server that keeps the batch "alive" with
     /// unrelated pushes cannot stall the actor forever. Either expiry
-    /// is a session fault.
+    /// is a session fault. Both budgets start *before* the batch is
+    /// queued for sending, so a slow write counts against them instead
+    /// of adding its own `drain_timeout` on top.
     ///
     /// Per-device problems (unparseable reply, rejecting Ack) do not
     /// abort the batch: the device stays uncached and every failure is
@@ -122,6 +124,18 @@ impl Actor {
         // Devices whose data reply arrived and whose completion Ack is
         // still to come — drained after the main loop (see below).
         let mut awaiting_ack: HashSet<DeviceId> = HashSet::new();
+        // The budgets start *before* the send phase: a slow write must
+        // not add its `drain_timeout` on top of them. A send that
+        // outlives the idle window leaves `idle` already fired — the
+        // first select below faults the batch; the total budget keeps
+        // running regardless.
+        let idle = tokio::time::sleep(self.cfg.request_timeout);
+        tokio::pin!(idle);
+        // Total budget: never reset, so unrelated pushes cannot extend
+        // the batch window (the idle deadline above resets on *any*
+        // received frame).
+        let total = tokio::time::sleep(self.cfg.batch_timeout);
+        tokio::pin!(total);
         // Every request joins the outbound queue first, then a single
         // drain puts the whole batch on the wire (~1×RTT for the batch)
         // — and every write is deadline-bounded like any other frame.
@@ -145,13 +159,6 @@ impl Actor {
             }
         }
 
-        let idle = tokio::time::sleep(self.cfg.request_timeout);
-        tokio::pin!(idle);
-        // Total budget: never reset, so unrelated pushes cannot extend
-        // the batch window (the idle deadline above resets on *any*
-        // received frame).
-        let total = tokio::time::sleep(self.cfg.batch_timeout);
-        tokio::pin!(total);
         let mut failed: Vec<(DeviceId, Error)> = Vec::new();
         while !pending.is_empty() {
             enum BatchTick {
@@ -384,6 +391,10 @@ impl Actor {
 
     /// Send a request and await its reply, bounded by the request deadline.
     ///
+    /// The deadline covers the send phase too: a slow write counts
+    /// against `request_timeout` instead of adding its own drain
+    /// budget on top of it.
+    ///
     /// A timeout — with no data received at all — is
     /// [`SessionFault::RequestTimeout`]: the session is dropped (the
     /// server may have received the request, and a late reply would be
@@ -414,10 +425,16 @@ impl Actor {
         payload: &[u8],
         cmd_rx: &mut mpsc::Receiver<Command>,
     ) -> Result<Vec<u8>, Error> {
-        self.send_request_frame(packet, device, payload).await?;
-
+        // The request budget starts *before* the send phase: a slow
+        // write must not add its `drain_timeout` on top of
+        // `request_timeout`. A send that outlives the budget leaves
+        // the deadline already fired — the first select below
+        // resolves the wait with a timeout (no data arrived).
         let deadline = tokio::time::sleep(self.cfg.request_timeout);
         tokio::pin!(deadline);
+
+        self.send_request_frame(packet, device, payload).await?;
+
         // The data frame, once it arrives, and the envelope timer that
         // gives its completion Ack a chance to show up (see
         // `ACK_ENVELOPE`). The timer starts disarmed; the request
