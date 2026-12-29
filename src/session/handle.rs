@@ -172,12 +172,16 @@ impl Client {
 
     // ── Writes (validated in the actor) ────────────────────────────────
 
-    /// Send a control packet (mode/config/profile/...), validated when a
-    /// target is provided.
+    /// Send a control frame — crate-internal plumbing behind the typed
+    /// domain methods, deliberately *not* public: the public surface has
+    /// no unvalidated send path.
     ///
-    /// Used by the higher-level API surface (modes, config, profiles) in
-    /// subsequent phases of the migration.
-    pub async fn send_control(
+    /// With a `target` the actor validates the write against the cached
+    /// geometry before the frame reaches the wire; packets without a
+    /// geometry target (admin, non-geometry device writes) skip that
+    /// check by design — their capability gates live in the typed
+    /// methods.
+    pub(crate) async fn send_control(
         &self,
         packet: PacketId,
         device: DeviceId,
@@ -198,11 +202,9 @@ impl Client {
 
     // ── Requests ───────────────────────────────────────────────────────
 
-    /// Send a request and wait for its reply payload.
-    ///
-    /// Used by the higher-level API surface (modes, config, profiles) in
-    /// subsequent phases of the migration.
-    pub async fn request(
+    /// Send a request and wait for its reply payload — crate-internal
+    /// plumbing behind the typed query methods.
+    pub(crate) async fn request(
         &self,
         packet: PacketId,
         device: DeviceId,
@@ -402,6 +404,7 @@ impl Client {
 
 /// Fingerprint lookup failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LookupError {
     /// No device matches the fingerprint.
     NotFound,

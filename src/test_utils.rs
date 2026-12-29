@@ -11,7 +11,8 @@
 //! let server = MockServer::start().await?;
 //! server.state().add_device(DeviceId(1), ControllerData::mock_simple("Keyboard", 10)).await;
 //!
-//! let cfg = SessionConfig { addr: server.addr().into(), ..Default::default() };
+//! let mut cfg = SessionConfig::default();
+//! cfg.addr = server.addr().into();
 //! let client = Client::connect_with(cfg).await?;
 //! assert_eq!(client.device_ids().await.as_ref(), &[DeviceId(1)]);
 //!

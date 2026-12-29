@@ -20,11 +20,9 @@ async fn main() -> Result<(), Error> {
         .unwrap_or_else(|| "127.0.0.1:6742".to_string());
 
     println!("Connecting to {addr}...");
-    let client = Client::connect_with(SessionConfig {
-        addr: addr.into(),
-        ..Default::default()
-    })
-    .await?;
+    let mut cfg = SessionConfig::default();
+    cfg.addr = addr.into();
+    let client = Client::connect_with(cfg).await?;
 
     let ids: Vec<_> = client.device_ids().await.to_vec();
     println!("Found {} controller(s): {:?}", ids.len(), ids);

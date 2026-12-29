@@ -253,6 +253,7 @@ pub enum ValidationError {
 /// Only the retriable deadlines (request/write timeouts are session
 /// faults, not [`Error::Timeout`]s) have variants here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Op {
     /// TCP connect.
     Connect,

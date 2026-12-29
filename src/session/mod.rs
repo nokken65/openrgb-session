@@ -29,9 +29,15 @@
 //!    `DeviceListUpdated` is the deliberate exception: a hotplug push
 //!    has no state to apply until the list is re-read, so it stays a
 //!    pure notification — the app decides when to resync.
-//! 4. **One validation point** — every write (single or batch) passes
-//!    [`validation::validate`] against the cached geometry before the
-//!    first byte is serialized.
+//! 4. **One validation point** — every geometry-dependent write (single
+//!    or batch) passes [`validation::validate`] against the cached
+//!    geometry before the frame reaches the wire; the check runs in the
+//!    actor on the already-serialized payload. Admin packets (profiles,
+//!    settings, log, rescan) and non-geometry device writes (e.g. the
+//!    hidden flag) carry no geometry and skip the validator — where
+//!    capability flags matter, the typed methods gate them
+//!    client-side. The raw send path is crate-internal, so no public
+//!    call can bypass the validator.
 //! 5. **Serialized commands, pipelined batches** — the actor processes
 //!    one *command* at a time, so no two commands can interleave their
 //!    state changes. Within a command, descriptor fetches pipeline: every

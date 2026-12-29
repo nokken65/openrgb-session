@@ -1,7 +1,7 @@
 //! LED-write methods on the session [`Client`](super::Client).
 //!
 //! Every method here is validated **in the actor** against the cached
-//! geometry before any bytes are serialized, closing the
+//! geometry before the frame reaches the wire, closing the
 //! gaps the legacy per-method validation left open: `set_zone_leds.zone_idx`
 //! and `set_leds.colors.len()` are now checked, not trusted.
 

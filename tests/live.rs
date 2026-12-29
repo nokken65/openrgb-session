@@ -44,19 +44,16 @@ fn addr() -> String {
 }
 
 async fn connect() -> Client {
-    Client::connect_with(SessionConfig {
-        addr: addr().into(),
-        // Mode-switch acks can occasionally exceed the 5s library default on
-        // real hardware (observed on a GPU "Off" mode); live tests get
-        // headroom so a slow-but-working server doesn't fail the run.
-        request_timeout: Duration::from_secs(15),
-        ..Default::default()
-    })
-    .await
-    .unwrap_or_else(|e| {
+    let mut cfg = SessionConfig::default();
+    cfg.addr = addr().into();
+    // Mode-switch acks can occasionally exceed the 5s library default on
+    // real hardware (observed on a GPU "Off" mode); live tests get
+    // headroom so a slow-but-working server doesn't fail the run.
+    cfg.request_timeout = Duration::from_secs(15);
+    Client::connect_with(cfg).await.unwrap_or_else(|e| {
         panic!(
             "failed to connect to OpenRGB at {}: {e}\n\
-             Is `openrgb --server` running?",
+                 Is `openrgb --server` running?",
             addr()
         )
     })

@@ -20,6 +20,7 @@ use crate::protocol::{ControllerData, DeviceId};
 /// Determines whether layout-dependent operations (set_leds, set_zone_leds, etc.)
 /// can proceed without re-fetching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Freshness {
     /// Cache matches server state — safe to use for layout-dependent ops.
     Confirmed,

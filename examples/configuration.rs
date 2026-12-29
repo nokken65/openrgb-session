@@ -21,11 +21,9 @@ async fn main() -> Result<(), Error> {
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:6742".to_string());
 
-    let client = Client::connect_with(SessionConfig {
-        addr: addr.into(),
-        ..Default::default()
-    })
-    .await?;
+    let mut cfg = SessionConfig::default();
+    cfg.addr = addr.into();
+    let client = Client::connect_with(cfg).await?;
 
     let snap = client.snapshot().await;
     let devices: Vec<(DeviceId, std::sync::Arc<openrgb_rs_helper::ControllerData>)> = snap

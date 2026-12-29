@@ -15,7 +15,12 @@ const DEFAULT_EVENT_CAPACITY: usize = 1024;
 const DEFAULT_COMMAND_CAPACITY: usize = 256;
 
 /// Configuration for a session.
+///
+/// `#[non_exhaustive]`: fields may be added between minor versions —
+/// construct with a struct literal that ends in `..Default::default()`
+/// (the functional-update form keeps working when new fields appear).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct SessionConfig {
     /// Server address (accepts `&str`, `String` or
     /// [`std::net::SocketAddr`] via `Into`). Re-resolved on every

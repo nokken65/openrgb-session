@@ -24,11 +24,9 @@ async fn main() -> Result<(), Error> {
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:6742".to_string());
 
-    let client = Client::connect_with(SessionConfig {
-        addr: addr.into(),
-        ..Default::default()
-    })
-    .await?;
+    let mut cfg = SessionConfig::default();
+    cfg.addr = addr.into();
+    let client = Client::connect_with(cfg).await?;
 
     println!("initial fingerprint map:");
     let snap = client.snapshot().await;
@@ -119,6 +117,9 @@ async fn main() -> Result<(), Error> {
                 Err(LookupError::Ambiguous(ids)) => {
                     println!("  find_by_fingerprint({fp}) -> Ambiguous({ids:?})")
                 }
+                // `LookupError` is non_exhaustive — future variants land
+                // here instead of breaking the build.
+                Err(other) => println!("  find_by_fingerprint({fp}) -> {other:?}"),
             }
         }
 

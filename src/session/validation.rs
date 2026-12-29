@@ -39,8 +39,10 @@ use crate::session::errors::ValidationError;
 
 /// What a write operation targets on a device.
 ///
-/// Used by [`validate()`] to check geometry before serializing.
+/// Used by [`validate()`] to check a write against the cached geometry
+/// before the frame reaches the wire.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub enum Target {
     /// Update all LEDs on a device.
     AllLeds,
@@ -97,8 +99,9 @@ pub enum Target {
 /// # Example
 ///
 /// ```ignore
-/// validate(device_id, Target::AllLeds, Some(10))?;
-/// // Checks: device exists, has layout, has >= 10 LEDs
+/// // (device_id, cached descriptor or None, target, color count)
+/// validate(device_id, Some(&controller), Target::AllLeds, Some(10))?;
+/// // Checks: descriptor present, layout matches, 10 colors fit the LED count
 /// ```
 pub fn validate(
     device_id: DeviceId,

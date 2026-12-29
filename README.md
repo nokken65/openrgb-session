@@ -34,10 +34,9 @@ use openrgb_rs_helper::Color;
 
 #[tokio::main]
 async fn main() -> Result<(), openrgb_rs_helper::session::Error> {
-    let client = Client::connect_with(SessionConfig {
-        addr: "127.0.0.1:6742".into(),
-        ..Default::default()
-    }).await?;
+    let mut cfg = SessionConfig::default();
+    cfg.addr = "127.0.0.1:6742".into();
+    let client = Client::connect_with(cfg).await?;
 
     let snap = client.snapshot().await;
     for id in snap.ids.iter() {

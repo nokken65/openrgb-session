@@ -23,12 +23,9 @@ fn bench_actor_roundtrip(c: &mut Criterion) {
             .state()
             .add_device(DeviceId(1), ControllerData::mock_simple("Bench", 100)),
     );
-    let client = rt
-        .block_on(Client::connect_with(SessionConfig {
-            addr: server.addr().into(),
-            ..Default::default()
-        }))
-        .unwrap();
+    let mut cfg = SessionConfig::default();
+    cfg.addr = server.addr().into();
+    let client = rt.block_on(Client::connect_with(cfg)).unwrap();
 
     // Warm-up: first request pays one-time costs (snapshot publish, ...).
     rt.block_on(client.controller_data(DeviceId(1))).unwrap();
