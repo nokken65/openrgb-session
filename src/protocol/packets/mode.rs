@@ -57,6 +57,11 @@ impl ColorMode {
 /// One lighting mode supported by a controller.
 ///
 /// Field order per Mode Data table in SDK docs (v6 — `mode_value` removed).
+///
+/// Parsing clamps the *current* `speed`/`brightness` into the advertised
+/// range (which may be advertised inverted); the clamped value is what
+/// [`serialize`](Self::serialize) sends back. The range bounds themselves
+/// are kept exactly as the server reported them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ModeData {

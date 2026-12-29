@@ -16,8 +16,8 @@ async fn main() -> Result<(), Error> {
     let client = Client::connect_with(SessionConfig::new(addr)).await?;
 
     // The snapshot is an O(1) Arc clone — read it without any actor
-    // round-trip. Descriptors are fetched on demand by the write methods
-    // below, so there is no separate "sync" step.
+    // round-trip. Connect already fetched every descriptor, so the
+    // None branch below only trips for devices whose fetch failed.
     let snap = client.snapshot().await;
     for id in snap.ids.iter() {
         match snap.controller(*id) {
@@ -28,7 +28,7 @@ async fn main() -> Result<(), Error> {
                 data.zones.len(),
                 data.modes.len()
             ),
-            None => println!("{id:?} - (descriptor not fetched yet)"),
+            None => println!("{id:?} - (descriptor fetch failed)"),
         }
     }
 

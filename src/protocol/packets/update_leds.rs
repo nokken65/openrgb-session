@@ -9,6 +9,10 @@ use crate::protocol::{ByteWriter, Color};
 ///   `u32 data_size` — total payload size (including this field itself)
 ///   `u16 num_colors`
 ///   `[r, g, b, 0] * num_colors`
+///
+/// Intentionally no serde derives: this payload is outbound-only — it
+/// is built on the client side and never parsed back, so there is
+/// nothing to (de)serialize into.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateLeds {
     /// New colors for every LED, in LED order.

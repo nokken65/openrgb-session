@@ -10,7 +10,6 @@
 //! ```
 
 use std::env;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use openrgb_rs_helper::{Client, Error, SessionConfig};
@@ -46,10 +45,10 @@ async fn main() -> Result<(), Error> {
         devices.len()
     );
 
-    let client = Arc::new(client);
     let mut tasks = Vec::new();
     for (id, led_count) in devices {
-        let client = Arc::clone(&client);
+        // Client is a cheap clone — each task gets its own handle.
+        let client = client.clone();
         tasks.push(tokio::spawn(async move {
             animate(client, id, led_count).await;
         }));
@@ -62,7 +61,7 @@ async fn main() -> Result<(), Error> {
 }
 
 /// Run the rainbow animation for one device until the task is cancelled.
-async fn animate(client: Arc<Client>, id: DeviceId, led_count: usize) {
+async fn animate(client: Client, id: DeviceId, led_count: usize) {
     let frame_time = Duration::from_millis(1000 / FPS);
     let start = Instant::now();
     let mut frame: u64 = 0;

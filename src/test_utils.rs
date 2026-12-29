@@ -45,6 +45,16 @@ use crate::protocol::{
 /// Listens on a random local port. Handles one connection at a time
 /// (serial accept loop) — supports reconnect tests. State is exposed via
 /// [`state()`](Self::state). Events are pushed via [`emit_event`](Self::emit_event).
+///
+/// # Limitations
+///
+/// - **Serial accept:** a second client connecting while the first is
+///   still connected is not served until the first connection closes —
+///   two live clients against one `MockServer` will hang. Start a
+///   separate `MockServer` (it picks a random port) for concurrent
+///   clients.
+/// - **Unbounded received-packet log** — see
+///   [`MockState::received`](MockState::received).
 pub struct MockServer {
     addr: SocketAddr,
     state: Arc<MockState>,
@@ -312,6 +322,12 @@ impl MockState {
 
     /// Log of packets received from the client since last clear:
     /// (packet, device, payload length).
+    ///
+    /// The log is **unbounded** — every received packet is kept until
+    /// [`clear_received`](Self::clear_received). Fine for tests that run
+    /// a handful of commands; call `clear_received` periodically in long
+    /// or high-throughput loops (e.g. a 60 FPS write benchmark) or the
+    /// log — and the lock hold time when cloning it — will grow.
     pub async fn received(&self) -> Vec<(PacketId, DeviceId, usize)> {
         self.inner.lock().await.received.clone()
     }

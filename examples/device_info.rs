@@ -34,9 +34,11 @@ async fn main() -> Result<(), Error> {
     // ── Rescan + wait for DetectionComplete ───────────────────────────
     println!("\n[rescan] requesting device rescan...");
     let ids_before = client.device_ids().await.to_vec();
-    client.rescan_devices().await?;
-
+    // Subscribe *before* triggering the rescan: the broadcast channel
+    // doesn't replay, so DetectionStarted (which can fire the instant the
+    // rescan command is processed) would be missed if we subscribed after.
     let mut rx = client.subscribe();
+    client.rescan_devices().await?;
     let mut saw_complete = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while tokio::time::Instant::now() < deadline && !saw_complete {

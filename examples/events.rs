@@ -54,12 +54,10 @@ async fn main() -> Result<(), Error> {
 async fn handle(client: &Client, event: Event) -> Result<(), Error> {
     match event {
         Event::DeviceListUpdated => {
-            // The actor already refreshed the ID list; this is just a
-            // heads-up that the snapshot changed.
-            println!(
-                "[event] device list updated — {} device(s)",
-                client.device_ids().await.len()
-            );
+            // Pure heads-up: the actor doesn't apply this event, so the
+            // snapshot is unchanged — resync() before trusting the
+            // device set.
+            println!("[event] device list updated — snapshot unchanged until resync()");
         }
         Event::SignalUpdate {
             device_id, reason, ..

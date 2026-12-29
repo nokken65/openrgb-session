@@ -39,8 +39,10 @@
 //! loop {
 //!     match rx.recv().await {
 //!         Ok(Event::DeviceListUpdated) => {
-//!             // The actor already refreshed the ID list; the snapshot is
-//!             // current — just read it.
+//!             // Pure heads-up: this event carries no state and the
+//!             // actor does not apply it, so the snapshot's ID list is
+//!             // unchanged. Re-sync before trusting the device set.
+//!             client.resync().await?;
 //!             let snap = client.snapshot().await;
 //!             println!("{} device(s)", snap.ids.len());
 //!         }
@@ -188,12 +190,14 @@ pub enum Event {
     /// A profile is about to load.
     ///
     /// The session actor auto-ACKs this packet **immediately** on
-    /// arrival (the ACK bytes are queued for the drain pass, before the
-    /// event is broadcast), so the server is never blocked on a slow
-    /// consumer. The event is still surfaced for observability —
-    /// consumers don't need to ACK anything themselves. Even a push that
-    /// lands *during* the handshake is replayed through the same path
-    /// once the session is up.
+    /// arrival: the ACK bytes go out on the socket in the same actor
+    /// loop pass, right after the event is broadcast. The broadcast
+    /// never holds the actor up — a lagging subscriber just misses
+    /// events — so a slow consumer can't delay the ACK either. The
+    /// event is still surfaced for observability — consumers don't
+    /// need to ACK anything themselves. Even a push that lands *during*
+    /// the handshake is replayed through the same path once the session
+    /// is up.
     ProfileAboutToLoad,
 
     /// Profile list changed; payload is the new list.

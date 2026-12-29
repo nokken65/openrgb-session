@@ -10,6 +10,14 @@ use crate::protocol::{ByteReader, ByteWriter};
 ///
 /// Used by both `RequestProfileList` (response) and
 /// `ProfileListUpdated` (event).
+///
+/// Unlike the descriptor parsers (which treat `data_size` as a hint),
+/// a payload declaring *more* bytes than it actually carries is
+/// rejected here: the profile list is small, and over-declaration
+/// always signals a bug — in the server or in transit — with no
+/// live-device scenario where such a list should be silently
+/// accepted. Under-declaration (padding) is tolerated with a warning,
+/// since the entries are parsed from the payload itself.
 pub fn parse_profile_list(payload: &[u8]) -> Result<Vec<String>, ProtocolError> {
     let mut r = ByteReader::new(payload);
     // The leading data_size counts the whole payload *including* the

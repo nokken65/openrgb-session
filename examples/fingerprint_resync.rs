@@ -48,12 +48,15 @@ async fn main() -> Result<(), Error> {
         round += 1;
         println!("──────── round {round}: rescan ────────");
 
+        // Subscribe before triggering the rescan: the broadcast channel
+        // doesn't replay, and detection events can start firing the instant
+        // the rescan command is processed.
+        let mut rx = client.subscribe();
         client.rescan_devices().await?;
 
         // Wait for DetectionComplete. Intermediate DeviceListUpdated events
         // arrive before completion — keep waiting.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        let mut rx = client.subscribe();
         let mut complete = false;
         while tokio::time::Instant::now() < deadline && !complete {
             let ev = tokio::select! {

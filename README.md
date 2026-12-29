@@ -122,9 +122,9 @@ that sends commands via mpsc and receives replies via oneshot.
 - **Snapshot COW.** The actor publishes an immutable `Snapshot` (device IDs,
   cached controllers, freshness, server flags, generation) on every state
   change. Reads are O(1) `Arc` clones — no locks held across awaits.
-- **Single validation point.** Every write (LED, mode, config) passes through
-  [`validation::validate`](src/session/validation.rs) against the cached
-  geometry before serialization. Wrong color counts, out-of-range zone/mode
+- **Single validation point.** Every write (LED, mode, config) is validated
+  against the cached geometry by [`validation::validate`](src/session/validation.rs)
+  before its frame goes on the wire. Wrong color counts, out-of-range zone/mode
   indices are caught before any bytes hit the wire; a write against a
   `Stale` layout is refused (`LayoutUnavailable`) until the descriptor is
   re-fetched.
@@ -161,9 +161,10 @@ that sends commands via mpsc and receives replies via oneshot.
   stream sees all events; slow consumers never block each other).
 - **Fingerprints.** `DeviceId` is a per-session handle that can change after
   `rescan_devices`. Use `ControllerData::fingerprint()` (derived from
-  serial/location/name) as a stable key across rescans. `resync()` atomically
-  re-fetches all devices and returns a `DeviceChanges` diff keyed by
-  fingerprint. `find_by_fingerprint` looks up one device; ambiguity (identical
+  serial/location/name) as a stable key across rescans. `resync()`
+  re-fetches every device and returns a `DeviceChanges` diff keyed by
+  fingerprint; a device that fails to re-fetch is reported in the diff
+  rather than failing the whole resync. `find_by_fingerprint` looks up one device; ambiguity (identical
   serials) is surfaced, never resolved silently.
 - **Auto-reconnect with backoff.** On connection loss, the actor retries with
   exponential backoff (configurable via `SessionConfig::auto_reconnect`).
@@ -305,10 +306,11 @@ cargo test --test live -- --ignored --nocapture   # requires live OpenRGB server
 - **Property-based tests** (`tests/proptest_roundtrip.rs`) cover
   `ControllerData`, `ModeData`, `ZoneData`, and color conversions with
   arbitrary generated inputs.
-- **Live tests** (`tests/live.rs`, `#[ignore]`) cover 15 scenarios against
+- **Live tests** (`tests/live.rs`, `#[ignore]`) cover the following against
   a real OpenRGB 1.1 server: connect, capabilities, search, LED updates,
   mode roundtrip, profile save/download/delete, log level, device info
-  queries, reconnect, rescan + fingerprint stability.
+  queries, reconnect, rescan + fingerprint stability, plus a set of
+  visual tests for human eyeball verification.
 
 ## License
 

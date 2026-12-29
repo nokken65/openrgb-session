@@ -1,7 +1,8 @@
 //! Snapshot COW (copy-on-write) for device state.
 //!
-//! The actor is the sole writer of session state. Readers get an `Arc<Snapshot>`
-//! via a `RwLock<Arc<Snapshot>>` — cloning the Arc is O(1), no mutex contention.
+//! The actor is the sole writer of session state. Readers get an owned
+//! `Arc<Snapshot>` via a wait-free atomic load (`ArcSwap`) — no locks,
+//! no contention.
 //!
 //! # Freshness model
 //!
