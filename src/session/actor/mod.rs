@@ -47,7 +47,9 @@
 //! Request-type commands that arrive during the wait are deferred (in
 //! arrival order) and processed once it ends, which keeps the
 //! one-request-at-a-time invariant that makes reply matching
-//! unambiguous. *Within* a command, descriptor fetches pipeline:
+//! unambiguous — with one exception: pure in-memory queries
+//! ([`Command::FindFingerprint`], no wire traffic) are answered during
+//! the wait too. *Within* a command, descriptor fetches pipeline:
 //! [`Actor::fetch_controller_data_batch`] puts every request on the wire
 //! before awaiting the first reply. Reply matching stays unambiguous
 //! because each in-flight request within a batch is unique by
@@ -243,9 +245,10 @@ struct Actor {
     /// frame per LED target plus every non-coalescable frame.
     out_queue: VecDeque<PendingFrame>,
     /// Commands that arrived while a reply was being awaited and must
-    /// wait for it to finish (request-type commands; write-only ones are
-    /// served during the wait instead). Drained in arrival order by
-    /// [`Actor::serve_commands`] before the loop's next select.
+    /// wait for it to finish (request-type commands; write-only ones
+    /// and pure in-memory queries are served during the wait instead).
+    /// Drained in arrival order by [`Actor::serve_commands`] before the
+    /// loop's next select.
     deferred: VecDeque<Command>,
 
     ids: Vec<DeviceId>,

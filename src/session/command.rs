@@ -3,8 +3,9 @@
 //!
 //! The actor is the single writer of session state and processes one
 //! command at a time; *within* a command, descriptor fetches pipeline.
-//! The one exception: while waiting for a reply, write-only commands
-//! ([`Command::is_write_only`]) are still served — see the actor
+//! The exception: while waiting for a reply, write-only commands
+//! ([`Command::is_write_only`]) and pure in-memory queries
+//! ([`Command::FindFingerprint`]) are still served — see the actor
 //! module docs.
 
 use std::sync::Arc;
@@ -172,7 +173,10 @@ impl Command {
     /// pending reply — that is what keeps an LED animation flowing
     /// during a slow request instead of stalling behind it. Everything
     /// else waits for a reply (or reconnects/closes) and is deferred
-    /// until the pending one finishes.
+    /// until the pending one finishes. The one exception among the
+    /// deferred: [`Command::FindFingerprint`] is a pure in-memory
+    /// query with no wire traffic, so it is answered during a wait too
+    /// (see the actor's `serve_command_while_waiting`).
     pub(super) fn is_write_only(&self) -> bool {
         matches!(
             self,

@@ -590,8 +590,11 @@ impl Actor {
     /// Write-only commands are applied right away and the outbound queue
     /// is drained *now*, so their frames reach the wire without waiting
     /// for the reply deadline — a silent server must not stall the
-    /// animation loop. Everything else is deferred until the wait ends
-    /// (serialized commands are the invariant that keeps reply matching
+    /// animation loop. Pure in-memory queries are answered right away
+    /// too: they touch no wire state that reply matching depends on, so
+    /// deferring them behind a slow request would only add latency.
+    /// Everything else is deferred until the wait ends (serialized
+    /// commands are the invariant that keeps reply matching
     /// unambiguous). `None` — every handle dropped — ends the wait.
     async fn serve_command_while_waiting(&mut self, cmd: Option<Command>) -> Result<(), Error> {
         let Some(cmd) = cmd else {
@@ -602,6 +605,15 @@ impl Actor {
             return Err(Error::Session(SessionFault::Shutdown));
         };
         if !cmd.is_write_only() {
+            // Fingerprint lookups are pure actor-side queries — no wire
+            // round trip — so a slow server must not stall them behind a
+            // pending reply (a resync polling for a device would block
+            // the whole wait for nothing).
+            if let Command::FindFingerprint { fp, reply } = cmd {
+                let ids = self.find_fingerprint_ids(&fp);
+                let _ = reply.send(ids);
+                return Ok(());
+            }
             self.deferred.push_back(cmd);
             return Ok(());
         }

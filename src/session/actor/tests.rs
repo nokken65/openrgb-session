@@ -863,13 +863,20 @@ mod mock {
         assert_eq!(actor.freshness[&DeviceId(1)], Freshness::Stale);
     }
 
-    /// An error Ack for a cache-mutating packet evicts the optimistic
-    /// cache entry: the geometry the server just rejected is no longer
-    /// trusted, so later layout-dependent writes must not validate
-    /// against it. An error Ack for a packet that does *not* mutate
-    /// the cache leaves the entry alone.
+    /// Error-Ack eviction policy:
+    /// - a rejection of a cache-mutating packet evicts the optimistic
+    ///   cache entry — the geometry the server just rejected is no
+    ///   longer trusted, so later layout-dependent writes must not
+    ///   validate against it;
+    /// - an `ErrorInvalidId` rejection evicts the *whole* ID-keyed
+    ///   view whatever the packet was — the server says the device is
+    ///   not at that ID, and keeping the entry would let writes to a
+    ///   dead device keep passing validation forever;
+    /// - any other rejection of a packet that does not mutate the
+    ///   cache leaves the entry alone: the server rejected the
+    ///   *payload*, not the geometry or the device.
     #[test]
-    fn error_ack_evicts_cache_mutating_entry_only() {
+    fn error_ack_eviction_policy() {
         let mut actor = test_actor();
         actor.ids = vec![DeviceId(1)];
         actor.cache_controller_data(
@@ -880,7 +887,8 @@ mod mock {
         assert!(actor.cache.contains_key(&DeviceId(1)));
         assert!(actor.fingerprints.contains_key(&DeviceId(1)));
 
-        // ConfigureDevice mutates the cache; a rejection invalidates it.
+        // ConfigureDevice mutates the cache; a rejection invalidates it
+        // (but the ID itself stays valid — only the geometry is gone).
         let changed = actor.apply_event(&Event::Ack {
             device_id: DeviceId(1),
             acked_packet_id: PacketId::ConfigureDevice.as_raw(),
@@ -891,10 +899,10 @@ mod mock {
         assert!(!actor.fingerprints.contains_key(&DeviceId(1)));
         assert!(!actor.colors.contains_key(&DeviceId(1)));
         assert_eq!(actor.freshness[&DeviceId(1)], Freshness::Stale);
+        assert!(actor.ids.contains(&DeviceId(1)));
 
-        // Re-cache, then an error Ack for UpdateLeds (not cache-mutating):
-        // the entry must survive — the server rejected the *colors*, not
-        // the geometry.
+        // Re-cache, then an error Ack for UpdateLeds (not cache-mutating,
+        // ID still valid): the entry must survive.
         actor.cache_controller_data(
             DeviceId(1),
             Arc::new(ControllerData::mock_simple("KB", 2)),
@@ -908,6 +916,30 @@ mod mock {
         assert!(!changed);
         assert!(actor.cache.contains_key(&DeviceId(1)));
         assert_eq!(actor.freshness[&DeviceId(1)], Freshness::Confirmed);
+
+        // Same entry, but the server rejects the *ID* (ErrorInvalidId):
+        // the device is gone from this ID, so the whole ID-keyed view
+        // goes — and the descriptor is preserved in `retired` under its
+        // fingerprint, keyed by the ID it was last seen under.
+        let fp = actor.cache[&DeviceId(1)].fingerprint();
+        let changed = actor.apply_event(&Event::Ack {
+            device_id: DeviceId(1),
+            acked_packet_id: PacketId::UpdateLeds.as_raw(),
+            status: crate::events::AckStatus::ErrorInvalidId,
+        });
+        assert!(changed, "invalid-ID eviction must publish a change");
+        assert!(!actor.ids.contains(&DeviceId(1)));
+        assert!(!actor.cache.contains_key(&DeviceId(1)));
+        assert!(!actor.fingerprints.contains_key(&DeviceId(1)));
+        assert!(!actor.colors.contains_key(&DeviceId(1)));
+        assert!(!actor.freshness.contains_key(&DeviceId(1)));
+        assert!(
+            actor
+                .retired
+                .get(&fp)
+                .is_some_and(|(id, _)| *id == DeviceId(1)),
+            "descriptor should be retired under its fingerprint"
+        );
     }
 
     /// A real TCP pair with a tiny send buffer: the peer accepts and
@@ -1128,6 +1160,78 @@ mod mock {
             matches!(led_rx.try_recv(), Ok(Ok(()))),
             "the LED caller's reply must resolve during the wait"
         );
+    }
+
+    /// Regression: a fingerprint lookup issued while a reply is pending
+    /// is answered during the wait, not deferred behind it. The query
+    /// is pure in-memory state — deferring it would stall the caller
+    /// (e.g. a resync polling for a device) for the whole request
+    /// timeout while nothing on the wire is gained.
+    #[tokio::test]
+    async fn fingerprint_query_served_during_request_wait() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (_peer, _accepted) = listener.accept().await.unwrap();
+        let (read, write) = stream.into_split();
+
+        let mut actor = test_actor();
+        actor.ids = vec![DeviceId(1)];
+        actor.cache_controller_data(
+            DeviceId(1),
+            Arc::new(ControllerData::mock_simple("KB", 2)),
+            vec![],
+        );
+        let fp = actor.cache[&DeviceId(1)].fingerprint();
+        // Short enough that the request definitely times out before
+        // the test ends, long enough for the command round below.
+        actor.cfg.request_timeout = Duration::from_millis(400);
+        actor.read = Some(read);
+        actor.write = Some(write);
+
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<Command>(4);
+        let (fp_tx, fp_rx) = oneshot::channel();
+
+        // The peer never replies, so the wait can only end by timeout;
+        // nothing drains `deferred` in this test, so a deferred query
+        // would never resolve at all.
+        let req = actor.request_on_wire(
+            PacketId::RequestControllerData,
+            DeviceId(1),
+            &[0x03, 0x00, 0x00, 0x00], // protocol version
+            &mut cmd_rx,
+        );
+        tokio::pin!(req);
+
+        // Send the query 50 ms into the wait.
+        let send = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cmd_tx
+                .send(Command::FindFingerprint { fp, reply: fp_tx })
+                .await
+                .unwrap();
+        };
+        tokio::pin!(send);
+
+        let req_outcome = tokio::join!(req, send).0;
+        assert!(
+            matches!(
+                req_outcome,
+                Err(Error::Session(SessionFault::RequestTimeout(_)))
+            ),
+            "silent peer must time out the request, got {req_outcome:?}"
+        );
+
+        let ids = tokio::time::timeout(Duration::from_secs(1), fp_rx)
+            .await
+            .expect(
+                "the fingerprint query was never served — it must not be \
+                 deferred behind a pending reply",
+            )
+            .expect("actor dropped the query sender");
+        assert_eq!(ids, vec![DeviceId(1)]);
     }
 
     /// Regression: latest-wins LED coalescing resolves the evicted
