@@ -311,6 +311,12 @@ impl Client {
 
     /// Graceful close: bounded write flush, then the actor exits.
     ///
+    /// Takes `&self` and is idempotent: calling it again after the session
+    /// is gone (or while it is winding down) just waits for the same
+    /// deadline and resolves the same way. This is the *only* graceful
+    /// teardown path — dropping the last [`Client`] handle ends the actor
+    /// without a final flush, because `Drop` cannot await.
+    ///
     /// The wait is bounded by [`close_timeout`](SessionConfig::close_timeout):
     /// an actor stuck in a long inline request will not reach the Close
     /// command until that request finishes, and shutdown must not hang
@@ -319,7 +325,7 @@ impl Client {
     /// [`Error::Session`] wrapping [`SessionFault::Shutdown`] — the actor
     /// may still be winding down; it exits on its own once the channel
     /// closes or the stuck request resolves.
-    pub async fn close(self) -> Result<(), Error> {
+    pub async fn close(&self) -> Result<(), Error> {
         let deadline = tokio::time::Instant::now() + self.cfg.close_timeout;
         let (tx, rx) = oneshot::channel();
         if self.cmd_tx.send(Command::Close { reply: tx }).await.is_ok() {

@@ -1811,4 +1811,22 @@ mod tests {
 
         server.shutdown().await;
     }
+
+    /// `close` takes `&self` and is idempotent: the session teardown
+    /// must be callable again after the actor is gone (or while it is
+    /// winding down) without panicking or hanging — the second call
+    /// finds the command channel closed and resolves on the `dead`
+    /// flag, exactly like the first.
+    #[tokio::test]
+    async fn close_is_idempotent() {
+        let server = MockServer::start().await.unwrap();
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+
+        client.close().await.unwrap();
+        // The handle is still alive (`&self` close) — closing again
+        // resolves through the same dead-flag path, not a RecvError.
+        client.close().await.unwrap();
+
+        server.shutdown().await;
+    }
 }
