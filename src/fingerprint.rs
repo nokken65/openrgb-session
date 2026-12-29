@@ -200,20 +200,32 @@ pub struct DeviceChanges {
     /// that still had a cached descriptor keeps it (marked stale, so the
     /// next layout-dependent op re-fetches it) and shows up in the diff
     /// as usual; a device that was never cached successfully simply does
-    /// not appear in the diff. A session-level problem (ID refresh
-    /// failure, timeout, socket death) aborts the resync instead and
-    /// lands in the `Err` of [`resync`](crate::session::Client::resync).
+    /// not appear in the diff.
+    ///
+    /// Edge case: if the same resync also saw the ID *set* change, the
+    /// cache was cleared for all devices — a failed device then keeps
+    /// nothing and its previous fingerprint (if any) lands in
+    /// [`removed`](Self::removed) even though the device is still
+    /// physically present. Treat a fingerprint in `removed` that also
+    /// has an entry here with suspicion. A session-level problem (ID
+    /// refresh failure, timeout, socket death) aborts the resync
+    /// instead and lands in the `Err` of
+    /// [`resync`](crate::session::Client::resync).
     #[cfg_attr(feature = "serde", serde(skip))]
     pub failed: Vec<(DeviceId, crate::session::Error)>,
 }
 
 impl DeviceChanges {
-    /// True if nothing was added, removed, or reassigned.
+    /// True if nothing was added, removed, or reassigned, and no device
+    /// failed its descriptor fetch.
     ///
     /// Note: `unchanged` is **not** considered — if all devices are the
     /// same, `is_empty()` returns `true`.
     pub fn is_empty(&self) -> bool {
-        self.added.is_empty() && self.removed.is_empty() && self.id_changed.is_empty()
+        self.added.is_empty()
+            && self.removed.is_empty()
+            && self.id_changed.is_empty()
+            && self.failed.is_empty()
     }
 }
 
@@ -336,5 +348,17 @@ mod tests {
             ..Default::default()
         };
         assert!(!c.is_empty());
+
+        let c = DeviceChanges {
+            failed: vec![(
+                crate::protocol::DeviceId(7),
+                crate::session::Error::Session(crate::session::SessionFault::Eof),
+            )],
+            ..Default::default()
+        };
+        assert!(
+            !c.is_empty(),
+            "a failed device means something happened, even if no list changed"
+        );
     }
 }

@@ -158,6 +158,12 @@ fn print_changes(changes: &DeviceChanges) {
             println!("    {fp}: {old_id:?} -> {new_id:?}");
         }
     }
+    if !changes.failed.is_empty() {
+        println!("  ! failed ({}):", changes.failed.len());
+        for (id, e) in &changes.failed {
+            println!("    {id:?}: {e}");
+        }
+    }
     if !changes.unchanged.is_empty() {
         println!("  = unchanged ({}):", changes.unchanged.len());
         for fp in &changes.unchanged {

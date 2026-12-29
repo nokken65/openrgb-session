@@ -93,7 +93,10 @@ impl Actor {
     /// device that still had a cached descriptor keeps that entry,
     /// marked stale so the next layout-dependent op re-fetches it. One
     /// bad device (a mangled name, a lying plugin) can therefore no
-    /// longer block resync for the entire session.
+    /// longer block resync for the entire session. Exception: if the
+    /// refresh above saw the ID *set* change it clears the cache, so a
+    /// failed device keeps nothing and its old fingerprint (if any)
+    /// lands in `removed` — see the `failed` field docs.
     ///
     /// **Session-level problems still abort**: an ID-refresh failure or
     /// a batch/session fault (timeout, socket death) restores the
