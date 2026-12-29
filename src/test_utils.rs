@@ -848,6 +848,72 @@ mod tests {
         server.shutdown().await;
     }
 
+    /// The load+refresh helper must recognise a confirmation emitted
+    /// right after the request (the subscription is created before the
+    /// send — the broadcast has no replay) and re-fetch every
+    /// descriptor in one pipelined batch instead of N sequential
+    /// round-trips.
+    #[tokio::test]
+    async fn load_profile_and_refresh_batches_refetch() {
+        let server = MockServer::start().await.unwrap();
+        server
+            .state()
+            .add_device(DeviceId(1), ControllerData::mock_simple("KB", 2))
+            .await;
+        server
+            .state()
+            .add_device(DeviceId(2), ControllerData::mock_simple("MS", 3))
+            .await;
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+        // Drop the connect-time descriptor fetches from the log so the
+        // assertions below only see the refresh's own traffic.
+        server.state().clear_received().await;
+
+        let h = tokio::spawn({
+            let client = client.clone();
+            async move { client.load_profile_and_refresh("p").await }
+        });
+        // Wait until the request reaches the server, then confirm.
+        let mut saw_request = false;
+        for _ in 0..400 {
+            saw_request = server
+                .state()
+                .received()
+                .await
+                .iter()
+                .any(|(p, _, _)| *p == PacketId::RequestLoadProfile);
+            if saw_request {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(saw_request, "RequestLoadProfile never reached the wire");
+        server
+            .emit_event(PacketId::ProfileLoaded, DeviceId(0), b"{}\0")
+            .await
+            .unwrap();
+
+        // The confirmation must cut the wait short — the full timeout
+        // is 5s, so a 2s guard proves it was recognised.
+        tokio::time::timeout(Duration::from_secs(2), h)
+            .await
+            .expect("confirmation must end the wait well before the timeout")
+            .unwrap()
+            .unwrap();
+
+        // Exactly one descriptor fetch per device, from the single batch.
+        let fetches = server
+            .state()
+            .received()
+            .await
+            .iter()
+            .filter(|(p, _, _)| *p == PacketId::RequestControllerData)
+            .count();
+        assert_eq!(fetches, 2, "expected one fetch per device, got {fetches}");
+
+        server.shutdown().await;
+    }
+
     /// Regression: a control payload beyond the wire frame limit is
     /// rejected before the socket — and the session stays healthy (a
     /// local size error, not a fault).

@@ -19,6 +19,7 @@ use crate::protocol::{ByteReader, ByteWriter, DeviceId, PacketId};
 
 use crate::session::errors::{Error, ValidationError};
 use crate::session::handle::Client;
+use tokio::sync::broadcast;
 
 /// How long profile-load helpers wait for the server's confirmation
 /// (`ProfileLoaded` / `ActiveProfileChanged`) before re-syncing
@@ -82,19 +83,26 @@ impl Client {
     /// Load a profile by name and re-sync the client state after the
     /// server has applied it.
     ///
-    /// Waits (up to a bounded 5-second timeout) for the server's
-    /// `ProfileLoaded` / `ActiveProfileChanged` confirmation, then
-    /// re-fetches all controller descriptors. Events consumed while
-    /// waiting are already applied to the snapshot by the actor.
+    /// Subscribes to events *before* the request goes out — the
+    /// broadcast has no replay, so subscribing afterwards could miss
+    /// the confirmation and burn the whole timeout for nothing. Then
+    /// waits (up to a bounded 5-second timeout) for the server's
+    /// `ProfileLoaded` / `ActiveProfileChanged` confirmation, and
+    /// finally re-fetches every controller descriptor in one
+    /// pipelined batch (~1×RTT for the whole set). Events consumed
+    /// while waiting are already applied to the snapshot by the
+    /// actor.
+    ///
+    /// Per-device re-fetch problems are tolerated by the actor
+    /// (healthy devices are still cached); a session fault propagates.
     pub async fn load_profile_and_refresh(&self, name: &str) -> Result<(), Error> {
+        let mut rx = self.subscribe();
         self.send_load_profile(name).await?;
-        self.wait_for_profile_confirmation().await;
+        self.wait_for_profile_confirmation(&mut rx).await;
         // Re-fetch every known descriptor so the snapshot reflects the
         // profile's state.
         let ids: Vec<DeviceId> = self.device_ids().await.to_vec();
-        for id in ids {
-            let _ = self.controller_data(id).await;
-        }
+        self.controller_data_batch(ids).await?;
         Ok(())
     }
 
@@ -119,15 +127,20 @@ impl Client {
             .await
     }
 
-    /// Wait for the server's profile-load confirmation event.
+    /// Wait for the server's profile-load confirmation on an existing
+    /// subscription.
+    ///
+    /// The subscription must be created *before* the load request is
+    /// sent: the broadcast has no replay, so a confirmation arriving
+    /// between the send and the subscribe would be lost, and the wait
+    /// would burn its whole timeout for nothing.
     ///
     /// Returns `true` when `ProfileLoaded` or `ActiveProfileChanged`
     /// arrived within [`PROFILE_LOAD_TIMEOUT`]. Other events don't count
     /// as confirmation; a timeout logs a warning and returns `false` —
     /// the caller may still re-sync on a best-effort basis.
-    async fn wait_for_profile_confirmation(&self) -> bool {
+    async fn wait_for_profile_confirmation(&self, rx: &mut broadcast::Receiver<Event>) -> bool {
         let deadline = tokio::time::Instant::now() + PROFILE_LOAD_TIMEOUT;
-        let mut rx = self.subscribe();
         loop {
             let now = tokio::time::Instant::now();
             if now >= deadline {
