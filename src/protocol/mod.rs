@@ -1,6 +1,7 @@
 //! Wire-level protocol types for OpenRGB v6.
 
 pub mod color;
+pub(crate) mod data_size;
 pub mod header;
 pub mod packet_id;
 pub mod packets;

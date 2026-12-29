@@ -1,7 +1,8 @@
 //! Profile manager payloads: list, save, load, delete, upload, download.
 
 use crate::error::ProtocolError;
-use crate::protocol::{ByteReader, ByteWriter};
+use crate::protocol::data_size::{data_size_reader, DataSizePolicy};
+use crate::protocol::ByteWriter;
 
 /// Parse a `ProfileManager` profile list payload.
 ///
@@ -11,34 +12,14 @@ use crate::protocol::{ByteReader, ByteWriter};
 /// Used by both `RequestProfileList` (response) and
 /// `ProfileListUpdated` (event).
 ///
-/// Unlike the descriptor parsers (which treat `data_size` as a hint),
-/// a payload declaring *more* bytes than it actually carries is
-/// rejected here: the profile list is small, and over-declaration
-/// always signals a bug — in the server or in transit — with no
-/// live-device scenario where such a list should be silently
-/// accepted. Under-declaration (padding) is tolerated with a warning,
-/// since the entries are parsed from the payload itself.
+/// Strict policy: a payload declaring *more*
+/// bytes than it actually carries is rejected — the profile list is
+/// small, and over-declaration always signals a bug, in the server or
+/// in transit, with no live-device scenario where such a list should be
+/// silently accepted. Under-declaration (padding) is tolerated with a
+/// warning, since the entries are parsed from the payload itself.
 pub fn parse_profile_list(payload: &[u8]) -> Result<Vec<String>, ProtocolError> {
-    let mut r = ByteReader::new(payload);
-    // The leading data_size counts the whole payload *including* the
-    // counter itself (serialize convention: size = 4 + inner.len(), and
-    // the counter is part of what it describes), so a well-formed packet
-    // has declared == payload.len(). Over-declaration is rejected;
-    // under-declaration is tolerated (entries are parsed from the payload
-    // itself) but signals a server bug in either direction — surface any
-    // skew with a warning.
-    let data_size = r.read_u32()?;
-    let declared =
-        usize::try_from(data_size).map_err(|_| ProtocolError::InvalidDataSize(data_size))?;
-    if declared > payload.len() {
-        return Err(ProtocolError::InvalidDataSize(data_size));
-    }
-    if declared != payload.len() {
-        log::warn!(
-            "profile list data_size {declared} disagrees with payload length ({})",
-            payload.len()
-        );
-    }
+    let (mut r, _) = data_size_reader(payload, DataSizePolicy::Strict, "ProfileList")?;
     let count = r.read_u16()? as usize;
     // Cap by remaining buffer: each name is a u16 length prefix plus a
     // NUL terminator at minimum.
@@ -81,8 +62,9 @@ pub fn serialize_profile_name(name: &str, w: &mut ByteWriter) -> Result<(), Prot
 /// Parse a bare null-terminated string (server response for `DownloadProfile`,
 /// `GetActiveProfile`).
 ///
-/// Decoding is lossy, same policy as [`ByteReader::read_string`]: a
-/// mangled profile name in an event must not break the event stream.
+/// Decoding is lossy, same policy as
+/// [`crate::protocol::ByteReader::read_string`]: a mangled profile name
+/// in an event must not break the event stream.
 /// A payload without a NUL is decoded lossily too, but warned about —
 /// it usually means a truncated response (e.g. profile JSON cut
 /// mid-stream), and refusing to show anything would be worse.

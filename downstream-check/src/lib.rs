@@ -70,7 +70,7 @@ mod api_contract {
     /// returns.
     #[test]
     fn controller_data_roundtrip_via_public_api() {
-        use openrgb_rs_helper::protocol::{ByteReader, ByteWriter};
+        use openrgb_rs_helper::protocol::ByteWriter;
         use openrgb_rs_helper::{
             Color, ColorMode, ControllerData, LedData, ModeData, ZoneData, ZoneSegment, ZoneType,
         };
@@ -133,9 +133,7 @@ mod api_contract {
         original.serialize(&colors, &mut w).unwrap();
         let bytes = w.into_bytes();
 
-        let mut r = ByteReader::new(&bytes);
-        let (parsed, parsed_colors) = ControllerData::parse(&mut r).unwrap();
-        assert!(r.is_empty(), "trailing {} bytes", r.remaining());
+        let (parsed, parsed_colors) = ControllerData::parse(&bytes).unwrap();
         assert_eq!(parsed, original);
         assert_eq!(parsed_colors, colors);
     }

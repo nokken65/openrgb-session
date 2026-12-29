@@ -412,6 +412,8 @@ impl Client {
 pub struct I2cBusInfo {
     /// Number of I2C bus entries the server reported.
     pub count: u16,
-    /// Raw entry bytes, in the order the server sent them.
+    /// Raw entry bytes, in the order the server sent them — bounded by
+    /// the payload's declared `data_size`, so trailing bytes beyond what
+    /// the server accounted for are not surfaced as entries.
     pub raw: Vec<u8>,
 }

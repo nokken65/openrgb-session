@@ -1,6 +1,7 @@
 //! Full controller descriptor — the payload of `RequestControllerData`.
 
 use crate::error::ProtocolError;
+use crate::protocol::data_size::{data_size_reader, DataSizePolicy};
 use crate::protocol::{ByteReader, ByteWriter, Color};
 
 use super::led::LedData;
@@ -70,20 +71,26 @@ impl ControllerData {
     /// but the wire format embeds them, so they leave `parse` as a
     /// separate value.
     ///
-    /// The declared size is a hint, not a hard boundary: a server that
-    /// pads the payload (or miscounts it) must not make a live device
-    /// vanish from the cache. The body is parsed by its own field
-    /// descriptions; leftover bytes are the caller's to warn about, and
-    /// a *short* buffer fails on the first field that does not fit
-    /// (`UnexpectedEof`) — the parse never reads past the buffer.
-    pub fn parse(r: &mut ByteReader<'_>) -> Result<(Self, Vec<Color>), ProtocolError> {
-        let data_size = r.read_u32()?;
-        if data_size < 4 {
+    /// The body is parsed up to the declared boundary: bytes beyond
+    /// `data_size` are ignored, and a mismatch is warned about rather
+    /// than fatal — a server that pads the payload (or miscounts it)
+    /// must not make a live device vanish from the cache. An
+    /// over-declared size cannot be honored; the parse simply runs to
+    /// the end of the payload. A *short* buffer fails on the first
+    /// field that does not fit (`UnexpectedEof`) — the parse never
+    /// reads past the buffer.
+    pub fn parse(payload: &[u8]) -> Result<(Self, Vec<Color>), ProtocolError> {
+        let (_, declared) = data_size_reader(payload, DataSizePolicy::Lenient, "ControllerData")?;
+        if declared < 4 {
             // Structurally impossible: `data_size` counts itself, so
             // anything below 4 cannot describe a payload at all.
-            return Err(ProtocolError::InvalidDataSize(data_size));
+            return Err(ProtocolError::InvalidDataSize(declared));
         }
-        Self::parse_body(r)
+        // Cheap insurance for `parse_body`, which is also used for bare
+        // SignalUpdate bodies: never let it read past the boundary the
+        // server itself declared.
+        let body = &payload[4..payload.len().min(declared as usize)];
+        Self::parse_body(&mut ByteReader::new(body))
     }
 
     /// Parse a bare Device Data body (no leading `data_size`).
@@ -298,9 +305,7 @@ mod tests {
         data.serialize(&colors, &mut w).unwrap();
         let bytes = w.into_bytes();
 
-        let mut r = ByteReader::new(&bytes);
-        let (parsed, parsed_colors) = ControllerData::parse(&mut r).unwrap();
-        assert!(r.is_empty(), "trailing {} bytes", r.remaining());
+        let (parsed, parsed_colors) = ControllerData::parse(&bytes).unwrap();
         assert_eq!(data, parsed);
         assert_eq!(colors, parsed_colors);
     }
@@ -352,9 +357,7 @@ mod tests {
         data.serialize(&[], &mut w).unwrap();
         let bytes = w.into_bytes();
 
-        let mut r = ByteReader::new(&bytes);
-        let (parsed, parsed_colors) = ControllerData::parse(&mut r).unwrap();
-        assert!(r.is_empty());
+        let (parsed, parsed_colors) = ControllerData::parse(&bytes).unwrap();
         assert_eq!(data, parsed);
         assert!(parsed_colors.is_empty());
     }
@@ -362,7 +365,7 @@ mod tests {
     /// Lenient-policy regression: an internal NUL in the name truncates
     /// it (the parse succeeds — the device stays in the cache), and
     /// trailing bytes beyond the declared size are ignored by `parse`
-    /// (the callers warn about them). A noisy or buggy server must not
+    /// (the mismatch is warned about). A noisy or buggy server must not
     /// make live devices vanish.
     #[test]
     fn parse_tolerates_internal_nul_and_trailing_bytes() {
@@ -390,17 +393,82 @@ mod tests {
         let mut payload = w.into_bytes();
 
         // Truncated at the internal NUL — the parse succeeds.
-        let mut r = ByteReader::new(&payload);
-        let (parsed, _) = ControllerData::parse(&mut r).unwrap();
+        let (parsed, _) = ControllerData::parse(&payload).unwrap();
         assert_eq!(parsed.name, "a");
-        assert!(r.is_empty());
 
-        // Trailing bytes beyond the declared size: `parse` ignores them
-        // (the frame callers log a warning).
+        // Trailing bytes beyond the declared size: `parse` stops at the
+        // declared boundary and never sees them.
         payload.extend_from_slice(&[0xDE, 0xAD, 0xBE]);
-        let mut r = ByteReader::new(&payload);
-        let (parsed, _) = ControllerData::parse(&mut r).unwrap();
+        let (parsed, _) = ControllerData::parse(&payload).unwrap();
         assert_eq!(parsed.name, "a");
-        assert_eq!(r.remaining(), 3);
+    }
+
+    /// The body is parsed up to the declared boundary: a descriptor that
+    /// reaches past the declared size fails on EOF instead of silently
+    /// parsing bytes the server did not account for.
+    #[test]
+    fn parse_stops_at_declared_boundary() {
+        let mut w = ByteWriter::new();
+        w.write_data_size_prefixed(|w| {
+            w.write_i32(1); // device_type
+            w.write_bytes(&[1, 0, 0]); // name: empty
+            for _ in 0..5 {
+                // vendor, description, version, serial, location: empty
+                w.write_bytes(&[1, 0, 0]);
+            }
+            w.write_u16(0); // num_modes
+            w.write_i32(-1); // active_mode
+            w.write_u16(0); // num_zones
+            w.write_u16(0); // num_leds
+            w.write_u16(0); // num_colors
+            w.write_u16(0); // num_led_display_names
+            w.write_u32(0); // flags
+            w.write_bytes(&[1, 0, 0]); // display_name (empty)
+            w.write_bytes(&[1, 0, 0, 0, 0]); // configuration (u32-prefixed, empty)
+            Ok(())
+        })
+        .unwrap();
+        let mut bytes = w.into_bytes();
+
+        // Under-declare by 8 bytes: the tail (part of display_name and
+        // all of configuration) falls outside the declared boundary.
+        let declared = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        bytes[..4].copy_from_slice(&(declared - 8).to_le_bytes());
+        let err = ControllerData::parse(&bytes).unwrap_err();
+        assert!(
+            matches!(err, ProtocolError::UnexpectedEof { .. }),
+            "expected EOF past the declared boundary, got {err:?}"
+        );
+    }
+
+    /// Over-declaration cannot be honored — the parse runs to the end of
+    /// the payload instead of failing (the mismatch is warned about).
+    #[test]
+    fn parse_tolerates_over_declaration() {
+        let mut w = ByteWriter::new();
+        w.write_data_size_prefixed(|w| {
+            w.write_i32(1); // device_type
+            w.write_bytes(&[1, 0, 0]); // name: empty
+            for _ in 0..5 {
+                w.write_bytes(&[1, 0, 0]);
+            }
+            w.write_u16(0); // num_modes
+            w.write_i32(-1); // active_mode
+            w.write_u16(0); // num_zones
+            w.write_u16(0); // num_leds
+            w.write_u16(0); // num_colors
+            w.write_u16(0); // num_led_display_names
+            w.write_u32(0); // flags
+            w.write_bytes(&[1, 0, 0]); // display_name (empty)
+            w.write_bytes(&[1, 0, 0, 0, 0]); // configuration (u32-prefixed, empty)
+            Ok(())
+        })
+        .unwrap();
+        let mut bytes = w.into_bytes();
+
+        // Claim 1 MiB — more than the payload carries.
+        bytes[..4].copy_from_slice(&(1024 * 1024u32).to_le_bytes());
+        let (parsed, _) = ControllerData::parse(&bytes).unwrap();
+        assert_eq!(parsed.device_type, 1);
     }
 }

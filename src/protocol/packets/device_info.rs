@@ -1,7 +1,7 @@
 //! Device info query payloads (IDs 120-124).
 
 use crate::error::ProtocolError;
-use crate::protocol::ByteReader;
+use crate::protocol::data_size::{data_size_reader, DataSizePolicy};
 
 // Pre-allocation caps for the count-prefixed parsers below: the least
 // number of bytes an entry can occupy on the wire. Strings count as
@@ -17,22 +17,14 @@ const MIN_STRING: usize = 3; // u16 length + NUL
 /// I2C bus info. Format of each entry isn't documented — returns raw bytes
 /// after the count. `count` entries in the raw blob.
 pub fn parse_i2c_bus_info(payload: &[u8]) -> Result<(u16, Vec<u8>), ProtocolError> {
-    let mut r = ByteReader::new(payload);
-    let data_size = r.read_u32()?;
+    let (mut r, declared) = data_size_reader(payload, DataSizePolicy::Lenient, "I2cBusInfo")?;
     let count = r.read_u16()?;
-    // data_size is self-inclusive; a mismatch means the payload was
-    // truncated or extended in transit. Log (not fatal) — the raw blob is
-    // still surfaced — matching the policy in events.rs.
-    if data_size as usize != payload.len() {
-        log::warn!(
-            "I2cBusInfo: data_size mismatch (declared {data_size}, got {})",
-            payload.len()
-        );
-    }
     // Everything after the header (u32 data_size + u16 count) is the raw
-    // blob; take it through the reader so the offset can't drift from the
-    // header layout.
-    let raw = r.read_bytes(r.remaining())?.to_vec();
+    // blob — but only up to the declared boundary: bytes beyond what the
+    // server accounted for are not trusted as entries. Take it through
+    // the reader so the offset can't drift from the header layout.
+    let entries = (declared as usize).saturating_sub(6);
+    let raw = r.read_bytes(entries.min(r.remaining()))?.to_vec();
     Ok((count, raw))
 }
 
@@ -64,15 +56,7 @@ pub struct HidDeviceInfo {
 
 /// Parse a `GetHidDeviceInfo` response payload.
 pub fn parse_hid_device_info(payload: &[u8]) -> Result<Vec<HidDeviceInfo>, ProtocolError> {
-    let mut r = ByteReader::new(payload);
-    let data_size = r.read_u32()?;
-    // Warn on self-inclusive data_size mismatch (non-fatal).
-    if data_size as usize != payload.len() {
-        log::warn!(
-            "HidDeviceInfo: data_size mismatch (declared {data_size}, got {})",
-            payload.len()
-        );
-    }
+    let (mut r, _) = data_size_reader(payload, DataSizePolicy::Lenient, "HidDeviceInfo")?;
     let count = r.read_u16()? as usize;
     // Cap the pre-allocation by the remaining buffer (see MIN_HID_DEVICE):
     // a lying count can't force a huge allocation up front.
@@ -112,15 +96,7 @@ pub struct UsbDeviceInfo {
 
 /// Parse a `GetUsbDeviceInfo` response payload.
 pub fn parse_usb_device_info(payload: &[u8]) -> Result<Vec<UsbDeviceInfo>, ProtocolError> {
-    let mut r = ByteReader::new(payload);
-    let data_size = r.read_u32()?;
-    // Warn on self-inclusive data_size mismatch (non-fatal).
-    if data_size as usize != payload.len() {
-        log::warn!(
-            "UsbDeviceInfo: data_size mismatch (declared {data_size}, got {})",
-            payload.len()
-        );
-    }
+    let (mut r, _) = data_size_reader(payload, DataSizePolicy::Lenient, "UsbDeviceInfo")?;
     let count = r.read_u16()? as usize;
     // Cap by remaining buffer (see MIN_USB_DEVICE).
     let mut devices = Vec::with_capacity(count.min(r.remaining() / MIN_USB_DEVICE));
@@ -138,15 +114,7 @@ pub fn parse_usb_device_info(payload: &[u8]) -> Result<Vec<UsbDeviceInfo>, Proto
 
 /// Parse a `GetSerialPorts` response payload.
 pub fn parse_serial_ports(payload: &[u8]) -> Result<Vec<String>, ProtocolError> {
-    let mut r = ByteReader::new(payload);
-    let data_size = r.read_u32()?;
-    // Warn on self-inclusive data_size mismatch (non-fatal).
-    if data_size as usize != payload.len() {
-        log::warn!(
-            "SerialPorts: data_size mismatch (declared {data_size}, got {})",
-            payload.len()
-        );
-    }
+    let (mut r, _) = data_size_reader(payload, DataSizePolicy::Lenient, "SerialPorts")?;
     let count = r.read_u16()? as usize;
     // Cap by remaining buffer (see MIN_STRING).
     let mut ports = Vec::with_capacity(count.min(r.remaining() / MIN_STRING));
@@ -172,15 +140,7 @@ pub struct UsbSerialPort {
 
 /// Parse a `GetUsbSerialPorts` response payload.
 pub fn parse_usb_serial_ports(payload: &[u8]) -> Result<Vec<UsbSerialPort>, ProtocolError> {
-    let mut r = ByteReader::new(payload);
-    let data_size = r.read_u32()?;
-    // Warn on self-inclusive data_size mismatch (non-fatal).
-    if data_size as usize != payload.len() {
-        log::warn!(
-            "UsbSerialPorts: data_size mismatch (declared {data_size}, got {})",
-            payload.len()
-        );
-    }
+    let (mut r, _) = data_size_reader(payload, DataSizePolicy::Lenient, "UsbSerialPorts")?;
     let count = r.read_u16()? as usize;
     // Cap by remaining buffer (see MIN_USB_SERIAL_PORT).
     let mut ports = Vec::with_capacity(count.min(r.remaining() / MIN_USB_SERIAL_PORT));

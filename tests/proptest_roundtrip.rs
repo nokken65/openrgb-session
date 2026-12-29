@@ -266,9 +266,7 @@ proptest! {
         data.serialize(&colors, &mut w).unwrap();
         let bytes = w.into_bytes();
 
-        let mut r = ByteReader::new(&bytes);
-        let (parsed, parsed_colors) = ControllerData::parse(&mut r).unwrap();
-        prop_assert!(r.is_empty(), "trailing bytes after parse");
+        let (parsed, parsed_colors) = ControllerData::parse(&bytes).unwrap();
         prop_assert_eq!(data, parsed);
         prop_assert_eq!(colors, parsed_colors);
     }
@@ -347,6 +345,13 @@ proptest! {
     fn controller_data_parse_no_panic(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
         let mut r = ByteReader::new(&bytes);
         let _ = ControllerData::parse_body(&mut r);
+    }
+
+    #[test]
+    fn controller_data_full_parse_no_panic(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+        // Exercises the data_size handling and the declared-boundary
+        // trim on arbitrary input.
+        let _ = ControllerData::parse(&bytes);
     }
 
     #[test]

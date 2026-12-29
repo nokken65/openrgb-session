@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::events::{parse_event, AckStatus};
 use crate::protocol::packets::ControllerData;
-use crate::protocol::{ByteReader, ByteWriter, DeviceId, Header, PacketId};
+use crate::protocol::{ByteWriter, DeviceId, Header, PacketId};
 use crate::session::command::Command;
 use crate::session::errors::{CloneFault, Error, SessionFault};
 use crate::session::framing;
@@ -70,11 +70,7 @@ impl Actor {
         let reply = self
             .request_on_wire(PacketId::RequestControllerData, device, &payload, cmd_rx)
             .await?;
-        let mut r = ByteReader::new(&reply);
-        let (data, colors) = ControllerData::parse(&mut r)?;
-        if !r.is_empty() {
-            log::warn!("{} trailing bytes in ControllerData", r.remaining());
-        }
+        let (data, colors) = ControllerData::parse(&reply)?;
         let arc = Arc::new(data);
         self.cache_controller_data(device, Arc::clone(&arc), colors);
         Ok(arc)
@@ -247,15 +243,8 @@ impl Actor {
                         // the wire — remember the pair so the drain
                         // below consumes it before the batch resolves.
                         awaiting_ack.insert(header.device_id);
-                        let mut r = ByteReader::new(&body);
-                        match ControllerData::parse(&mut r) {
+                        match ControllerData::parse(&body) {
                             Ok((data, colors)) => {
-                                if !r.is_empty() {
-                                    log::warn!(
-                                        "{} trailing bytes in ControllerData",
-                                        r.remaining()
-                                    );
-                                }
                                 self.cache_controller_data(
                                     header.device_id,
                                     Arc::new(data),

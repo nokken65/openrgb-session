@@ -1,7 +1,8 @@
 //! PluginManager payloads (IDs 200-201).
 
 use crate::error::ProtocolError;
-use crate::protocol::{ByteReader, PluginIndex};
+use crate::protocol::data_size::{data_size_reader, DataSizePolicy};
+use crate::protocol::PluginIndex;
 
 /// One entry in `GetPluginList` response.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,16 +22,7 @@ pub struct PluginInfo {
 
 /// Parse a `GetPluginList` response payload.
 pub fn parse_plugin_list(payload: &[u8]) -> Result<Vec<PluginInfo>, ProtocolError> {
-    let mut r = ByteReader::new(payload);
-    let data_size = r.read_u32()?;
-    // Warn on self-inclusive data_size mismatch (non-fatal),
-    // matching the policy in events.rs and device_info.rs.
-    if data_size as usize != payload.len() {
-        log::warn!(
-            "PluginList: data_size mismatch (declared {data_size}, got {})",
-            payload.len()
-        );
-    }
+    let (mut r, _) = data_size_reader(payload, DataSizePolicy::Lenient, "PluginList")?;
     let count = r.read_u16()? as usize;
     // Cap by remaining buffer: each entry is three strings (u16 length +
     // NUL each) plus two u32s, so a lying count can't force a huge

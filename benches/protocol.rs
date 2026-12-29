@@ -8,7 +8,7 @@
 //! No feature gates needed — the sample controller is built by hand.
 
 use criterion::{criterion_group, criterion_main, Criterion};
-use openrgb_rs_helper::protocol::{ByteReader, ByteWriter};
+use openrgb_rs_helper::protocol::ByteWriter;
 use openrgb_rs_helper::{
     Color, ColorMode, ControllerData, LedData, ModeData, UpdateLeds, ZoneData, ZoneType,
 };
@@ -75,8 +75,7 @@ fn bench_parse_controller_data(c: &mut Criterion) {
 
     c.bench_function("parse/controller_data_300leds", |b| {
         b.iter(|| {
-            let mut r = ByteReader::new(black_box(&bytes));
-            let parsed = ControllerData::parse(&mut r).unwrap();
+            let parsed = ControllerData::parse(black_box(&bytes)).unwrap();
             black_box(parsed)
         })
     });
