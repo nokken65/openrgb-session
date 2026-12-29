@@ -14,7 +14,7 @@ use tokio::sync::oneshot;
 
 use crate::events::{parse_event, AckStatus};
 use crate::protocol::packets::ControllerData;
-use crate::protocol::{write_packet_vectored, ByteReader, ByteWriter, DeviceId, Header, PacketId};
+use crate::protocol::{ByteReader, ByteWriter, DeviceId, Header, PacketId};
 use crate::session::errors::{CloneFault, Error, SessionFault};
 use crate::session::framing;
 use crate::session::handshake;
@@ -76,9 +76,26 @@ impl Actor {
         let payload = w.into_bytes();
 
         let mut pending: HashSet<DeviceId> = ids.iter().copied().collect();
+        // Every request joins the outbound queue first, then a single
+        // drain puts the whole batch on the wire (~1×RTT for the batch)
+        // — and every write is deadline-bounded like any other frame.
+        let mut writes = Vec::with_capacity(ids.len());
         for id in ids {
-            self.send_request_frame(PacketId::RequestControllerData, *id, &payload)
-                .await?;
+            writes.push(self.enqueue_request_frame(
+                PacketId::RequestControllerData,
+                *id,
+                &payload,
+            )?);
+        }
+        self.drain_outbound().await;
+        // A failed write faulted the session (the fault is recorded in
+        // the stats); surface the specific error to the caller.
+        for rx in writes {
+            match rx.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err(Error::Session(SessionFault::Shutdown)),
+            }
         }
 
         let deadline = tokio::time::sleep(self.cfg.request_timeout);
@@ -210,8 +227,16 @@ impl Actor {
         }
     }
 
-    /// Write one request frame: size check, header + payload, tx
-    /// stats. The reply wait lives in [`request_on_wire`] /
+    /// Put one request frame on the wire through the bounded queue.
+    ///
+    /// The frame joins the same FIFO drain as every other outbound
+    /// frame, so the write is deadline-bounded (`write_timeout`),
+    /// partial writes resume, and a failure faults the session. A
+    /// direct socket write here would bypass the deadline and could
+    /// park the whole actor on a wedged TCP stream forever — the
+    /// request would never be sent *and* the session never fault.
+    ///
+    /// The reply wait lives in [`request_on_wire`] /
     /// [`fetch_controller_data_batch`] — splitting the two lets a batch
     /// put *all* requests on the wire before awaiting any reply.
     pub(super) async fn send_request_frame(
@@ -220,27 +245,40 @@ impl Actor {
         device: DeviceId,
         payload: &[u8],
     ) -> Result<(), Error> {
+        let rx = self.enqueue_request_frame(packet, device, payload)?;
+        self.drain_outbound().await;
+        rx.await
+            .map_err(|_| Error::Session(SessionFault::Shutdown))?
+    }
+
+    /// Serialize one request frame into the outbound queue (no flush).
+    ///
+    /// Returns the receiver that resolves with the write outcome once
+    /// the frame has been fully written (or the session fault failed
+    /// it). Returns `Err` immediately when the frame cannot be queued
+    /// (oversized payload, no live socket).
+    fn enqueue_request_frame(
+        &mut self,
+        packet: PacketId,
+        device: DeviceId,
+        payload: &[u8],
+    ) -> Result<oneshot::Receiver<Result<(), Error>>, Error> {
         // One size check for every writer path.
         let size = framing::check_frame_size(payload.len())?;
-        {
-            let Some(write) = self.write.as_mut() else {
-                return Err(Error::Session(SessionFault::Shutdown));
-            };
-            // The header must carry the *real* payload size: the server
-            // reads exactly `pkt_size` bytes after the header, so a zero
-            // size would leave the payload in the stream and desynchronize
-            // the connection (regression caught by the reconnect test).
-            if let Err(e) =
-                write_packet_vectored(write, &Header::new(packet, device, size), payload).await
-            {
-                return Err(Error::Session(SessionFault::WriteIo(e)));
-            }
+        if self.write.is_none() {
+            return Err(Error::Session(SessionFault::Shutdown));
         }
-        self.shared
-            .stats
-            .bytes_tx
-            .fetch_add(16 + payload.len() as u64, Ordering::Relaxed);
-        Ok(())
+        // The header must carry the *real* payload size: the server
+        // reads exactly `pkt_size` bytes after the header, so a zero
+        // size would leave the payload in the stream and desynchronize
+        // the connection (regression caught by the reconnect test).
+        let mut bytes = Vec::with_capacity(crate::protocol::HEADER_SIZE + payload.len());
+        bytes.extend_from_slice(&Header::new(packet, device, size).serialize());
+        bytes.extend_from_slice(payload);
+        let (tx, rx) = oneshot::channel();
+        self.control_queue
+            .push_back(PendingFrame { bytes, reply: tx });
+        Ok(rx)
     }
 
     /// Send a request and await its reply, bounded by the request deadline.

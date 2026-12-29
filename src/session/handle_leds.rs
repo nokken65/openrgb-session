@@ -17,7 +17,9 @@ impl Client {
     ///
     /// **Fire-and-forget**: the actor queues the frame with latest-wins
     /// coalescing per device; the reply resolves once the frame was accepted
-    /// by the kernel (or coalesced away). Waiting for server ACKs would add
+    /// by the kernel — including when a newer frame for the same device
+    /// superseded it (the reply resolves `Ok`: the device is about to
+    /// receive an even newer state). Waiting for server ACKs would add
     /// a full round-trip per frame — high-FPS loops don't pay for it.
     ///
     /// # Validation

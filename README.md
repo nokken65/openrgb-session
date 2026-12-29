@@ -188,10 +188,11 @@ that sends commands via mpsc and receives replies via oneshot.
 - **Auto-reconnect with backoff.** On connection loss, the actor retries with
   exponential backoff (configurable via `SessionConfig::auto_reconnect`).
   The `generation` counter increments on every reconnect.
-- **Bounded write deadlines.** A fired write deadline is a session fault
-  (`SessionFault::WriteTimeout`) and triggers auto-reconnect: the kernel
-  may have taken part of the frame, so the session cannot honestly claim
-  "not delivered".
+- **Bounded write deadlines.** Every outbound frame — requests, control
+  writes and LED updates — goes through one deadline-bounded drain. A
+  fired write deadline is a session fault (`SessionFault::WriteTimeout`)
+  and triggers auto-reconnect: the kernel may have taken part of the
+  frame, so the session cannot honestly claim "not delivered".
 - **Event overflow.** The broadcast channel is bounded (`event_capacity`,
   default 1024); on overflow the oldest events are dropped and
   `next_event()` resolves with an `Event::Lagged { count }` marker

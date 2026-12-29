@@ -66,12 +66,16 @@
 //!
 //! # Write model
 //!
-//! Writes are deadline-bounded: a fired write deadline is a
-//! [`SessionFault::WriteTimeout`] — the kernel may have accepted part of
-//! the frame, so delivered bytes cannot be un-sent and silently retrying
-//! them would duplicate side effects (FLASH ops). The fault fails every
-//! queued reply and the actor reconnects. LED frames coalesce
-//! latest-wins per device; control frames are FIFO and never dropped.
+//! Every outbound frame — control, request and LED — goes through the
+//! same deadline-bounded drain: a wedged socket faults the session
+//! instead of parking the actor on an unbounded direct write. A fired
+//! write deadline is a [`SessionFault::WriteTimeout`] — the kernel may
+//! have accepted part of the frame, so delivered bytes cannot be
+//! un-sent and silently retrying them would duplicate side effects
+//! (FLASH ops). The fault fails every queued reply and the actor
+//! reconnects. LED frames coalesce latest-wins per device (the evicted
+//! caller's reply resolves); control and request frames are FIFO and
+//! never dropped.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -611,7 +615,14 @@ impl Actor {
                 // PendingWrite are usable, and high-FPS loops must not
                 // pay a snapshot swap per frame.
                 self.freshness.insert(device, Freshness::PendingWrite);
-                if self.led_frames.insert(device, (payload, reply)).is_some() {
+                // Latest-wins: a queued frame for this device is
+                // superseded by the newer one. The evicted caller's
+                // reply must still resolve — dropping the sender would
+                // leave it parked on a dead oneshot, surfacing as a
+                // bogus session shutdown. Ok is honest here: the device
+                // is about to receive an even newer state.
+                if let Some((_, evicted)) = self.led_frames.insert(device, (payload, reply)) {
+                    let _ = evicted.send(Ok(()));
                     self.shared
                         .stats
                         .frames_coalesced

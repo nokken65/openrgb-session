@@ -601,6 +601,32 @@ mod mock {
         assert_eq!(actor.freshness[&DeviceId(1)], Freshness::Stale);
     }
 
+    /// A real TCP pair with a tiny send buffer: the peer accepts and
+    /// never reads, so any write beyond the buffer parks and the write
+    /// deadline fires. (std's buffer setter is unstable — socket2 does
+    /// the job; this is the dependency's one use.)
+    ///
+    /// The peer stream is returned so the caller *holds* it for the
+    /// whole test — dropping it would close the connection and turn
+    /// the parked write into an immediate EPIPE.
+    fn wedged_stream() -> (
+        tokio::net::tcp::OwnedReadHalf,
+        tokio::net::tcp::OwnedWriteHalf,
+        std::net::TcpStream,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::net::TcpStream::connect(addr).unwrap();
+        let sock = socket2::Socket::from(client.try_clone().unwrap());
+        sock.set_send_buffer_size(4096).unwrap();
+        drop(sock);
+        let (server, _addr) = listener.accept().unwrap(); // hold, never read
+        client.set_nonblocking(true).unwrap();
+        let stream = tokio::net::TcpStream::from_std(client).unwrap();
+        let (read, write) = stream.into_split();
+        (read, write, server)
+    }
+
     /// Regression: a fired write deadline faults the session — the
     /// kernel may have taken part of the frame, so the old "keep the
     /// offset and retry silently" behaviour broke the "error means
@@ -608,20 +634,7 @@ mod mock {
     /// reply gets the fault and the socket is dropped.
     #[tokio::test]
     async fn write_timeout_faults_session() {
-        // Real TCP pair with a tiny send buffer; the server side
-        // accepts and never reads, so the write parks and the
-        // deadline fires. (std's buffer setter is unstable —
-        // socket2 does the job; this is the dependency's one use.)
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client = std::net::TcpStream::connect(addr).unwrap();
-        let sock = socket2::Socket::from(client.try_clone().unwrap());
-        sock.set_send_buffer_size(4096).unwrap();
-        drop(sock);
-        let _server = listener.accept().unwrap(); // hold, never read
-        client.set_nonblocking(true).unwrap();
-        let stream = tokio::net::TcpStream::from_std(client).unwrap();
-        let (read, write) = stream.into_split();
+        let (read, write, _server) = wedged_stream();
 
         let mut actor = test_actor();
         actor.cfg.write_timeout = Duration::from_millis(100);
@@ -650,6 +663,93 @@ mod mock {
                 .load(Ordering::Relaxed),
             1
         );
+    }
+
+    /// Regression: the request path goes through the same bounded
+    /// drain as every other frame. A direct socket write there had no
+    /// deadline — a wedged TCP stream parked the whole actor forever
+    /// (the request never sent *and* the session never faulted). Now
+    /// the write deadline fires and the request fails with the fault.
+    #[tokio::test]
+    async fn request_write_deadline_faults_session() {
+        let (read, write, _server) = wedged_stream();
+
+        let mut actor = test_actor();
+        actor.cfg.write_timeout = Duration::from_millis(100);
+        actor.read = Some(read);
+        actor.write = Some(write);
+
+        // Payload far beyond the send buffer *and* the peer's default
+        // receive buffer (the peer holds the connection but never
+        // reads): the write parks and the deadline fires. Smaller
+        // payloads fit in the peer's kernel receive buffer even
+        // unread — the write would "succeed" and the test would hang
+        // on the reply wait instead.
+        let payload = vec![0u8; 256 * 1024];
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            actor.request_on_wire(PacketId::RequestControllerData, DeviceId(1), &payload),
+        )
+        .await
+        .expect("request parked forever on a wedged socket")
+        .expect_err("wedged write must fault, not succeed");
+        assert!(
+            matches!(outcome, Error::Session(SessionFault::WriteTimeout(_))),
+            "expected WriteTimeout, got {outcome:?}"
+        );
+        assert!(actor.write.is_none(), "fault must drop the socket");
+    }
+
+    /// Regression: latest-wins LED coalescing resolves the evicted
+    /// caller's reply. Dropping the oneshot left that caller parked on
+    /// a dead channel, which surfaced as a bogus session shutdown.
+    #[tokio::test]
+    async fn coalesced_led_write_resolves_evicted_caller() {
+        let mut actor = test_actor();
+        actor.ids = vec![DeviceId(1)];
+        actor.cache_controller_data(DeviceId(1), Arc::new(ControllerData::mock_simple("KB", 2)));
+
+        // UpdateLeds payload: u32 data_size, u16 count, two colors.
+        let payload: Vec<u8> = vec![
+            0x0E, 0x00, 0x00, 0x00, // data_size = 14
+            0x02, 0x00, // 2 colors
+            0x01, 0x02, 0x03, 0x00, 0x01, 0x02, 0x03, 0x00,
+        ];
+        let (tx1, mut rx1) = oneshot::channel();
+        actor
+            .handle_command(Command::SetLeds {
+                device: DeviceId(1),
+                payload: payload.clone(),
+                reply: tx1,
+            })
+            .await;
+        // Second write for the same device before any drain: the first
+        // frame is superseded (latest-wins).
+        let (tx2, mut rx2) = oneshot::channel();
+        actor
+            .handle_command(Command::SetLeds {
+                device: DeviceId(1),
+                payload,
+                reply: tx2,
+            })
+            .await;
+
+        assert!(
+            matches!(rx1.try_recv(), Ok(Ok(()))),
+            "the evicted caller must resolve, not hang on a dropped sender"
+        );
+        assert_eq!(
+            actor.shared.stats.frames_coalesced.load(Ordering::Relaxed),
+            1
+        );
+        // The newer frame is the one queued; its reply still waits
+        // for the drain.
+        assert!(actor.led_frames.contains_key(&DeviceId(1)));
+        assert!(matches!(
+            rx2.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
     }
 
     /// Regression: server pushes that arrive *during* the handshake
@@ -707,31 +807,56 @@ mod mock {
             }
 
             // Wait (bounded) for the replayed auto-ACK, answering the
-            // controller-count request with an empty list on the way.
+            // controller-count request on the way. With the unified
+            // outbound queue the replayed ACK is written *before* the
+            // count request (FIFO: the replay queued it during
+            // connect), so keep reading until both have arrived and
+            // assert the order at the end.
             let got = tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
+                let mut order: Vec<PacketId> = Vec::new();
+                let mut ack = None;
+                let mut saw_count = false;
+                while ack.is_none() || !saw_count {
                     let (header, body) = crate::session::framing::read_frame(&mut stream)
                         .await
                         .unwrap();
+                    order.push(header.packet_id);
                     if header.packet_id == PacketId::RequestControllerCount {
+                        saw_count = true;
                         let payload = [0u8; 4]; // empty list
                         let h = Header::new(PacketId::RequestControllerCount, header.device_id, 4);
                         stream.write_all(&h.serialize()).await.unwrap();
                         stream.write_all(&payload).await.unwrap();
-                        continue;
                     }
                     if header.packet_id == PacketId::Ack {
-                        return (header, body);
+                        ack = Some((header, body));
                     }
                 }
+                (order, ack.unwrap())
             })
             .await;
             assert!(got.is_ok(), "auto-ACK for the replayed push never arrived");
 
-            let (header, body) = got.unwrap();
+            let (order, (header, body)) = got.unwrap();
             assert_eq!(header.device_id, DeviceId(0));
             // Payload: acked 159 (ProfileAboutToLoad) + status ok.
             assert_eq!(body, vec![0x9F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+            // The replayed ACK must precede the refresh request on the
+            // wire: the server blocks on the ACK before processing
+            // requests, so an ACK that lands after them can deadlock
+            // the session.
+            let ack_pos = order
+                .iter()
+                .position(|p| *p == PacketId::Ack)
+                .expect("no Ack in the stream");
+            let count_pos = order
+                .iter()
+                .position(|p| *p == PacketId::RequestControllerCount)
+                .expect("no controller-count request in the stream");
+            assert!(
+                ack_pos < count_pos,
+                "auto-ACK must be written before the refresh request, got {order:?}"
+            );
         });
 
         let cfg = SessionConfig {
