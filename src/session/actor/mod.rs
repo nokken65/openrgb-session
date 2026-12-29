@@ -565,6 +565,12 @@ impl Actor {
         // requests — drop any stray-Ack attribution marks so they can
         // never misresolve a wait on this connection.
         self.outstanding_data_acks.clear();
+        // Frames queued while the previous session was down (during
+        // backoff, or between a fault and this call) target the *old*
+        // session and its DeviceId assignments, which a reconnect may
+        // reassign. Drain them with an honest error instead of flushing
+        // stale writes into the new socket.
+        self.drain_queues_error(Error::Session(SessionFault::Reconnecting));
         // Every connect step is deadline-bounded — a server that
         // accepts the TCP connection and then goes silent must not hang the
         // actor (and `connect_with`) forever.
@@ -684,11 +690,23 @@ impl Actor {
         self.read = None;
         self.write = None;
         // Fail queued senders — their frames never landed.
+        self.drain_queues_error(Error::Session(fault));
+        // Stability credit belongs to the session that just died, not
+        // to the reconnect episode: a long failing streak must keep
+        // growing the backoff instead of resetting it (settle_backoff
+        // would see the stale connect timestamp).
+        self.connected_at = None;
+    }
+
+    /// Fail and clear every queued outbound frame (queued writes plus
+    /// coalesced LED frames) with `e`. Their callers get the error;
+    /// nothing is flushed to a socket they were not meant for.
+    fn drain_queues_error(&mut self, e: Error) {
         while let Some(frame) = self.control_queue.pop_front() {
-            let _ = frame.reply.send(Err(Error::Session(fault.clone_fault())));
+            let _ = frame.reply.send(Err(e.clone_err()));
         }
         for (_, (_, tx)) in self.led_frames.drain() {
-            let _ = tx.send(Err(Error::Session(fault.clone_fault())));
+            let _ = tx.send(Err(e.clone_err()));
         }
     }
 
@@ -841,7 +859,10 @@ impl Actor {
             }
 
             Command::Reconnect { reply } => {
-                self.on_fault(Error::Session(SessionFault::Shutdown));
+                // A planned reconnect is not a shutdown: queued work
+                // fails as Reconnecting and the shutdown counter stays
+                // untouched.
+                self.on_fault(Error::Session(SessionFault::Reconnecting));
                 self.cache.clear();
                 self.freshness.clear();
                 self.ids.clear();
@@ -909,6 +930,11 @@ impl Actor {
                 _ = self.drain_outbound() => {}
             }
         }
+        // Anything still queued after the flush deadline never landed:
+        // fail those senders explicitly — dropping them would surface
+        // as a bare RecvError with no cause.
+        self.drain_queues_error(Error::Session(SessionFault::Shutdown));
+        self.fail_outbound(Error::Session(SessionFault::Shutdown));
         self.reset_outbound();
         self.read = None;
         self.write = None;

@@ -395,6 +395,82 @@ mod mock {
         server.shutdown().await;
     }
 
+    /// Regression: a write accepted against the *old* session's cache/ids
+    /// while the actor sits in reconnect backoff must fail honestly —
+    /// not be flushed onto the new socket, where the DeviceId assignments
+    /// may differ (the frame would then paint the wrong device).
+    #[tokio::test]
+    async fn writes_queued_during_backoff_fail_not_forwarded() {
+        let server = MockServer::start().await.unwrap();
+        server
+            .state()
+            .add_device(DeviceId(7), ControllerData::mock_simple("KB", 2))
+            .await;
+        let (shared, cmd_tx, _first) = spawn(cfg_for(&server));
+        wait_generation(&shared, 1).await;
+
+        let device = *shared
+            .snapshot
+            .load()
+            .ids
+            .iter()
+            .next()
+            .expect("no devices");
+        assert_eq!(device, DeviceId(7));
+
+        // Kill the connection: the actor faults and starts backing off.
+        server.disconnect().await;
+        // Wait until the fault is recorded — the actor has left the
+        // steady state and the backoff (>= ~190ms even with jitter) is
+        // still running.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while shared.stats.faults.eof.load(Ordering::Relaxed) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no fault recorded after disconnect"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // A write served during the backoff (validated against the
+        // still-present old cache) queues up instead of failing at the
+        // call site.
+        let (tx, rx) = oneshot::channel();
+        cmd_tx
+            .send(Command::SendControl {
+                packet: PacketId::Unknown(0x77),
+                device,
+                payload: vec![0xAA],
+                target: None,
+                reply: tx,
+            })
+            .await
+            .unwrap();
+
+        // The reconnect happens; the queued frame must fail with an
+        // explicit Reconnecting — never ride the new socket.
+        wait_generation(&shared, 2).await;
+        let outcome = tokio::time::timeout(Duration::from_secs(2), rx)
+            .await
+            .expect("queued frame's reply never resolved")
+            .expect("reply sender dropped without a result");
+        assert!(
+            matches!(outcome, Err(Error::Session(SessionFault::Reconnecting))),
+            "queued frame resolved as {outcome:?}"
+        );
+        assert!(
+            !server
+                .state()
+                .received()
+                .await
+                .iter()
+                .any(|(p, _, _)| *p == PacketId::Unknown(0x77)),
+            "stale frame was flushed into the new socket"
+        );
+
+        server.shutdown().await;
+    }
+
     /// Regression: `Command::Close` actually terminates the actor.
     #[tokio::test]
     async fn close_command_terminates_actor() {

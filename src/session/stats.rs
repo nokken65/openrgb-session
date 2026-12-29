@@ -41,6 +41,9 @@ pub struct FaultStats {
     pub request_timeout: AtomicU64,
     /// Explicit shutdown ([`SessionFault::Shutdown`]).
     pub shutdown: AtomicU64,
+    /// Planned reconnect replaced the session
+    /// ([`SessionFault::Reconnecting`]).
+    pub reconnecting: AtomicU64,
     /// Write deadline expired ([`SessionFault::WriteTimeout`] —
     /// a session fault, not a retry).
     pub write_timeout: AtomicU64,
@@ -57,6 +60,7 @@ pub(crate) fn fault_cell<'a>(stats: &'a FaultStats, f: &SessionFault) -> &'a Ato
         SessionFault::ReadIo(_) => &stats.read_io,
         SessionFault::RequestTimeout(_) => &stats.request_timeout,
         SessionFault::Shutdown => &stats.shutdown,
+        SessionFault::Reconnecting => &stats.reconnecting,
         SessionFault::WriteTimeout(_) => &stats.write_timeout,
     }
 }
@@ -77,6 +81,7 @@ impl Stats {
                 read_io: self.faults.read_io.load(Ordering::Relaxed),
                 request_timeout: self.faults.request_timeout.load(Ordering::Relaxed),
                 shutdown: self.faults.shutdown.load(Ordering::Relaxed),
+                reconnecting: self.faults.reconnecting.load(Ordering::Relaxed),
                 write_timeout: self.faults.write_timeout.load(Ordering::Relaxed),
             },
         }
@@ -115,6 +120,8 @@ pub struct FaultSnapshot {
     pub request_timeout: u64,
     /// [`SessionFault::Shutdown`] count.
     pub shutdown: u64,
+    /// [`SessionFault::Reconnecting`] count.
+    pub reconnecting: u64,
     /// [`SessionFault::WriteTimeout`] count.
     pub write_timeout: u64,
 }

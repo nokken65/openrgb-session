@@ -161,6 +161,15 @@ pub enum SessionFault {
     /// Session was shut down explicitly.
     #[error("session shutdown")]
     Shutdown,
+
+    /// A planned reconnect is rebuilding the session: an explicit
+    /// `Client::reconnect()`, or queued work failing because the session
+    /// is being replaced. Distinct from [`SessionFault::Shutdown`] so
+    /// routine reconnects don't inflate the shutdown counter or tell
+    /// waiters the client was closed. The session is unusable until the
+    /// new connection is established, like other fatal faults.
+    #[error("session is reconnecting")]
+    Reconnecting,
 }
 
 /// Validation errors: the call is invalid for the current device state.
@@ -288,6 +297,7 @@ impl CloneFault for SessionFault {
             SessionFault::RequestTimeout(d) => SessionFault::RequestTimeout(*d),
             SessionFault::WriteTimeout(d) => SessionFault::WriteTimeout(*d),
             SessionFault::Shutdown => SessionFault::Shutdown,
+            SessionFault::Reconnecting => SessionFault::Reconnecting,
         }
     }
 
