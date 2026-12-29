@@ -81,14 +81,22 @@ mod tests {
     /// length with TooManyItems instead of silently truncating via
     /// `as u32`. (Allocating a >u32::MAX `Vec` in a test is
     /// impractical, so the shared guard is exercised directly.)
+    ///
+    /// Only possible on 64-bit: on 32-bit `usize` is already 32 bits
+    /// wide, so no length can overflow the wire's u32 count field and
+    /// every value must convert.
     #[test]
     fn serialize_rejects_oversized_count() {
-        match checked_count(usize::MAX) {
-            Err(ProtocolError::TooManyItems { count, max }) => {
-                assert_eq!(count, usize::MAX);
-                assert_eq!(max, u32::MAX);
+        if cfg!(target_pointer_width = "64") {
+            match checked_count(usize::MAX) {
+                Err(ProtocolError::TooManyItems { count, max }) => {
+                    assert_eq!(count, usize::MAX);
+                    assert_eq!(max, u32::MAX);
+                }
+                other => panic!("expected TooManyItems, got {other:?}"),
             }
-            other => panic!("expected TooManyItems, got {other:?}"),
+        } else {
+            assert_eq!(checked_count(usize::MAX).unwrap(), u32::MAX);
         }
         // And the happy path still converts.
         assert_eq!(checked_count(3).unwrap(), 3);
