@@ -1616,6 +1616,57 @@ mod tests {
         server.shutdown().await;
     }
 
+    /// The fingerprint lookup runs against the actor's fingerprint
+    /// mirror (computed once per descriptor fetch): colliding devices
+    /// all come back, in `DeviceId` order, and an unknown fingerprint
+    /// comes back empty.
+    #[tokio::test]
+    async fn find_all_by_fingerprint_returns_collisions_in_id_order() {
+        let server = MockServer::start().await.unwrap();
+        // Same name/type, empty serials → one shared fingerprint.
+        server
+            .state()
+            .set_devices(vec![
+                (DeviceId(9), ControllerData::mock_simple("KB", 2)),
+                (DeviceId(2), ControllerData::mock_simple("KB", 2)),
+            ])
+            .await;
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+
+        let fp = ControllerData::mock_simple("KB", 2).fingerprint();
+        assert_eq!(
+            client.find_all_by_fingerprint(&fp).await,
+            vec![DeviceId(2), DeviceId(9)],
+            "both colliding devices, lowest ID first"
+        );
+
+        let unknown = ControllerData::mock_simple("Nothing", 1).fingerprint();
+        assert!(client.find_all_by_fingerprint(&unknown).await.is_empty());
+
+        server.shutdown().await;
+    }
+
+    /// An empty name matches nothing — even when a device actually has
+    /// an empty name: "match everything" would make the result arbitrary
+    /// and hide caller bugs (same policy as `find_by_name_contains` and
+    /// `find_by_serial`).
+    #[tokio::test]
+    async fn find_by_name_empty_matches_nothing() {
+        let server = MockServer::start().await.unwrap();
+        server
+            .state()
+            .set_devices(vec![
+                (DeviceId(1), ControllerData::mock_simple("KB", 1)),
+                (DeviceId(2), ControllerData::mock_simple("", 1)),
+            ])
+            .await;
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+
+        assert_eq!(client.find_by_name("").await.unwrap(), None);
+
+        server.shutdown().await;
+    }
+
     /// Regression: connect downloads every descriptor, so the snapshot
     /// is immediately usable — `set_leds` (count from the post-ensure
     /// snapshot) and `set_custom_mode` (no geometry needed) work right

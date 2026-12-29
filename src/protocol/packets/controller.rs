@@ -236,7 +236,10 @@ impl ControllerData {
             .find(|(_, m)| m.name.eq_ignore_ascii_case(name))
     }
 
-    /// Total LED count across all zones (should equal `leds.len()`).
+    /// Total LED count across all zones. Parsing warns when this
+    /// disagrees with `leds.len()` — the zones advertised a different
+    /// number of LEDs than the flat list carries (usually buggy
+    /// firmware); the descriptor is kept either way.
     pub fn total_leds(&self) -> usize {
         self.zones.iter().map(|z| z.leds_count as usize).sum()
     }

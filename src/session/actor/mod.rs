@@ -250,14 +250,20 @@ struct Actor {
     /// Device descriptors — a `BTreeMap` mirroring
     /// [`Snapshot::controllers`](crate::Snapshot) so the published
     /// snapshot iterates in `DeviceId` order. The cache *is* the source
-    /// of truth for identity: the resync diff computes fingerprints
-    /// from it on demand, so there is no separate fingerprint index
-    /// that could drift out of sync with it.
+    /// of truth for identity; [`fingerprints`](Self::fingerprints)
+    /// mirrors it for lookup.
     ///
     /// Descriptors are immutable here: live LED colors live in
     /// [`colors`](Self::colors) so an UPDATELEDS echo swaps one `Arc`
     /// instead of deep-copying a whole descriptor per frame.
     cache: BTreeMap<DeviceId, Arc<ControllerData>>,
+    /// Cached fingerprints, mirroring [`cache`](Self::cache) one-to-one
+    /// (an entry exists exactly when a descriptor is cached). Computed
+    /// once per descriptor fetch, so fingerprint lookups compare
+    /// precomputed strings instead of rebuilding them from the
+    /// descriptor on every call. Maintained by hand at every `cache`
+    /// mutation site; the resync diff reads it instead of recomputing.
+    fingerprints: HashMap<DeviceId, DeviceFingerprint>,
     /// Current LED colors per device — mirrors
     /// [`Snapshot::colors`](crate::Snapshot). Updated on every
     /// descriptor fetch and every UPDATELEDS echo; kept in lockstep
@@ -380,6 +386,7 @@ impl Actor {
             deferred: VecDeque::new(),
             ids: Vec::new(),
             cache: BTreeMap::new(),
+            fingerprints: HashMap::new(),
             colors: BTreeMap::new(),
             freshness: HashMap::new(),
             retired: HashMap::new(),
@@ -700,6 +707,7 @@ impl Actor {
         // descriptors describe physical devices, which a reconnect
         // does not invalidate.
         self.cache.clear();
+        self.fingerprints.clear();
         self.colors.clear();
         self.pending_mode.clear();
         self.freshness.clear();
@@ -861,6 +869,13 @@ impl Actor {
                 let _ = reply.send(result);
             }
 
+            Command::FindFingerprint { fp, reply } => {
+                // Pure in-memory query against the actor's fingerprint
+                // mirror — no wire round trip, no snapshot swap.
+                let ids = self.find_fingerprint_ids(&fp);
+                let _ = reply.send(ids);
+            }
+
             Command::RefreshDeviceIds { reply } => {
                 // The refresh backfills descriptors, but per-device
                 // failures are part of the report, not an error: the
@@ -889,6 +904,7 @@ impl Actor {
                 // untouched.
                 self.on_fault(Error::Session(SessionFault::Reconnecting));
                 self.cache.clear();
+                self.fingerprints.clear();
                 self.colors.clear();
                 self.freshness.clear();
                 self.ids.clear();
@@ -1137,8 +1153,13 @@ impl Actor {
 
     /// Graceful close: bounded write flush, then drop the socket.
     async fn graceful_close(&mut self) {
-        // Give pending writes one bounded chance to land.
-        let deadline = tokio::time::sleep(Duration::from_secs(1));
+        // Give pending writes one bounded chance to land — the budget
+        // is the configured close budget, not a hardcoded constant, so
+        // a slow-but-alive socket gets the window the user asked for.
+        // (A wedged socket faults the session earlier via
+        // `write_timeout`/`drain_timeout`, which clears the queue and
+        // ends the flush.)
+        let deadline = tokio::time::sleep(self.cfg.close_timeout);
         tokio::pin!(deadline);
         loop {
             if self.out_queue.is_empty() && self.out_off >= self.out_buf.len() {

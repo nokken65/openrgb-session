@@ -347,20 +347,23 @@ impl Client {
     /// can produce collisions — ambiguity is surfaced, never resolved
     /// silently.
     pub async fn find_all_by_fingerprint(&self, fp: &DeviceFingerprint) -> Vec<DeviceId> {
-        let snap = self.snapshot();
-        // Scan cached controllers in *ID order* so the result is stable.
-        // The exact fingerprint index lives in the actor and is rebuilt on
-        // every cache change; this snapshot scan is O(n) but n is the
-        // device count (tens), and it avoids a second lock domain.
-        snap.ids
-            .iter()
-            .copied()
-            .filter(|id| {
-                snap.controllers
-                    .get(id)
-                    .is_some_and(|c| &c.fingerprint() == fp)
+        let (tx, rx) = oneshot::channel();
+        // The actor keeps the fingerprint mirror (computed once per
+        // descriptor fetch) and answers from it in *ID order*, so a
+        // lookup rebuilds no fingerprint strings. A dead session
+        // answers with nothing — the same result the snapshot scan
+        // gave for an empty cache.
+        if self
+            .send_cmd(Command::FindFingerprint {
+                fp: fp.clone(),
+                reply: tx,
             })
-            .collect()
+            .await
+            .is_err()
+        {
+            return Vec::new();
+        }
+        rx.await.unwrap_or_default()
     }
 
     /// Look up one device by fingerprint.

@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use crate::events::{AckStatus, Event};
+use crate::fingerprint::DeviceFingerprint;
 use crate::protocol::packets::ControllerData;
 use crate::protocol::{ByteReader, Color, DeviceId, PacketId};
 use crate::session::snapshot::{Freshness, Snapshot};
@@ -30,10 +31,28 @@ impl Actor {
         data: Arc<ControllerData>,
         colors: Vec<Color>,
     ) {
-        self.retired.remove(&data.fingerprint());
+        let fp = data.fingerprint();
+        self.retired.remove(&fp);
         self.cache.insert(device, data);
+        self.fingerprints.insert(device, fp);
         self.colors.insert(device, Arc::from(colors));
         self.freshness.insert(device, Freshness::Confirmed);
+    }
+
+    /// Cached device IDs whose fingerprint matches, in `DeviceId`
+    /// order (the `cache` `BTreeMap` iteration order — stable across
+    /// runs). Compares the precomputed fingerprint mirror instead of
+    /// rebuilding fingerprints from descriptors on every lookup.
+    pub(super) fn find_fingerprint_ids(&self, fp: &DeviceFingerprint) -> Vec<DeviceId> {
+        self.cache
+            .keys()
+            .filter(|id| {
+                self.fingerprints
+                    .get(*id)
+                    .is_some_and(|cached| cached == fp)
+            })
+            .copied()
+            .collect()
     }
 
     /// Apply event semantics to state (the actor is the sole writer).
@@ -144,6 +163,7 @@ impl Actor {
                         "server rejected cache-mutating packet {acked_packet_id:#x} for {device_id:?}: {status:?}; dropping optimistic cache entry"
                     );
                     self.cache.remove(device_id);
+                    self.fingerprints.remove(device_id);
                     self.colors.remove(device_id);
                     self.freshness.insert(*device_id, Freshness::Stale);
                     return true;

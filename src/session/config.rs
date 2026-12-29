@@ -83,9 +83,9 @@ pub struct SessionConfig {
     /// Budget for [`close`](crate::session::Client::close): how long the
     /// caller waits for the actor to exit before giving up with
     /// [`SessionFault::Shutdown`](crate::session::SessionFault::Shutdown).
-    /// The actor's own write flush is separately bounded; this covers the
-    /// whole round trip, including a Close command queued behind a long
-    /// inline request. Defaults to 5 seconds.
+    /// The actor's final write flush draws from the same budget, and the
+    /// wait covers the whole round trip, including a Close command
+    /// queued behind a long inline request. Defaults to 5 seconds.
     pub close_timeout: Duration,
     /// Largest incoming frame the client will accept, in bytes. A frame
     /// whose header claims more fails the session *before* its payload

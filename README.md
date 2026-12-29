@@ -113,6 +113,27 @@ Pass a custom address as the first argument:
 cargo run --example basic 192.168.1.5:6742
 ~~~
 
+## Configuration
+
+`SessionConfig::new("host:port")`, then tune with the `with_*` builders
+(or by assigning the public fields afterwards):
+
+| Field | Default | What it bounds |
+|---|---|---|
+| `connect_timeout` | 5 s | TCP connect attempt |
+| `handshake_timeout` | 10 s | Whole handshake (negotiation + name + flags) |
+| `request_timeout` | 5 s | Per-request reply deadline (idle — reset by every frame) |
+| `batch_timeout` | 30 s | Whole pipelined descriptor batch, regardless of traffic |
+| `write_timeout` | 5 s | One outbound write (expiry faults the session) |
+| `drain_timeout` | 30 s | One outbound drain pass (expiry faults the session) |
+| `event_capacity` | 1024 | Bounded event broadcast capacity |
+| `close_timeout` | 5 s | `close()` budget: the caller's wait + the actor's final flush |
+| `max_frame_size` | 4 MiB | Largest accepted incoming frame (clamped to the wire limit) |
+| `command_capacity` | 256 | Command-channel capacity (backpressure for senders) |
+| `auto_reconnect` | `true` | Reconnect with backoff after a session fault |
+| `client_name` | `"openrgb-v6"` | Name shown in the OpenRGB UI |
+| `client_flags` | all supported APIs + `REQUEST_LOCAL_CLIENT` | Capability flags sent during the handshake |
+
 ## Design
 
 The client uses a **session actor** architecture: a single background task

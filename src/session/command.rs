@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use tokio::sync::oneshot;
 
-use crate::fingerprint::DeviceChanges;
+use crate::fingerprint::{DeviceChanges, DeviceFingerprint};
 use crate::protocol::packets::ControllerData;
 use crate::protocol::{DeviceId, PacketId};
 use crate::session::errors::Error;
@@ -118,6 +118,15 @@ pub enum Command {
         /// problems come back in the `Ok` list (the session stays
         /// healthy for those); session faults abort with `Err`.
         reply: oneshot::Sender<Result<Vec<(DeviceId, Error)>, Error>>,
+    },
+
+    /// Look up cached device IDs by fingerprint (actor-side index —
+    /// no wire round trip).
+    FindFingerprint {
+        /// Fingerprint to look up.
+        fp: DeviceFingerprint,
+        /// Resolves with the matching device IDs, in `DeviceId` order.
+        reply: oneshot::Sender<Vec<DeviceId>>,
     },
 
     /// Refresh the device list from the server.

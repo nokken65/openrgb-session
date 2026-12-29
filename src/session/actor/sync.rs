@@ -98,6 +98,7 @@ impl Actor {
             for (id, data) in std::mem::take(&mut self.cache) {
                 self.retired.insert(data.fingerprint(), (id, data));
             }
+            self.fingerprints.clear();
             self.colors.clear();
             self.freshness.clear();
         }
@@ -122,8 +123,9 @@ impl Actor {
     ///
     /// **Session-level problems still abort**: an ID-refresh failure or
     /// a batch/session fault (timeout, socket death) restores the
-    /// previous state (ids, cache, freshness, retired) and returns the
-    /// error — a half-refreshed ID list would diff wrong.
+    /// previous state — IDs, cache, fingerprints, colors, freshness,
+    /// retired — and returns the error; a half-refreshed ID list would
+    /// diff wrong.
     ///
     /// The diff is built over fingerprint *sets*, not a collapsed
     /// `fp → id` map: colliding fingerprints (identical serials from bad
@@ -135,6 +137,7 @@ impl Actor {
     ) -> Result<DeviceChanges, Error> {
         let before_ids = self.ids.clone();
         let before_cache = self.cache.clone();
+        let before_fingerprints = self.fingerprints.clone();
         let before_colors = self.colors.clone();
         let before_freshness = self.freshness.clone();
         let before_retired = self.retired.clone();
@@ -144,6 +147,7 @@ impl Actor {
                 log::warn!("resync failed, rolling back to the previous state: {e}");
                 self.ids = before_ids;
                 self.cache = before_cache;
+                self.fingerprints = before_fingerprints;
                 self.colors = before_colors;
                 self.freshness = before_freshness;
                 self.retired = before_retired;
@@ -152,24 +156,25 @@ impl Actor {
             Ok(failed) => failed,
         };
 
-        // Fingerprint → ids, built from the caches themselves (the cache
-        // is the truth). Sorted for determinism. Fingerprints known but
-        // not currently cached — devices a previous resync could not
-        // fetch, retained in `retired` — seed the "before" side, so a
-        // device that failed one resync and succeeds the next is
-        // reported as id_changed/unchanged instead of added. (The two
-        // stores never hold the same fingerprint: caching a descriptor
-        // retires it from `retired`.)
+        // Fingerprint → ids, built from the cached-fingerprint mirrors
+        // (computed once per descriptor fetch, not rebuilt per diff).
+        // Sorted for determinism. Fingerprints known but not currently
+        // cached — devices a previous resync could not fetch, retained
+        // in `retired` — seed the "before" side, so a device that failed
+        // one resync and succeeds the next is reported as
+        // id_changed/unchanged instead of added. (The two stores never
+        // hold the same fingerprint: caching a descriptor retires it
+        // from `retired`.)
         let mut before_map: HashMap<DeviceFingerprint, Vec<DeviceId>> = HashMap::new();
-        for (id, data) in &before_cache {
-            before_map.entry(data.fingerprint()).or_default().push(*id);
+        for (id, fp) in &before_fingerprints {
+            before_map.entry(fp.clone()).or_default().push(*id);
         }
         for (fp, (id, _)) in &before_retired {
             before_map.entry(fp.clone()).or_default().push(*id);
         }
         let mut after_map: HashMap<DeviceFingerprint, Vec<DeviceId>> = HashMap::new();
-        for (id, data) in &self.cache {
-            after_map.entry(data.fingerprint()).or_default().push(*id);
+        for (id, fp) in &self.fingerprints {
+            after_map.entry(fp.clone()).or_default().push(*id);
         }
         for ids in before_map.values_mut() {
             ids.sort();

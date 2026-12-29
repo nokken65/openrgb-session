@@ -27,8 +27,15 @@ use crate::session::snapshot::Snapshot;
 impl Client {
     /// Find a controller by exact name (case-insensitive).
     ///
+    /// An empty name matches nothing (`Ok(None)`) — matching
+    /// "everything" would make the result arbitrary and hide caller
+    /// bugs (same policy as [`find_by_name_contains`](Self::find_by_name_contains)).
+    ///
     /// Syncs controller descriptors first when the cache is incomplete.
     pub async fn find_by_name(&self, name: &str) -> Result<Option<DeviceId>, Error> {
+        if name.is_empty() {
+            return Ok(None);
+        }
         self.ensure_cache_complete().await?;
         let snap = self.snapshot();
         Ok(search_by_name(&snap, name))
