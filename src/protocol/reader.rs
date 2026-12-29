@@ -50,6 +50,15 @@ impl<'a> ByteReader<'a> {
         Ok(self.take(1)?[0])
     }
 
+    /// Read `n` bytes as a slice borrowed from the buffer.
+    ///
+    /// Fails with [`ProtocolError::UnexpectedEof`] if fewer than `n`
+    /// bytes remain. Useful for consuming a trailing blob (e.g. an
+    /// undocumented raw payload) without hardcoding its offset.
+    pub fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], ProtocolError> {
+        self.take(n)
+    }
+
     /// Read a little-endian `u16`.
     pub fn read_u16(&mut self) -> Result<u16, ProtocolError> {
         let b = self.take(2)?;
@@ -179,6 +188,20 @@ mod tests {
         assert!(matches!(
             err,
             ProtocolError::UnexpectedEof { needed: 4, got: 2 }
+        ));
+    }
+
+    #[test]
+    fn read_bytes_takes_slice_and_errors_on_short_buffer() {
+        let mut r = ByteReader::new(&[1, 2, 3, 4, 5]);
+        assert_eq!(r.read_u8().unwrap(), 1);
+        assert_eq!(r.read_bytes(3).unwrap(), &[2, 3, 4]);
+        assert_eq!(r.read_bytes(1).unwrap(), &[5]);
+        assert!(r.is_empty());
+        let err = r.read_bytes(1).unwrap_err();
+        assert!(matches!(
+            err,
+            ProtocolError::UnexpectedEof { needed: 1, got: 0 }
         ));
     }
 

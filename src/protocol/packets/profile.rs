@@ -32,8 +32,10 @@ pub fn parse_profile_list(payload: &[u8]) -> Result<Vec<String>, ProtocolError> 
         );
     }
     let count = r.read_u16()? as usize;
-    // Cap by remaining buffer: each entry needs >= 1 byte (just the NUL).
-    let mut names = Vec::with_capacity(count.min(r.remaining()));
+    // Cap by remaining buffer: each name is a u16 length prefix plus a
+    // NUL terminator at minimum.
+    const MIN_PROFILE_NAME: usize = 3;
+    let mut names = Vec::with_capacity(count.min(r.remaining() / MIN_PROFILE_NAME));
     for _ in 0..count {
         names.push(r.read_string()?);
     }
@@ -73,12 +75,20 @@ pub fn serialize_profile_name(name: &str, w: &mut ByteWriter) -> Result<(), Prot
 ///
 /// Decoding is lossy, same policy as [`ByteReader::read_string`]: a
 /// mangled profile name in an event must not break the event stream.
+/// A payload without a NUL is decoded lossily too, but warned about —
+/// it usually means a truncated response (e.g. profile JSON cut
+/// mid-stream), and refusing to show anything would be worse.
 pub fn parse_null_terminated(payload: &[u8]) -> Result<String, ProtocolError> {
-    let end = payload
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(payload.len());
-    Ok(String::from_utf8_lossy(&payload[..end]).into_owned())
+    match payload.iter().position(|&b| b == 0) {
+        Some(end) => Ok(String::from_utf8_lossy(&payload[..end]).into_owned()),
+        None => {
+            log::warn!(
+                "null-terminated payload without NUL terminator ({} bytes) — decoding lossily",
+                payload.len()
+            );
+            Ok(String::from_utf8_lossy(payload).into_owned())
+        }
+    }
 }
 
 /// Serialize JSON payload for `UploadProfile`.

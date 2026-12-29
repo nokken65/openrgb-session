@@ -3,6 +3,13 @@
 use crate::error::ProtocolError;
 use crate::protocol::{ByteReader, ByteWriter, Color};
 
+/// Smallest a `ModeData` can be on the wire: name string (u16 length +
+/// NUL), eleven u32 fields, and the u16 color count. Callers use it to
+/// cap mode-list pre-allocation against a lying count — the parse
+/// itself still fails on EOF, so this only bounds the wasted
+/// reservation.
+pub(crate) const MIN_MODE_SIZE: usize = 3 + 11 * 4 + 2;
+
 /// How a mode interprets its color list.
 ///
 /// Values per RGBController API doc.

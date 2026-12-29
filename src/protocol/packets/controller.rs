@@ -4,8 +4,13 @@ use crate::error::ProtocolError;
 use crate::protocol::{ByteReader, ByteWriter, Color};
 
 use super::led::LedData;
-use super::mode::ModeData;
-use super::zone::ZoneData;
+use super::mode::{ModeData, MIN_MODE_SIZE};
+use super::zone::{ZoneData, MIN_ZONE_SIZE};
+
+/// Smallest a single string entry can be on the wire: u16 length +
+/// NUL. Used to cap LED-list and display-name-list pre-allocation
+/// against a lying count.
+const MIN_LED_SIZE: usize = 3;
 
 /// Everything a controller advertises about itself.
 ///
@@ -97,21 +102,22 @@ impl ControllerData {
 
         let num_modes = r.read_u16()? as usize;
         let active_mode = r.read_i32()?;
-        // Cap pre-allocation by the remaining buffer so a bogus count
-        // from a malicious server can't trigger a huge allocation.
-        let mut modes = Vec::with_capacity(num_modes.min(r.remaining()));
+        // Cap pre-allocation by the remaining buffer (see MIN_MODE_SIZE /
+        // MIN_ZONE_SIZE / MIN_LED_SIZE) so a bogus count from a malicious
+        // server can't trigger a huge allocation.
+        let mut modes = Vec::with_capacity(num_modes.min(r.remaining() / MIN_MODE_SIZE));
         for _ in 0..num_modes {
             modes.push(ModeData::parse(r)?);
         }
 
         let num_zones = r.read_u16()? as usize;
-        let mut zones = Vec::with_capacity(num_zones.min(r.remaining()));
+        let mut zones = Vec::with_capacity(num_zones.min(r.remaining() / MIN_ZONE_SIZE));
         for _ in 0..num_zones {
             zones.push(ZoneData::parse(r)?);
         }
 
         let num_leds = r.read_u16()? as usize;
-        let mut leds = Vec::with_capacity(num_leds.min(r.remaining()));
+        let mut leds = Vec::with_capacity(num_leds.min(r.remaining() / MIN_LED_SIZE));
         for _ in 0..num_leds {
             leds.push(LedData::parse(r)?);
         }
@@ -120,7 +126,8 @@ impl ControllerData {
         let colors = r.read_colors(num_colors)?;
 
         let num_led_display_names = r.read_u16()? as usize;
-        let mut led_display_names = Vec::with_capacity(num_led_display_names.min(r.remaining()));
+        let mut led_display_names =
+            Vec::with_capacity(num_led_display_names.min(r.remaining() / MIN_LED_SIZE));
         for _ in 0..num_led_display_names {
             led_display_names.push(r.read_string()?);
         }
@@ -128,6 +135,18 @@ impl ControllerData {
 
         let display_name = r.read_string()?;
         let configuration = r.read_string_u32()?;
+
+        // The zones advertise per-zone LED counts; together they should
+        // add up to the flat LED list. A mismatch means an inconsistent
+        // descriptor (usually buggy firmware) — not fatal, the write path
+        // validates against the cached geometry, but worth surfacing.
+        let advertised: usize = zones.iter().map(|z| z.leds_count as usize).sum();
+        if advertised != leds.len() {
+            log::warn!(
+                "ControllerData {name:?}: zones advertise {advertised} LEDs but the LED list has {}",
+                leds.len()
+            );
+        }
 
         Ok((
             Self {

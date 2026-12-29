@@ -3,7 +3,19 @@
 use crate::error::ProtocolError;
 use crate::protocol::{ByteReader, ByteWriter};
 
-use super::mode::ModeData;
+use super::mode::{ModeData, MIN_MODE_SIZE};
+
+/// Smallest a `ZoneData` can be on the wire (no matrix, no segments, no
+/// modes): name string, zone_type i32, three LED-count u32s, matrix-length
+/// u16, segment-count u16, flags u32, active_mode i32, mode-count u16,
+/// display-name string. Strings count as u16 length + NUL. Used to cap
+/// zone-list pre-allocation against a lying count.
+pub(crate) const MIN_ZONE_SIZE: usize = 3 + 4 + 3 * 4 + 2 + 2 + 4 + 4 + 2 + 3;
+
+/// Smallest a `ZoneSegment` can be on the wire (no matrix): name string,
+/// segment_type i32, start_idx u32, leds_count u32, matrix-length u16,
+/// flags u32.
+pub(crate) const MIN_SEGMENT_SIZE: usize = 3 + 4 + 4 + 4 + 2 + 4;
 
 /// Physical layout of a zone.
 ///
@@ -263,9 +275,9 @@ impl ZoneData {
         };
 
         let num_segments = r.read_u16()? as usize;
-        // Cap the pre-allocation by the remaining buffer: every segment
-        // occupies far more than one byte, so a bogus count can't OOM us.
-        let mut segments = Vec::with_capacity(num_segments.min(r.remaining()));
+        // Cap the pre-allocation by the remaining buffer (see
+        // MIN_SEGMENT_SIZE) so a bogus count can't OOM us.
+        let mut segments = Vec::with_capacity(num_segments.min(r.remaining() / MIN_SEGMENT_SIZE));
         for _ in 0..num_segments {
             segments.push(ZoneSegment::parse(r)?);
         }
@@ -274,7 +286,8 @@ impl ZoneData {
         let active_mode = r.read_i32()?;
 
         let num_modes = r.read_u16()? as usize;
-        let mut modes = Vec::with_capacity(num_modes.min(r.remaining()));
+        // Cap by the remaining buffer (see MIN_MODE_SIZE).
+        let mut modes = Vec::with_capacity(num_modes.min(r.remaining() / MIN_MODE_SIZE));
         for _ in 0..num_modes {
             modes.push(ModeData::parse(r)?);
         }

@@ -3,6 +3,17 @@
 use crate::error::ProtocolError;
 use crate::protocol::ByteReader;
 
+// Pre-allocation caps for the count-prefixed parsers below: the least
+// number of bytes an entry can occupy on the wire. Strings count as
+// 3 bytes (u16 length prefix + NUL terminator, which the length
+// includes). A lying u16 count can then reserve at most
+// `remaining / MIN` entries — the parse itself still fails on EOF, so
+// this only bounds the wasted reservation, never correctness.
+const MIN_HID_DEVICE: usize = 14 + 4 * 3; // 5×u16 + i32, four strings
+const MIN_USB_DEVICE: usize = 4 + 3 * 3; // 2×u16, three strings
+const MIN_USB_SERIAL_PORT: usize = 4 + 2 * 3; // 2×u16, two strings
+const MIN_STRING: usize = 3; // u16 length + NUL
+
 /// I2C bus info. Format of each entry isn't documented — returns raw bytes
 /// after the count. `count` entries in the raw blob.
 pub fn parse_i2c_bus_info(payload: &[u8]) -> Result<(u16, Vec<u8>), ProtocolError> {
@@ -18,7 +29,11 @@ pub fn parse_i2c_bus_info(payload: &[u8]) -> Result<(u16, Vec<u8>), ProtocolErro
             payload.len()
         );
     }
-    Ok((count, payload[6..].to_vec()))
+    // Everything after the header (u32 data_size + u16 count) is the raw
+    // blob; take it through the reader so the offset can't drift from the
+    // header layout.
+    let raw = r.read_bytes(r.remaining())?.to_vec();
+    Ok((count, raw))
 }
 
 /// One HID device entry from a `GetHidDeviceInfo` response.
@@ -59,10 +74,9 @@ pub fn parse_hid_device_info(payload: &[u8]) -> Result<Vec<HidDeviceInfo>, Proto
         );
     }
     let count = r.read_u16()? as usize;
-    // Cap the pre-allocation by the remaining buffer: every entry needs
-    // at least 10 bytes of fixed fields, so a lying count can't force a
-    // huge allocation up front (the parse itself still fails on EOF).
-    let mut devices = Vec::with_capacity(count.min(r.remaining() / 10));
+    // Cap the pre-allocation by the remaining buffer (see MIN_HID_DEVICE):
+    // a lying count can't force a huge allocation up front.
+    let mut devices = Vec::with_capacity(count.min(r.remaining() / MIN_HID_DEVICE));
     for _ in 0..count {
         devices.push(HidDeviceInfo {
             vendor_id: r.read_u16()?,
@@ -108,8 +122,8 @@ pub fn parse_usb_device_info(payload: &[u8]) -> Result<Vec<UsbDeviceInfo>, Proto
         );
     }
     let count = r.read_u16()? as usize;
-    // Cap by remaining buffer: each entry needs >= 4 bytes of fixed fields.
-    let mut devices = Vec::with_capacity(count.min(r.remaining() / 4));
+    // Cap by remaining buffer (see MIN_USB_DEVICE).
+    let mut devices = Vec::with_capacity(count.min(r.remaining() / MIN_USB_DEVICE));
     for _ in 0..count {
         devices.push(UsbDeviceInfo {
             vendor_id: r.read_u16()?,
@@ -134,8 +148,8 @@ pub fn parse_serial_ports(payload: &[u8]) -> Result<Vec<String>, ProtocolError> 
         );
     }
     let count = r.read_u16()? as usize;
-    // Cap by remaining buffer: each string needs >= 1 byte (just the NUL).
-    let mut ports = Vec::with_capacity(count.min(r.remaining()));
+    // Cap by remaining buffer (see MIN_STRING).
+    let mut ports = Vec::with_capacity(count.min(r.remaining() / MIN_STRING));
     for _ in 0..count {
         ports.push(r.read_string()?);
     }
@@ -168,8 +182,8 @@ pub fn parse_usb_serial_ports(payload: &[u8]) -> Result<Vec<UsbSerialPort>, Prot
         );
     }
     let count = r.read_u16()? as usize;
-    // Cap by remaining buffer: each entry needs >= 4 bytes of fixed fields.
-    let mut ports = Vec::with_capacity(count.min(r.remaining() / 4));
+    // Cap by remaining buffer (see MIN_USB_SERIAL_PORT).
+    let mut ports = Vec::with_capacity(count.min(r.remaining() / MIN_USB_SERIAL_PORT));
     for _ in 0..count {
         ports.push(UsbSerialPort {
             vendor_id: r.read_u16()?,

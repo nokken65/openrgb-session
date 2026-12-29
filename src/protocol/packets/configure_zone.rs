@@ -19,19 +19,17 @@ use crate::protocol::ByteWriter;
 ///
 /// # Errors
 ///
-/// Returns [`ProtocolError::NegativeValue`] if `new_size` is negative.
-/// A negative `zone_idx` is rejected here too — the cache lookup can't
-/// address it, and every real device indexes zones from zero.
+/// Returns [`ProtocolError::InvalidZoneIndex`] if `zone_idx` is negative —
+/// the same error the other zone-addressed payloads use, so clients
+/// matching on it don't have to special-case resize. A negative
+/// `new_size` is rejected with [`ProtocolError::NegativeValue`].
 pub fn serialize_resize_zone(
     zone_idx: i32,
     new_size: i32,
     w: &mut ByteWriter,
 ) -> Result<(), ProtocolError> {
     if zone_idx < 0 {
-        return Err(ProtocolError::NegativeValue {
-            field: "zone_idx",
-            value: zone_idx as i64,
-        });
+        return Err(ProtocolError::InvalidZoneIndex(zone_idx));
     }
     if new_size < 0 {
         return Err(ProtocolError::NegativeValue {
@@ -134,7 +132,9 @@ mod tests {
     }
 
     /// Negative values must be rejected — the wire carries signed i32s,
-    /// and a negative zone index can't be addressed.
+    /// and a negative zone index can't be addressed. The zone index gets
+    /// the same `InvalidZoneIndex` error as the other zone-addressed
+    /// payloads; `new_size` keeps `NegativeValue`.
     #[test]
     fn resize_zone_rejects_negative() {
         let mut w = ByteWriter::new();
@@ -147,10 +147,7 @@ mod tests {
         ));
         assert!(matches!(
             serialize_resize_zone(-1, 30, &mut w),
-            Err(ProtocolError::NegativeValue {
-                field: "zone_idx",
-                ..
-            })
+            Err(ProtocolError::InvalidZoneIndex(-1))
         ));
     }
 

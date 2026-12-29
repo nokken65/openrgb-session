@@ -32,8 +32,11 @@ pub fn parse_plugin_list(payload: &[u8]) -> Result<Vec<PluginInfo>, ProtocolErro
         );
     }
     let count = r.read_u16()? as usize;
-    // Cap by remaining buffer: each entry needs >= 8 bytes of fixed fields.
-    let mut plugins = Vec::with_capacity(count.min(r.remaining() / 8));
+    // Cap by remaining buffer: each entry is three strings (u16 length +
+    // NUL each) plus two u32s, so a lying count can't force a huge
+    // allocation up front.
+    const MIN_PLUGIN: usize = 3 * 3 + 2 * 4;
+    let mut plugins = Vec::with_capacity(count.min(r.remaining() / MIN_PLUGIN));
     for _ in 0..count {
         let name = r.read_string()?;
         let description = r.read_string()?;

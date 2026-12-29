@@ -39,7 +39,12 @@ fn bench_actor_roundtrip(c: &mut Criterion) {
 }
 
 #[cfg(not(feature = "test-utils"))]
-fn bench_actor_roundtrip(_c: &mut Criterion) {}
+fn bench_actor_roundtrip(_c: &mut Criterion) {
+    eprintln!(
+        "actor bench skipped: this build lacks the `test-utils` feature, \
+         so there is no MockServer to benchmark against"
+    );
+}
 
 criterion_group!(benches, bench_actor_roundtrip);
 criterion_main!(benches);

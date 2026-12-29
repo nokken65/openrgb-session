@@ -134,12 +134,13 @@ pub enum ProtocolError {
 
     /// A value that must be non-negative on the wire is negative.
     ///
-    /// Guards against silent sign flip: negative `zone_idx`/`new_size`
-    /// values travel the wire as unsigned-looking fields and would be
-    /// misinterpreted by the server.
+    /// Guards against silent sign flip: values like a zone's `new_size`
+    /// travel the wire as unsigned-looking fields and would be
+    /// misinterpreted by the server. Negative zone *indices* are
+    /// rejected with [`Self::InvalidZoneIndex`] instead.
     #[error("{field} value {value} is negative (must be >= 0 for this packet)")]
     NegativeValue {
-        /// Name of the offending field (e.g. `"zone_idx"`).
+        /// Name of the offending field (e.g. `"new_size"`).
         field: &'static str,
         /// The offending value.
         value: i64,
