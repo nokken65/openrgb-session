@@ -14,6 +14,13 @@
 //! would otherwise race with another. Most mutating tests save/restore
 //! controller state. Read-only tests open their own connections and run
 //! in parallel; the OpenRGB server tolerates multiple clients.
+//!
+//! The `live_visual_*` tests are for human eyeball verification: protocol
+//! asserts can't tell whether RED actually looked red on the hardware or
+//! whether a gradient ran the right way. They print what should be visible
+//! and for how long — run with `--nocapture`, watch the LEDs, report.
+//! Leave other RGB software (e.g. an OpenRGB GUI with an active effect)
+//! idle while they run.
 
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
@@ -39,6 +46,10 @@ fn addr() -> String {
 async fn connect() -> Client {
     Client::connect_with(SessionConfig {
         addr: addr().into(),
+        // Mode-switch acks can occasionally exceed the 5s library default on
+        // real hardware (observed on a GPU "Off" mode); live tests get
+        // headroom so a slow-but-working server doesn't fail the run.
+        request_timeout: Duration::from_secs(15),
         ..Default::default()
     })
     .await
@@ -86,6 +97,118 @@ async fn restore(client: &Client, id: DeviceId, data: &ControllerData) {
         let _ = client
             .set_mode(id, data.active_mode, &data.modes[data.active_mode as usize])
             .await;
+    }
+}
+
+/// Point every zone at the device-level mode (`UpdateZoneMode(-1)`).
+///
+/// A zone that has its own active mode selected silently wins over
+/// device-wide modes and writes on some controllers, so visual tests reset
+/// zones first — otherwise what the test sends may never reach the
+/// hardware. The mode payload is ignored by servers for `mode_idx = -1`;
+/// any valid descriptor will do. Returns the previous per-zone active
+/// modes for [`restore_zone_modes`].
+async fn zones_follow_device(client: &Client, id: DeviceId, data: &ControllerData) -> Vec<i32> {
+    let mut snapshot = Vec::with_capacity(data.zones.len());
+    for (z, zone) in data.zones.iter().enumerate() {
+        snapshot.push(zone.active_mode);
+        if let Some(m) = data.modes.first() {
+            let _ = client.set_zone_mode(id, z as i32, -1, m).await;
+        }
+    }
+    snapshot
+}
+
+/// Restore the per-zone active modes captured by [`zones_follow_device`]
+/// (best-effort, like [`restore`]).
+async fn restore_zone_modes(
+    client: &Client,
+    id: DeviceId,
+    data: &ControllerData,
+    snapshot: &[i32],
+) {
+    for (z, zone) in data.zones.iter().enumerate() {
+        let Some(&mode_idx) = snapshot.get(z) else {
+            continue;
+        };
+        if mode_idx >= 0 && (mode_idx as usize) < zone.modes.len() {
+            let _ = client
+                .set_zone_mode(id, z as i32, mode_idx, &zone.modes[mode_idx as usize])
+                .await;
+        }
+    }
+}
+
+/// HSV → RGB; `hue` in degrees `[0, 360)`. Keeps gradient/rainbow
+/// generation dependency-free in the visual tests.
+fn hsv(hue: f32, saturation: f32, value: f32) -> Color {
+    let c = value * saturation;
+    let hp = (hue % 360.0) / 60.0;
+    let x = c * (1.0 - ((hp % 2.0) - 1.0).abs());
+    let (r, g, b) = match hp as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = value - c;
+    Color::new(
+        ((r + m) * 255.0).round() as u8,
+        ((g + m) * 255.0).round() as u8,
+        ((b + m) * 255.0).round() as u8,
+    )
+}
+
+/// Outcome of waiting for the server's LED echo after a write.
+enum Readback {
+    /// Cache converged to the sent colors.
+    Matched,
+    /// An echo arrived but carries different colors — a payload/layout
+    /// bug (or another client wrote in the meantime).
+    Mismatched(Vec<Color>),
+    /// Nothing arrived within the timeout — the device may not echo colors.
+    NoEcho,
+}
+
+/// Polls the cached descriptor until its colors match `expected` or
+/// `timeout` elapses. The server echoes LED writes via
+/// SignalUpdate(UPDATELEDS), which the actor applies to the cache — so
+/// this verifies the echo path end-to-end without extra wire traffic.
+async fn readback(
+    client: &Client,
+    id: DeviceId,
+    expected: &[Color],
+    timeout: Duration,
+) -> Readback {
+    let before = client
+        .cached_controller(id)
+        .await
+        .map(|c| c.colors.clone())
+        .unwrap_or_default();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut saw_change = false;
+    loop {
+        let colors = client
+            .cached_controller(id)
+            .await
+            .map(|c| c.colors.clone())
+            .unwrap_or_default();
+        if colors == expected {
+            return Readback::Matched;
+        }
+        if colors != before {
+            saw_change = true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return if saw_change {
+                Readback::Mismatched(colors)
+            } else {
+                Readback::NoEcho
+            };
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -187,7 +310,22 @@ async fn live_set_leds_and_restore() {
     let reds = vec![Color::RED; data.leds.len()];
     client.set_leds(id, &reds).await.unwrap();
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Readback: the server echoes the write and the cache must converge
+    // to the sent colors. A mismatch means colors landed differently than
+    // sent — a payload/layout bug worth failing on.
+    match readback(&client, id, &reds, Duration::from_secs(2)).await {
+        Readback::Matched => {}
+        Readback::Mismatched(got) => {
+            let first = reds.iter().zip(got.iter()).position(|(a, b)| a != b);
+            panic!(
+                "readback mismatch on {id:?}: sent {} colors, cache has {} (first diff at index {:?})",
+                reds.len(),
+                got.len(),
+                first
+            );
+        }
+        Readback::NoEcho => println!("live: no LED echo within 2s — device may not echo colors"),
+    }
 
     restore(&client, id, &data).await;
     println!(
@@ -556,4 +694,256 @@ async fn live_settings_manager_roundtrip() {
     } else {
         println!("live: not local client — modify/save skipped");
     }
+}
+
+// ── Visual tests ────────────────────────────────────────────────────────
+//
+// These exist for human eyeball verification: protocol asserts can't tell
+// whether RED actually looked red on the hardware, whether a gradient ran
+// in the right direction, or whether zone colors landed on the right
+// connector. Each test prints what should be visible and when; run with
+// `--nocapture`, watch the LEDs, and report what you see.
+//
+//   cargo test --test live live_visual -- --ignored --nocapture --test-threads=1
+
+#[tokio::test]
+#[ignore = "requires live OpenRGB server"]
+async fn live_visual_colors() {
+    let _g = live_lock().lock().await;
+    let client = connect().await;
+    let devices = synced_devices(&client).await;
+
+    let palette = [
+        ("RED", Color::RED),
+        ("GREEN", Color::GREEN),
+        ("BLUE", Color::BLUE),
+        ("WHITE", Color::WHITE),
+        ("OFF", Color::BLACK),
+    ];
+
+    let mut any = false;
+    for (id, data) in &devices {
+        if data.leds.is_empty() {
+            continue;
+        }
+        any = true;
+        let zone_snapshot = zones_follow_device(&client, *id, data).await;
+        client.set_custom_mode(*id).await.unwrap();
+        println!(
+            "\n=== live_visual_colors: {} ({} LEDs) ===",
+            data.name,
+            data.leds.len()
+        );
+        for (name, color) in palette {
+            client
+                .set_leds(*id, &vec![color; data.leds.len()])
+                .await
+                .unwrap();
+            println!("  {name} for 3s — every LED should be solid {name}");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        restore(&client, *id, data).await;
+        restore_zone_modes(&client, *id, data, &zone_snapshot).await;
+    }
+    if !any {
+        println!("live: no controller with LEDs — skipped");
+    } else {
+        println!(
+            "live_visual_colors: done — did each color look like its name (RGB channel order OK)?"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires live OpenRGB server"]
+async fn live_visual_gradient() {
+    let _g = live_lock().lock().await;
+    let client = connect().await;
+    let devices = synced_devices(&client).await;
+
+    for (id, data) in &devices {
+        let n = data.leds.len();
+        if n < 8 {
+            println!(
+                "live_visual_gradient: {} has {n} LEDs (< 8) — skipped",
+                data.name
+            );
+            continue;
+        }
+        let zone_snapshot = zones_follow_device(&client, *id, data).await;
+        client.set_custom_mode(*id).await.unwrap();
+        println!("\n=== live_visual_gradient: {} ({n} LEDs) ===", data.name);
+
+        // Pass 1: LED index 0 = red, last index = magenta.
+        let forward: Vec<Color> = (0..n)
+            .map(|i| hsv(300.0 * i as f32 / (n - 1) as f32, 1.0, 1.0))
+            .collect();
+        client.set_leds(*id, &forward).await.unwrap();
+        println!("  pass 1/2 (10s): rainbow red → magenta in LED index order.");
+        println!("  which physical end shows RED? that end is LED index 0.");
+        tokio::time::sleep(Duration::from_secs(10)).await;
+
+        // Pass 2: mirrored — the spectrum must visibly run the other way.
+        let backward: Vec<Color> = forward.iter().rev().copied().collect();
+        client.set_leds(*id, &backward).await.unwrap();
+        println!("  pass 2/2 (10s): mirrored — colors must run to the opposite end.");
+        tokio::time::sleep(Duration::from_secs(10)).await;
+
+        restore(&client, *id, data).await;
+        restore_zone_modes(&client, *id, data, &zone_snapshot).await;
+    }
+    println!("live_visual_gradient: done — did the gradient direction flip between passes?");
+}
+
+#[tokio::test]
+#[ignore = "requires live OpenRGB server"]
+async fn live_visual_zones() {
+    let _g = live_lock().lock().await;
+    let client = connect().await;
+    let devices = synced_devices(&client).await;
+
+    let palette = [
+        ("RED", Color::RED),
+        ("GREEN", Color::GREEN),
+        ("BLUE", Color::BLUE),
+        ("YELLOW", Color::YELLOW),
+        ("MAGENTA", Color::MAGENTA),
+        ("CYAN", Color::CYAN),
+        ("ORANGE", Color::ORANGE),
+        ("WHITE", Color::WHITE),
+    ];
+
+    let mut any = false;
+    for (id, data) in &devices {
+        let zones: Vec<(usize, u32, &str)> = data
+            .zones
+            .iter()
+            .enumerate()
+            .filter(|(_, z)| z.leds_count > 0)
+            .map(|(i, z)| (i, z.leds_count, z.name.as_str()))
+            .collect();
+        if zones.is_empty() {
+            continue;
+        }
+        any = true;
+        let zone_snapshot = zones_follow_device(&client, *id, data).await;
+        client.set_custom_mode(*id).await.unwrap();
+        println!("\n=== live_visual_zones: {} ===", data.name);
+        for (k, (zidx, count, zname)) in zones.iter().enumerate() {
+            let (name, color) = palette[k % palette.len()];
+            client
+                .set_zone_leds(*id, *zidx as i32, &vec![color; *count as usize])
+                .await
+                .unwrap();
+            println!("  zone[{zidx}] {zname:?} ({count} LEDs) = {name}");
+        }
+        println!("  holding 10s — each zone one solid color, no bleed into neighbors");
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        restore(&client, *id, data).await;
+        restore_zone_modes(&client, *id, data, &zone_snapshot).await;
+    }
+    if !any {
+        println!("live: no controller with zones — skipped");
+    } else {
+        println!("live_visual_zones: done — did every zone land on the right connector?");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires live OpenRGB server"]
+async fn live_visual_modes() {
+    let _g = live_lock().lock().await;
+    let client = connect().await;
+    let devices = synced_devices(&client).await;
+
+    for (id, data) in &devices {
+        if data.modes.len() < 2 {
+            continue;
+        }
+        let zone_snapshot = zones_follow_device(&client, *id, data).await;
+        println!(
+            "\n=== live_visual_modes: {} ({} modes, 6s each) ===",
+            data.name,
+            data.modes.len()
+        );
+        for (i, mode) in data.modes.iter().enumerate() {
+            client.set_mode(*id, i as i32, mode).await.unwrap();
+            println!("  mode[{i}] {:?} — watch for 6s", mode.name);
+            tokio::time::sleep(Duration::from_secs(6)).await;
+        }
+        restore(&client, *id, data).await;
+        restore_zone_modes(&client, *id, data, &zone_snapshot).await;
+    }
+    println!("live_visual_modes: done — did every mode actually run on the hardware?");
+}
+
+#[tokio::test]
+#[ignore = "requires live OpenRGB server"]
+async fn live_visual_fps_stress() {
+    let _g = live_lock().lock().await;
+    let client = connect().await;
+    let devices = synced_devices(&client).await;
+
+    let Some((id, data)) = devices.iter().max_by_key(|(_, d)| d.leds.len()) else {
+        println!("live: no devices — skipped");
+        return;
+    };
+    let n = data.leds.len();
+    if n == 0 {
+        println!("live: no controller with LEDs — skipped");
+        return;
+    }
+
+    let zone_snapshot = zones_follow_device(&client, *id, data).await;
+    client.set_custom_mode(*id).await.unwrap();
+    println!(
+        "\n=== live_visual_fps_stress: {} ({n} LEDs, ~60 FPS for ~6s) ===",
+        data.name
+    );
+    println!("  a rainbow should sweep continuously; note any stutter or freeze");
+
+    const FRAMES: u32 = 360;
+    let start = tokio::time::Instant::now();
+    let mut last: Vec<Color> = Vec::with_capacity(n);
+    for f in 0..FRAMES {
+        last = (0..n)
+            .map(|i| {
+                hsv(
+                    (360.0 * i as f32 / n as f32 + f as f32 * 4.0) % 360.0,
+                    1.0,
+                    1.0,
+                )
+            })
+            .collect();
+        client.set_leds(*id, &last).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(16)).await;
+    }
+    let elapsed = start.elapsed().as_secs_f32();
+    let stats = client.stats();
+    println!(
+        "  sent {FRAMES} frames in {elapsed:.1}s (~{:.0} FPS), coalesced={}, bytes_tx={}",
+        FRAMES as f32 / elapsed,
+        stats.frames_coalesced,
+        stats.bytes_tx
+    );
+
+    // The server echoes writes via SignalUpdate(UPDATELEDS); the cache must
+    // converge to the final frame. Devices that never echo are tolerated.
+    match readback(&client, *id, &last, Duration::from_secs(3)).await {
+        Readback::Matched => println!("  readback OK — cache matches the final frame"),
+        Readback::Mismatched(got) => {
+            let first = last.iter().zip(got.iter()).position(|(a, b)| a != b);
+            panic!(
+                "readback mismatch after stress: {FRAMES} frames sent, cache differs from the final frame (first diff at index {:?}) — or another client wrote in the meantime",
+                first
+            );
+        }
+        Readback::NoEcho => {
+            println!("  no LED echo within 3s — device may not echo colors; readback skipped")
+        }
+    }
+
+    restore(&client, *id, data).await;
+    restore_zone_modes(&client, *id, data, &zone_snapshot).await;
+    println!("live_visual_fps_stress: done — was the sweep smooth?");
 }
