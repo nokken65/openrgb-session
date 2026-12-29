@@ -138,11 +138,11 @@ impl Client {
     /// from the moment it is created, and streams never compete with
     /// each other — one slow consumer cannot park or block another.
     /// Events broadcast before the call are not replayed; the snapshot
-    /// is the source of truth for state already applied.
+    /// is the source of truth for state already applied. A stream
+    /// created after the actor has exited still observes the closure:
+    /// its first `next()` resolves with [`Event::SessionClosed`].
     pub fn event_stream(&self) -> EventStream {
-        EventStream {
-            rx: self.shared.events.subscribe(),
-        }
+        EventStream::from_shared(Arc::clone(&self.shared))
     }
 
     // ── Writes (validated in the actor) ────────────────────────────────
@@ -425,24 +425,62 @@ impl Client {
 /// [`Event::Lagged`] marker instead of an error — its view may be
 /// incomplete, so reconcile against the snapshot (or resync) before
 /// acting.
-#[derive(Debug)]
 pub struct EventStream {
     rx: broadcast::Receiver<Event>,
+    shared: Arc<SessionShared>,
+    /// Set once the closure has been observed (real or synthesised):
+    /// subsequent `next()` calls resolve with the channel-closed error
+    /// instead of another event.
+    ended: bool,
+}
+
+impl std::fmt::Debug for EventStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventStream").finish_non_exhaustive()
+    }
 }
 
 impl EventStream {
+    pub(crate) fn from_shared(shared: Arc<SessionShared>) -> Self {
+        Self {
+            rx: shared.events.subscribe(),
+            shared,
+            ended: false,
+        }
+    }
+
     /// Wait for the next event.
     ///
     /// Resolves with [`Event::SessionClosed`] as the actor exits (the
     /// last event it ever sends); subsequent calls resolve with a
+    /// channel-closed error. A stream created *after* the actor exits
+    /// resolves its first `next()` with [`Event::SessionClosed`] —
+    /// synthesised from the session's `dead` flag, since the terminal
+    /// broadcast is not replayed to late subscribers — then the
     /// channel-closed error. Dropping the stream ends the subscription.
     pub async fn next(&mut self) -> Result<Event, Error> {
+        if self.ended {
+            return Err(Error::Io(std::io::Error::other("event channel closed")));
+        }
+        // `dead` is set before the terminal broadcast goes out, so
+        // this check closes the window a subscriber could otherwise
+        // slip through: created after the broadcast but before the
+        // flag, it would miss the event and park forever.
+        if self.shared.dead.load(std::sync::atomic::Ordering::SeqCst) {
+            self.ended = true;
+            return Ok(Event::SessionClosed);
+        }
         match self.rx.recv().await {
+            Ok(Event::SessionClosed) => {
+                self.ended = true;
+                Ok(Event::SessionClosed)
+            }
             Ok(ev) => Ok(ev),
             Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
                 Ok(Event::Lagged { count })
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                self.ended = true;
                 Err(Error::Io(std::io::Error::other("event channel closed")))
             }
         }

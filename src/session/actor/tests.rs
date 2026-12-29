@@ -5,6 +5,7 @@
 //! the actor module exactly as the inline `mod tests` used to.
 
 use super::*;
+use crate::session::EventStream;
 
 fn test_shared() -> Arc<SessionShared> {
     let (events, _rx) = broadcast::channel(4);
@@ -345,6 +346,46 @@ async fn first_connect_failure_kills_actor() {
     }
 }
 
+/// A stream created after the actor exits must still observe the
+/// closure: the terminal broadcast is not replayed to late
+/// subscribers, so `next()` synthesises [`Event::SessionClosed`] from
+/// the `dead` flag instead of parking forever.
+#[tokio::test]
+async fn event_stream_after_actor_exit_resolves_session_closed() {
+    let shared = test_shared();
+    shared.dead.store(true, Ordering::SeqCst);
+
+    let mut stream = EventStream::from_shared(Arc::clone(&shared));
+    let ev = tokio::time::timeout(Duration::from_secs(1), stream.next())
+        .await
+        .expect("next() hung on a dead session")
+        .unwrap();
+    assert_eq!(ev, Event::SessionClosed);
+
+    // Subsequent calls resolve with the channel-closed error — not
+    // another event, not a hang.
+    let err = tokio::time::timeout(Duration::from_secs(1), stream.next())
+        .await
+        .expect("next() hung after the closure was observed")
+        .unwrap_err();
+    assert!(matches!(err, Error::Io(_)), "unexpected error: {err:?}");
+}
+
+/// Sanity: while the session is alive the stream delivers events
+/// normally — the dead-check must not swallow or short-circuit them.
+#[tokio::test]
+async fn event_stream_delivers_events_while_alive() {
+    let shared = test_shared();
+    let mut stream = EventStream::from_shared(Arc::clone(&shared));
+
+    shared.events.send(Event::DeviceListUpdated).unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(1), stream.next())
+        .await
+        .expect("next() hung on a live session")
+        .unwrap();
+    assert_eq!(ev, Event::DeviceListUpdated);
+}
+
 /// Mock-server-backed regressions (reconnect-in-place, lifecycle).
 #[cfg(feature = "test-utils")]
 mod mock {
@@ -561,6 +602,33 @@ mod mock {
             .expect("event channel closed before SessionClosed");
         assert_eq!(ev, Event::SessionClosed);
         wait_dead(&shared).await;
+        server.shutdown().await;
+    }
+
+    /// Regression: a stream created *after* the actor exits — the
+    /// terminal broadcast already gone — still observes the closure
+    /// instead of parking on a channel that will never deliver again.
+    #[tokio::test]
+    async fn event_stream_after_close_resolves_session_closed() {
+        let server = MockServer::start().await.unwrap();
+        let (shared, cmd_tx, _first) = spawn(cfg_for(&server));
+        wait_generation(&shared, 1).await;
+
+        let (tx, reply) = oneshot::channel();
+        cmd_tx.send(Command::Close { reply: tx }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), reply)
+            .await
+            .expect("close hung")
+            .unwrap()
+            .unwrap();
+        wait_dead(&shared).await;
+
+        let mut stream = EventStream::from_shared(Arc::clone(&shared));
+        let ev = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("next() hung after the actor exited")
+            .unwrap();
+        assert_eq!(ev, Event::SessionClosed);
         server.shutdown().await;
     }
 

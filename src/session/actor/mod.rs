@@ -23,11 +23,13 @@
 //! config means the actor exits on the first fault instead of silently
 //! reconnecting.
 //!
-//! On **every** exit path the actor sends [`Event::SessionClosed`] to
-//! the broadcast stream before marking itself dead: the sender lives in
+//! On **every** exit path the actor marks itself dead and then sends
+//! [`Event::SessionClosed`] to the broadcast stream: the sender lives in
 //! [`SessionShared`] (an `Arc` every handle holds), so without a
 //! terminal event a stream waiter would hang forever after the actor
-//! dies while its handle is still alive.
+//! dies while its handle is still alive. `dead` goes up first so a
+//! stream created *after* the exit still observes the closure — its
+//! `next()` synthesises the event from the flag.
 //!
 //! The socket halves and the framer live in the actor struct for the whole
 //! loop: nothing is taken out and restored, so a reconnect or fault can
@@ -405,14 +407,19 @@ impl Actor {
 
     /// Run the actor until it decides to exit, then announce the death.
     ///
-    /// [`Event::SessionClosed`] goes out **before** `dead` is set: a
-    /// consumer woken by the event can still observe a consistent view,
-    /// and anyone polling `dead` only ever sees it set after the
-    /// notification was attempted.
+    /// `dead` goes up **before** [`Event::SessionClosed`]: a stream
+    /// that subscribes after the actor exits must still be able to
+    /// observe the closure — [`EventStream::next`](crate::session::EventStream::next)
+    /// synthesises the event from the flag, since the terminal broadcast
+    /// is not replayed to late subscribers — and with the old order a
+    /// subscriber landing between the send and the store would miss
+    /// the notification and wait forever. Consumers woken by the
+    /// event still observe a consistent view: the state is final by
+    /// then either way.
     async fn run(&mut self, cmd_rx: mpsc::Receiver<Command>) {
         self.run_loop(cmd_rx).await;
-        let _ = self.shared.events.send(Event::SessionClosed);
         self.shared.dead.store(true, Ordering::SeqCst);
+        let _ = self.shared.events.send(Event::SessionClosed);
     }
 
     /// Main loop.
@@ -828,17 +835,11 @@ impl Actor {
         cmd_rx: &mut mpsc::Receiver<Command>,
     ) -> LoopOutcome {
         match cmd {
-            // Write-only commands are served while a reply is pending;
-            // everything else is deferred to `serve_commands` (handled
-            // by the request waits polling `cmd_rx`). This list mirrors
-            // [`Command::is_write_only`] — the two must agree, or a
-            // command would be deferred here but served during a wait
-            // there (and vice versa).
-            c @ (Command::SetLeds { .. }
-            | Command::SetZoneLeds { .. }
-            | Command::SetSingleLed { .. }
-            | Command::SendControl { .. }
-            | Command::Rescan { .. }) => {
+            // Write-only commands are served inline; the request waits
+            // keep polling the command channel and hand them the same
+            // treatment. `Command::is_write_only` is the single source
+            // of truth for the category — no mirrored list here.
+            c if c.is_write_only() => {
                 self.handle_write_command(c);
             }
 
@@ -923,6 +924,22 @@ impl Actor {
                 self.graceful_close().await;
                 let _ = reply.send(Ok(()));
                 return LoopOutcome::Exit;
+            }
+
+            // Unreachable by construction — the guard above already
+            // took the write-only commands. Listed explicitly so the
+            // match stays exhaustive: a new variant must then be
+            // classified here or in `handle_write_command`, never
+            // absorbed by a catch-all that would only surface as a
+            // runtime panic in the actor task (where a panic skips the
+            // terminal announcement and leaves event subscribers
+            // hanging).
+            Command::SetLeds { .. }
+            | Command::SetZoneLeds { .. }
+            | Command::SetSingleLed { .. }
+            | Command::SendControl { .. }
+            | Command::Rescan { .. } => {
+                unreachable!("is_write_only guard already routed this command")
             }
         }
         LoopOutcome::Continue
@@ -1095,9 +1112,22 @@ impl Actor {
                 });
             }
 
-            // The caller filters with `Command::is_write_only`; anything
-            // else waits for a reply and must not land here.
-            _ => unreachable!("handle_write_command got a non-write-only command"),
+            // The callers filter with `Command::is_write_only`; the
+            // request-type variants never reach here. They are listed
+            // explicitly so the match stays exhaustive — a new variant
+            // then becomes a compile error instead of a runtime panic
+            // in the actor task, where a panic would skip the terminal
+            // announcement and leave event subscribers hanging.
+            Command::Request { .. }
+            | Command::ControllerData { .. }
+            | Command::ControllerDataBatch { .. }
+            | Command::FindFingerprint { .. }
+            | Command::RefreshDeviceIds { .. }
+            | Command::Resync { .. }
+            | Command::Reconnect { .. }
+            | Command::Close { .. } => {
+                unreachable!("handle_write_command got a non-write-only command")
+            }
         }
     }
 
