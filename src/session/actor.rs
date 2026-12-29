@@ -1038,24 +1038,28 @@ impl Actor {
                     }
                     // Not the reply — route as event/push.
                     if let Some(ack) = self.handle_frame(header, body) {
-                        // Flush the ACK immediately: the server may block on
-                        // it before sending the reply we're awaiting, so
-                        // queueing it would deadlock until the request
-                        // deadline. A write failure is a session fault.
-                        let write = match self.write.as_mut() {
-                            Some(w) => w,
-                            None => return Err(Error::Session(SessionFault::Shutdown)),
-                        };
-                        if let Err(e) = write.write_all(&ack).await {
-                            let e = Error::Session(SessionFault::WriteIo(e));
-                            let clone = e.clone_err();
-                            self.on_fault(e);
-                            return Err(clone);
+                        // §2.2 (audit v3): never write inline in the read
+                        // loop — a full kernel send buffer would block the
+                        // actor indefinitely (the request deadline does
+                        // not apply to an inline write). Queue the ACK
+                        // like the main loop does and flush through the
+                        // outbound drain: bounded by `write_timeout`,
+                        // partial writes resume, a failure faults the
+                        // session. The server may block the reply we are
+                        // awaiting on this ACK, so flush *now* instead of
+                        // waiting for the post-command drain.
+                        let (tx, _rx) = oneshot::channel();
+                        self.control_queue.push_back(PendingFrame {
+                            bytes: ack,
+                            reply: tx,
+                        });
+                        self.drain_outbound().await;
+                        if self.write.is_none() {
+                            // The drain faulted (write deadline / IO
+                            // error) and dropped the socket; the specific
+                            // fault is recorded in the fault stats.
+                            return Err(Error::Session(SessionFault::Shutdown));
                         }
-                        self.shared
-                            .stats
-                            .bytes_tx
-                            .fetch_add(ack.len() as u64, Ordering::Relaxed);
                     }
                 }
                 ReqTick::Frame(Err(e)) => return Err(e),
@@ -2294,6 +2298,136 @@ mod tests {
                 ..Default::default()
             };
             let _client = Client::connect_with(cfg).await.unwrap();
+
+            // The server task carries the assertions; awaiting it fails
+            // the test on a panic.
+            server.await.unwrap();
+        }
+
+        /// §2.2 (audit v3) regression: an auto-ACK for a push that arrives
+        /// *while a request is in flight* must be flushed during the wait —
+        /// the old code wrote it inline in the read loop (`write_all`),
+        /// an unbounded block when the kernel send buffer is full (the
+        /// request deadline does not apply to it). The ACK now goes
+        /// through the bounded outbound drain, and the request still
+        /// completes.
+        #[tokio::test]
+        async fn auto_ack_flushed_during_inflight_request() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+
+                // Handshake: answer the protocol request, then the client
+                // flags (same shape as the A5 test above).
+                loop {
+                    let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                        .await
+                        .unwrap();
+                    match header.packet_id {
+                        PacketId::RequestProtocolVersion => {
+                            let mut w = ByteWriter::new();
+                            w.write_u32(handshake::PROTOCOL_VERSION);
+                            let payload = w.into_bytes();
+                            let h = Header::new(
+                                PacketId::RequestProtocolVersion,
+                                DeviceId(0),
+                                payload.len() as u32,
+                            );
+                            stream.write_all(&h.serialize()).await.unwrap();
+                            stream.write_all(&payload).await.unwrap();
+                        }
+                        PacketId::SetClientFlags => {
+                            let mut w = ByteWriter::new();
+                            w.write_u32(0);
+                            let payload = w.into_bytes();
+                            let h = Header::new(
+                                PacketId::SetServerFlags,
+                                DeviceId(0),
+                                payload.len() as u32,
+                            );
+                            stream.write_all(&h.serialize()).await.unwrap();
+                            stream.write_all(&payload).await.unwrap();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+
+                // The initial sync (connect_and_sync) sends
+                // RequestControllerCount; answer it with an empty list,
+                // then wait for the test's RequestControllerData. The
+                // request is sent only once its command is being handled,
+                // so the push below is guaranteed to land *during* the
+                // request wait.
+                let header = loop {
+                    let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                        .await
+                        .unwrap();
+                    if header.packet_id == PacketId::RequestControllerCount {
+                        let payload = [0u8; 4]; // empty list
+                        let h = Header::new(PacketId::RequestControllerCount, header.device_id, 4);
+                        stream.write_all(&h.serialize()).await.unwrap();
+                        stream.write_all(&payload).await.unwrap();
+                        continue;
+                    }
+                    break header;
+                };
+                assert_eq!(header.packet_id, PacketId::RequestControllerData);
+                let h = Header::new(PacketId::ProfileAboutToLoad, DeviceId(0), 0);
+                stream.write_all(&h.serialize()).await.unwrap();
+
+                // Answer with a minimal descriptor.
+                let data = ControllerData::mock_simple("Bench", 0);
+                let mut w = ByteWriter::new();
+                data.serialize(&mut w).unwrap();
+                let payload = w.into_bytes();
+                let h = Header::new(
+                    PacketId::RequestControllerData,
+                    header.device_id,
+                    payload.len() as u32,
+                );
+                stream.write_all(&h.serialize()).await.unwrap();
+                stream.write_all(&payload).await.unwrap();
+
+                // The auto-ACK must arrive within the bounded window —
+                // no deadlock behind the in-flight request.
+                let got = tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        let (header, body) = crate::session::framing::read_frame(&mut stream)
+                            .await
+                            .unwrap();
+                        if header.packet_id == PacketId::Ack {
+                            return (header, body);
+                        }
+                    }
+                })
+                .await;
+                assert!(
+                    got.is_ok(),
+                    "auto-ACK for the in-flight push never arrived (§2.2 regression)"
+                );
+
+                let (header, body) = got.unwrap();
+                assert_eq!(header.device_id, DeviceId(0));
+                // Payload: acked 159 (ProfileAboutToLoad) + status ok.
+                assert_eq!(body, vec![0x9F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+            });
+
+            let client = Client::connect_with(SessionConfig {
+                addr: addr.into(),
+                request_timeout: Duration::from_secs(2),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+            let result = client.controller_data(DeviceId(1)).await;
+            assert!(
+                result.is_ok(),
+                "request must complete despite the interleaved push: {result:?}"
+            );
 
             // The server task carries the assertions; awaiting it fails
             // the test on a panic.
