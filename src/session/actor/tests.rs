@@ -1873,10 +1873,7 @@ mod mock {
         .await
         .unwrap();
         // Initial sync cached both descriptors ("Init1"/"Init2").
-        assert_eq!(
-            client.cached_controller(DeviceId(2)).await.unwrap().name,
-            "Init2"
-        );
+        assert_eq!(client.cached_controller(DeviceId(2)).unwrap().name, "Init2");
 
         // Per-device failure: the resync commits, the failure is
         // reported — it must not roll back or fail the whole resync.
@@ -1897,20 +1894,17 @@ mod mock {
         // The healthy device took the new descriptor; the broken one
         // keeps its previous entry, marked stale so the next
         // layout-dependent op re-fetches it.
-        assert_eq!(
-            client.cached_controller(DeviceId(1)).await.unwrap().name,
-            "Res1"
-        );
-        let cached = client.cached_controller(DeviceId(2)).await.unwrap();
+        assert_eq!(client.cached_controller(DeviceId(1)).unwrap().name, "Res1");
+        let cached = client.cached_controller(DeviceId(2)).unwrap();
         assert_eq!(
             cached.name, "Init2",
             "the failed device keeps its old entry"
         );
-        assert_eq!(client.freshness(DeviceId(2)).await, Some(Freshness::Stale));
+        assert_eq!(client.freshness(DeviceId(2)), Some(Freshness::Stale));
 
         // The session stayed healthy (a per-device problem is not a
         // fault) — just prove the handle is still usable.
-        let _ = client.snapshot().await;
+        let _ = client.snapshot();
 
         // The server task carries the round assertions; awaiting it
         // fails the test on a panic.
@@ -1979,7 +1973,7 @@ mod budget {
 
         // Black-hole one device's descriptor: its request never gets
         // an answer, the others answer promptly.
-        let ids = client.device_ids().await;
+        let ids = client.device_ids();
         server.state().stall_descriptor(ids[0]).await;
 
         let started = std::time::Instant::now();
@@ -2012,7 +2006,7 @@ mod budget {
             ..Default::default()
         };
         let client = Client::connect_with(cfg).await.unwrap();
-        let ids = client.device_ids().await;
+        let ids = client.device_ids();
         server.state().stall_descriptor(ids[0]).await;
 
         match client.resync().await {

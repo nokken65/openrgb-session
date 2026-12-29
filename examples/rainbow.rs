@@ -27,7 +27,7 @@ async fn main() -> Result<(), Error> {
 
     // Collect (id, led_count) pairs up front — the snapshot is a stable
     // view for the whole loop.
-    let snap = client.snapshot().await;
+    let snap = client.snapshot();
     let devices: Vec<(DeviceId, usize)> = snap
         .ids
         .iter()

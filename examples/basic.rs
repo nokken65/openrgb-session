@@ -18,7 +18,7 @@ async fn main() -> Result<(), Error> {
     // The snapshot is an O(1) Arc clone — read it without any actor
     // round-trip. Connect already fetched every descriptor, so the
     // None branch below only trips for devices whose fetch failed.
-    let snap = client.snapshot().await;
+    let snap = client.snapshot();
     for id in snap.ids.iter() {
         match snap.controller(*id) {
             Some(data) => println!(

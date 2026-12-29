@@ -17,7 +17,7 @@ async fn main() -> Result<(), Error> {
 
     let client = Client::connect_with(SessionConfig::new(addr)).await?;
 
-    let flags = client.server_flags().await;
+    let flags = client.server_flags();
     println!("server_flags = {flags:#x}");
     println!("local_client = {}", client.is_local_client().await);
 

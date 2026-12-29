@@ -12,7 +12,7 @@
 //! # use openrgb_rs_helper::session::{Client, Error};
 //! # async fn demo(client: &Client) -> Result<(), Error> {
 //! // Descriptors are cached in the snapshot; fetch what you need:
-//! let snap = client.snapshot().await;
+//! let snap = client.snapshot();
 //! for (id, data) in &snap.controllers {
 //!     println!("{:?} = {}", id, data.fingerprint());
 //! }

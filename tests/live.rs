@@ -77,7 +77,7 @@ async fn synced_devices(client: &Client) -> Vec<(DeviceId, Arc<ControllerData>, 
         "refresh must leave every device id with a descriptor, failed: {:?}",
         report.failed
     );
-    let snap = client.snapshot().await;
+    let snap = client.snapshot();
     let devices: Vec<(DeviceId, Arc<ControllerData>, Arc<[Color]>)> = snap
         .ids
         .iter()
@@ -187,7 +187,6 @@ async fn readback(
 ) -> Readback {
     let before = client
         .snapshot()
-        .await
         .colors(id)
         .map(|c| c.to_vec())
         .unwrap_or_default();
@@ -196,7 +195,6 @@ async fn readback(
     loop {
         let colors = client
             .snapshot()
-            .await
             .colors(id)
             .map(|c| c.to_vec())
             .unwrap_or_default();
@@ -225,7 +223,7 @@ async fn live_connect_and_device_ids_unique() {
     // Read-only: no lock needed.
     let client = connect().await;
 
-    let ids = client.device_ids().await;
+    let ids = client.device_ids();
     let unique: HashSet<_> = ids.iter().copied().collect();
     assert_eq!(
         unique.len(),
@@ -242,7 +240,7 @@ async fn live_server_flags_and_local_status() {
     // Read-only: no lock needed.
     let client = connect().await;
 
-    let flags = client.server_flags().await;
+    let flags = client.server_flags();
     assert!(
         flags & server_flag::SUPPORTS_RGBCONTROLLER != 0,
         "server did not advertise SUPPORTS_RGBCONTROLLER (flags = {flags:#x})"
@@ -263,7 +261,7 @@ async fn live_sync_controllers_and_find() {
 
     assert_eq!(
         devices.len(),
-        client.device_ids().await.len(),
+        client.device_ids().len(),
         "cache size does not match device_ids()"
     );
 
@@ -431,7 +429,7 @@ async fn live_profile_roundtrip() {
         println!("live: not a local client — profile test skipped");
         return;
     }
-    if client.server_flags().await & server_flag::SUPPORTS_PROFILEMANAGER == 0 {
+    if client.server_flags() & server_flag::SUPPORTS_PROFILEMANAGER == 0 {
         println!("live: server doesn't support ProfileManager — skipped");
         return;
     }
@@ -488,7 +486,7 @@ async fn live_log_manager_roundtrip() {
     let _g = live_lock().lock().await;
     let client = connect().await;
 
-    if client.server_flags().await & server_flag::SUPPORTS_LOGMANAGER == 0 {
+    if client.server_flags() & server_flag::SUPPORTS_LOGMANAGER == 0 {
         println!("live: server doesn't support LogManager — skipped");
         return;
     }
@@ -508,7 +506,7 @@ async fn live_plugin_list() {
     // Read-only: no lock needed.
     let client = connect().await;
 
-    if client.server_flags().await & server_flag::SUPPORTS_PLUGINMANAGER == 0 {
+    if client.server_flags() & server_flag::SUPPORTS_PLUGINMANAGER == 0 {
         println!("live: server doesn't support PluginManager — skipped");
         return;
     }
@@ -529,7 +527,7 @@ async fn live_device_info_queries() {
     // Read-only: no lock needed.
     let client = connect().await;
 
-    if client.server_flags().await & server_flag::SUPPORTS_DEVICE_INFO == 0 {
+    if client.server_flags() & server_flag::SUPPORTS_DEVICE_INFO == 0 {
         println!("live: server doesn't support device info queries — skipped");
         return;
     }
@@ -556,9 +554,9 @@ async fn live_reconnect_preserves_device_list() {
     let _g = live_lock().lock().await;
     let client = connect().await;
 
-    let before = client.device_ids().await.to_vec();
+    let before = client.device_ids().to_vec();
     client.reconnect().await.unwrap();
-    let after = client.device_ids().await.to_vec();
+    let after = client.device_ids().to_vec();
 
     assert_eq!(before, after, "device list changed across reconnect");
 
@@ -573,7 +571,7 @@ async fn live_resync_fingerprints_stable() {
     client.refresh_device_ids().await.unwrap();
 
     let before: Vec<(DeviceId, openrgb_rs_helper::fingerprint::DeviceFingerprint)> = {
-        let snap = client.snapshot().await;
+        let snap = client.snapshot();
         snap.ids
             .iter()
             .filter_map(|id| snap.controller(*id).map(|d| (*id, d.fingerprint())))
@@ -594,11 +592,11 @@ async fn live_resync_fingerprints_stable() {
     // Trigger rescan and wait for completion.
     client.rescan_devices().await.unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let mut rx = client.subscribe();
+    let mut stream = client.event_stream();
     let mut complete = false;
     while tokio::time::Instant::now() < deadline && !complete {
         let ev = tokio::select! {
-            ev = rx.recv() => ev,
+            ev = stream.next() => ev,
             _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
         };
         match ev {
@@ -619,7 +617,7 @@ async fn live_resync_fingerprints_stable() {
     let changes = client.resync().await.unwrap();
 
     let after: Vec<(DeviceId, openrgb_rs_helper::fingerprint::DeviceFingerprint)> = {
-        let snap = client.snapshot().await;
+        let snap = client.snapshot();
         snap.ids
             .iter()
             .filter_map(|id| snap.controller(*id).map(|d| (*id, d.fingerprint())))
@@ -662,7 +660,7 @@ async fn live_settings_manager_roundtrip() {
     let _g = live_lock().lock().await;
     let client = connect().await;
 
-    if client.server_flags().await & server_flag::SUPPORTS_SETTINGSMANAGER == 0 {
+    if client.server_flags() & server_flag::SUPPORTS_SETTINGSMANAGER == 0 {
         println!("live: server doesn't support SettingsManager — skipped");
         return;
     }

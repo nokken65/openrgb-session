@@ -654,7 +654,7 @@ impl Actor {
         };
         self.server_flags = flags;
         self.generation += 1;
-        self.shared.stats.reconnects.fetch_add(1, Ordering::Relaxed);
+        self.shared.stats.connects.fetch_add(1, Ordering::Relaxed);
 
         self.read = Some(read);
         self.write = Some(write);

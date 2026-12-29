@@ -27,23 +27,23 @@ async fn main() -> Result<(), Error> {
 
     let client = Client::connect_with(SessionConfig::new(addr)).await?;
 
-    let flags = client.server_flags().await;
+    let flags = client.server_flags();
     println!("server_flags = {flags:#x}");
     println!("local_client = {}", client.is_local_client().await);
 
     // ── Rescan + wait for DetectionComplete ───────────────────────────
     println!("\n[rescan] requesting device rescan...");
-    let ids_before = client.device_ids().await.to_vec();
+    let ids_before = client.device_ids().to_vec();
     // Subscribe *before* triggering the rescan: the broadcast channel
     // doesn't replay, so DetectionStarted (which can fire the instant the
     // rescan command is processed) would be missed if we subscribed after.
-    let mut rx = client.subscribe();
+    let mut stream = client.event_stream();
     client.rescan_devices().await?;
     let mut saw_complete = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while tokio::time::Instant::now() < deadline && !saw_complete {
         let ev = tokio::select! {
-            ev = rx.recv() => ev,
+            ev = stream.next() => ev,
             _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
         };
         match ev {
@@ -73,11 +73,11 @@ async fn main() -> Result<(), Error> {
     }
 
     client.refresh_device_ids().await?;
-    let ids_after = client.device_ids().await.to_vec();
+    let ids_after = client.device_ids().to_vec();
     if ids_before != ids_after {
         println!("  device IDs changed: {ids_before:?} -> {ids_after:?}");
     }
-    let snap = client.snapshot().await;
+    let snap = client.snapshot();
     println!("  {} controller(s) in cache", snap.controllers.len());
 
     // ── Device info queries ──────────────────────────────────────────
@@ -149,10 +149,10 @@ async fn main() -> Result<(), Error> {
 
         let mut entries = 0;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        let mut rx = client.subscribe();
+        let mut stream = client.event_stream();
         while tokio::time::Instant::now() < deadline {
             let ev = tokio::select! {
-                ev = rx.recv() => ev,
+                ev = stream.next() => ev,
                 _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
             };
             match ev {

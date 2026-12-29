@@ -40,10 +40,6 @@ pub enum ProtocolError {
         max: u32,
     },
 
-    /// Boolean field had a value other than 0 or 1.
-    #[error("invalid boolean value {0}, expected 0 or 1")]
-    InvalidBool(u8),
-
     /// String is too long for its length prefix.
     ///
     /// `prefix` names the wire field that couldn't hold the length
@@ -75,6 +71,22 @@ pub enum ProtocolError {
     DataSizeMismatch {
         /// Size declared by the payload's leading field.
         declared: u32,
+        /// Size actually observed.
+        actual: u32,
+    },
+
+    /// Wire body length doesn't match the fixed size the packet format
+    /// requires.
+    ///
+    /// Distinct from [`ProtocolError::DataSizeMismatch`]: that variant is
+    /// about a payload's own leading `data_size` field disagreeing with
+    /// the bytes that follow it; this one is about the body itself being
+    /// the wrong size for a fixed-format packet (e.g. a truncated
+    /// `SetServerFlags`).
+    #[error("invalid body length: {actual} bytes (expected {expected})")]
+    InvalidLength {
+        /// Size the packet format requires.
+        expected: u32,
         /// Size actually observed.
         actual: u32,
     },

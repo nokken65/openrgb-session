@@ -92,32 +92,36 @@ impl Client {
     }
 
     /// Current snapshot (O(1) `Arc` clone).
-    pub async fn snapshot(&self) -> Arc<Snapshot> {
+    ///
+    /// Synchronous: the snapshot lives in a wait-free store, so reading
+    /// it never parks — no reason to make callers `.await` a value that
+    /// is already in hand.
+    pub fn snapshot(&self) -> Arc<Snapshot> {
         self.snap()
     }
 
     /// Known device IDs (from the latest snapshot).
-    pub async fn device_ids(&self) -> Arc<[DeviceId]> {
+    pub fn device_ids(&self) -> Arc<[DeviceId]> {
         self.snap().ids.clone()
     }
 
     /// Cached controller descriptor, if present.
-    pub async fn cached_controller(&self, id: DeviceId) -> Option<Arc<ControllerData>> {
+    pub fn cached_controller(&self, id: DeviceId) -> Option<Arc<ControllerData>> {
         self.snap().controller(id)
     }
 
     /// Freshness of a device's cached layout.
-    pub async fn freshness(&self, id: DeviceId) -> Option<Freshness> {
+    pub fn freshness(&self, id: DeviceId) -> Option<Freshness> {
         self.snap().freshness(id)
     }
 
     /// Server capability flags from the latest snapshot.
-    pub async fn server_flags(&self) -> u32 {
+    pub fn server_flags(&self) -> u32 {
         self.snap().server_flags
     }
 
     /// Session generation (bumped on every reconnect).
-    pub async fn generation(&self) -> u64 {
+    pub fn generation(&self) -> u64 {
         self.snap().generation
     }
 
@@ -127,15 +131,6 @@ impl Client {
     }
 
     // ── Events ──────────────────────────────────────────────────────────
-
-    /// Subscribe to event notifications.
-    ///
-    /// Best-effort: the actor has already applied event *semantics* to the
-    /// snapshot before broadcasting, so a missed notification never means
-    /// a missed state change — only a missed heads-up.
-    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
-        self.shared.events.subscribe()
-    }
 
     /// Start an independent event stream — see [`EventStream`].
     ///
@@ -222,7 +217,7 @@ impl Client {
         &self,
         device: DeviceId,
     ) -> Result<Arc<ControllerData>, Error> {
-        let snap = self.snapshot().await;
+        let snap = self.snapshot();
         if matches!(snap.freshness(device), Some(Freshness::Stale) | None)
             || !snap.controllers.contains_key(&device)
         {
@@ -352,7 +347,7 @@ impl Client {
     /// can produce collisions — ambiguity is surfaced, never resolved
     /// silently.
     pub async fn find_all_by_fingerprint(&self, fp: &DeviceFingerprint) -> Vec<DeviceId> {
-        let snap = self.snapshot().await;
+        let snap = self.snapshot();
         // Scan cached controllers in *ID order* so the result is stable.
         // The exact fingerprint index lives in the actor and is rebuilt on
         // every cache change; this snapshot scan is O(n) but n is the

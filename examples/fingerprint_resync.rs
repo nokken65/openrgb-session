@@ -27,7 +27,7 @@ async fn main() -> Result<(), Error> {
     let client = Client::connect_with(SessionConfig::new(addr)).await?;
 
     println!("initial fingerprint map:");
-    let snap = client.snapshot().await;
+    let snap = client.snapshot();
     for (id, data) in snap
         .ids
         .iter()
@@ -51,7 +51,7 @@ async fn main() -> Result<(), Error> {
         // Subscribe before triggering the rescan: the broadcast channel
         // doesn't replay, and detection events can start firing the instant
         // the rescan command is processed.
-        let mut rx = client.subscribe();
+        let mut stream = client.event_stream();
         client.rescan_devices().await?;
 
         // Wait for DetectionComplete. Intermediate DeviceListUpdated events
@@ -60,7 +60,7 @@ async fn main() -> Result<(), Error> {
         let mut complete = false;
         while tokio::time::Instant::now() < deadline && !complete {
             let ev = tokio::select! {
-                ev = rx.recv() => ev,
+                ev = stream.next() => ev,
                 _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
             };
             match ev {
@@ -93,7 +93,7 @@ async fn main() -> Result<(), Error> {
         print_changes(&changes);
 
         println!("\ncurrent fingerprint map:");
-        let snap = client.snapshot().await;
+        let snap = client.snapshot();
         for (id, data) in snap
             .ids
             .iter()

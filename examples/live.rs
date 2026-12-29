@@ -22,7 +22,7 @@ async fn main() -> Result<(), Error> {
     println!("Connecting to {addr}...");
     let client = Client::connect_with(SessionConfig::new(addr)).await?;
 
-    let ids: Vec<_> = client.device_ids().await.to_vec();
+    let ids: Vec<_> = client.device_ids().to_vec();
     println!("Found {} controller(s): {:?}", ids.len(), ids);
 
     if ids.is_empty() {
@@ -47,7 +47,7 @@ async fn main() -> Result<(), Error> {
         );
         println!("  zones:       {}", data.zones.len());
         println!("  leds:        {}", data.leds.len());
-        if let Some(colors) = client.snapshot().await.colors(id) {
+        if let Some(colors) = client.snapshot().colors(id) {
             println!("  colors:      {}", colors.len());
         }
         controllers.push((id, data.leds.len()));

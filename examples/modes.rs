@@ -22,7 +22,7 @@ async fn main() -> Result<(), Error> {
 
     // Snapshot first; write methods fetch descriptors on demand when a
     // device's geometry is missing or stale.
-    let snap = client.snapshot().await;
+    let snap = client.snapshot();
     let devices: Vec<(DeviceId, std::sync::Arc<openrgb_rs_helper::ControllerData>)> = snap
         .ids
         .iter()

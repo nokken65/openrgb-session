@@ -21,7 +21,7 @@ async fn main() -> Result<(), Error> {
 
     let client = Client::connect_with(SessionConfig::new(addr)).await?;
 
-    let snap = client.snapshot().await;
+    let snap = client.snapshot();
     println!("cached controllers ({}):", snap.controllers.len());
     for (id, data) in snap
         .ids
@@ -61,11 +61,11 @@ async fn main() -> Result<(), Error> {
 
     // ── Reconnect ─────────────────────────────────────────────────────
     println!("\nreconnecting...");
-    let ids_before = client.device_ids().await.to_vec();
-    let gen_before = client.generation().await;
+    let ids_before = client.device_ids().to_vec();
+    let gen_before = client.generation();
     client.reconnect().await?;
-    let ids_after = client.device_ids().await.to_vec();
-    let gen_after = client.generation().await;
+    let ids_after = client.device_ids().to_vec();
+    let gen_after = client.generation();
     println!(
         "reconnected (generation {gen_before} -> {gen_after}): {} device(s) \
          (IDs before={ids_before:?}, after={ids_after:?})",
@@ -76,7 +76,7 @@ async fn main() -> Result<(), Error> {
     // The actor resyncs by fingerprint after a reconnect, so descriptors
     // are refetched automatically; layout-dependent writes fetch what is
     // missing or stale on demand.
-    let snap = client.snapshot().await;
+    let snap = client.snapshot();
     if let Some((id, data)) = snap
         .ids
         .iter()

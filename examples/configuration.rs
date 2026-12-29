@@ -23,7 +23,7 @@ async fn main() -> Result<(), Error> {
 
     let client = Client::connect_with(SessionConfig::new(addr)).await?;
 
-    let snap = client.snapshot().await;
+    let snap = client.snapshot();
     let devices: Vec<(DeviceId, std::sync::Arc<openrgb_rs_helper::ControllerData>)> = snap
         .ids
         .iter()

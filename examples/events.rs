@@ -1,9 +1,10 @@
 //! React to server-initiated events: profile changes, hotplug, signal updates.
 //!
-//! Demonstrates the subscription pattern: `subscribe()` returns a
-//! `broadcast::Receiver<Event>`. The actor applies event *semantics* to the
-//! snapshot before broadcasting, so a missed notification (Lagged) never
-//! means a missed state change — only a missed heads-up.
+//! Demonstrates the event-stream pattern: `event_stream()` returns an
+//! independent `EventStream` whose `next()` resolves with events. The
+//! actor applies event *semantics* to the snapshot before broadcasting,
+//! so a missed notification (a `Lagged` marker) never means a missed
+//! state change — only a missed heads-up.
 //!
 //! ```bash
 //! cargo run --example events
@@ -29,12 +30,12 @@ async fn main() -> Result<(), Error> {
 
     println!(
         "Connected. Watching events on {} device(s). Ctrl+C to stop.",
-        client.device_ids().await.len()
+        client.device_ids().len()
     );
 
-    let mut rx = client.subscribe();
+    let mut stream = client.event_stream();
     loop {
-        match rx.recv().await {
+        match stream.next().await {
             // The actor announced its own exit: stop instead of
             // waiting on a dead session.
             Ok(Event::SessionClosed) => {
@@ -76,7 +77,7 @@ async fn handle(client: &Client, event: Event) -> Result<(), Error> {
             }
             // The actor applied the new descriptor to the snapshot already;
             // reading `cached_controller` shows the fresh state.
-            if let Some(data) = client.cached_controller(device_id).await {
+            if let Some(data) = client.cached_controller(device_id) {
                 println!(
                     "[event] {device_id:?} now: {} modes, {} zones",
                     data.modes.len(),

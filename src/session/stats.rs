@@ -10,8 +10,8 @@ use crate::session::errors::SessionFault;
 /// Atomic operation counters (observability without a metrics framework).
 #[derive(Debug, Default)]
 pub struct Stats {
-    /// Successful (re)connects.
-    pub reconnects: AtomicU64,
+    /// Successful connects, the first one included.
+    pub connects: AtomicU64,
     /// Session faults, one named counter per [`SessionFault`] variant.
     pub faults: FaultStats,
     /// LED frames replaced by a newer one before being sent.
@@ -69,7 +69,7 @@ impl Stats {
     /// Snapshot the counters.
     pub fn snapshot(&self) -> StatsSnapshot {
         StatsSnapshot {
-            reconnects: self.reconnects.load(Ordering::Relaxed),
+            connects: self.connects.load(Ordering::Relaxed),
             frames_coalesced: self.frames_coalesced.load(Ordering::Relaxed),
             bytes_tx: self.bytes_tx.load(Ordering::Relaxed),
             bytes_rx: self.bytes_rx.load(Ordering::Relaxed),
@@ -91,8 +91,8 @@ impl Stats {
 /// Plain-data view of the actor's atomic operation counters.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StatsSnapshot {
-    /// Successful (re)connects.
-    pub reconnects: u64,
+    /// Successful connects, the first one included.
+    pub connects: u64,
     /// Coalesced LED frames.
     pub frames_coalesced: u64,
     /// Bytes written.

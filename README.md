@@ -36,7 +36,7 @@ use openrgb_rs_helper::Color;
 async fn main() -> Result<(), Error> {
     let client = Client::connect_with(SessionConfig::new("127.0.0.1:6742")).await?;
 
-    let snap = client.snapshot().await;
+    let snap = client.snapshot();
     for id in snap.ids.iter() {
         if let Some(data) = snap.controller(*id) {
             println!("{}: {} LEDs", data.name, data.leds.len());
@@ -67,8 +67,8 @@ async fn main() -> Result<(), Error> {
 | **Plugins** | `plugin_list`, `plugin_specific` |
 | **Log manager** | `get_log_level`, `set_log_level`, `get_log_buffer`, `clear_log_buffer` |
 | **Device info** | `i2c_bus_info`, `hid_device_info`, `usb_device_info`, `serial_ports`, `usb_serial_ports`, `rescan_devices` |
-| **Events** | `subscribe`, `event_stream`, `Event::signal_update_colors`, `Event::signal_update_payload` |
-| **Stats** | `stats()` → `StatsSnapshot` (counters for bytes, faults, reconnects, etc.) |
+| **Events** | `event_stream`, `Event::signal_update_colors`, `Event::signal_update_payload` |
+| **Stats** | `stats()` → `StatsSnapshot` (counters for bytes, faults, connects, etc.) |
 | **Color utils** | `Color::from_hsv`, `lerp`, `gradient`, `scale`, `to_hex`, `from_hex`, `to_u32`, `from_u32`, named constants |
 | **Constants** | `device_type`, `mode_flag`, `controller_flag`, `zone_flag`, `segment_flag`, `client_flag`, `server_flag`, `signal_reason` |
 
@@ -156,9 +156,9 @@ that sends commands via mpsc and receives replies via oneshot.
   `resync()`. Event-driven reactions must therefore be **idempotent and
   reconcile against the snapshot** (pull), never trust that every event
   was delivered (push); after `Event::Lagged`, resync or re-read the
-  snapshot before acting. Subscribe with `client.subscribe()` or read
-  an independent fan-out stream with `client.event_stream()` (every
-  stream sees all events; slow consumers never block each other).
+  snapshot before acting. Read events with `client.event_stream()` —
+  an independent fan-out stream (every stream sees all events; slow
+  consumers never block each other).
 - **Fingerprints.** `DeviceId` is a per-session handle that can change after
   `rescan_devices`. Use `ControllerData::fingerprint()` (derived from
   serial/location/name) as a stable key across rescans. `resync()`
@@ -175,7 +175,7 @@ that sends commands via mpsc and receives replies via oneshot.
   the server.
 - **Fire-and-forget writes.** `set_leds`, `set_mode`, `set_custom_mode`, etc.
   don't wait for a server reply. The reply resolves once the frame was
-  accepted by the kernel (or coalesced away). Use `subscribe()` to catch
+  accepted by the kernel (or coalesced away). Use `event_stream()` to catch
   `SignalUpdate` / `Ack` when needed.
 
 ## Connection semantics
@@ -197,8 +197,7 @@ that sends commands via mpsc and receives replies via oneshot.
 - **Event overflow.** The broadcast channel is bounded (`event_capacity`,
   default 1024); on overflow the oldest events are dropped for lagging
   receivers, and `EventStream::next()` resolves with an
-  `Event::Lagged { count }` marker reporting how many were lost (raw
-  `subscribe()` callers see tokio's `RecvError::Lagged` instead).
+  `Event::Lagged { count }` marker reporting how many were lost.
   Because the actor applies event *semantics* to the snapshot before
   broadcasting, a missed notification never means a missed state
   change.
@@ -241,9 +240,9 @@ that sends commands via mpsc and receives replies via oneshot.
 - **Single connection.** One `Client` = one TCP stream (owned by the session
   actor). The `Client` handle is `Clone + Send + Sync`, so multiple tasks
   can share it freely — no mutex needed.
-- **`subscribe` / `event_stream` are cancel-safe.** They park on a broadcast
-  channel; dropping the future (or the stream) mid-wait loses nothing, so
-  they are safe to use in `tokio::select!`.
+- **`event_stream` is cancel-safe.** The stream parks on a broadcast
+  channel; dropping it (or a pending `next()`) mid-wait loses nothing,
+  so it is safe to use in `tokio::select!`.
 - **No v4/v5 support.** By design.
 - **`plugin_specific` returns raw bytes.** Reply format is plugin-defined;
   parsing is on the caller (see each plugin's SDK docs, e.g. Effects plugin).
@@ -275,7 +274,7 @@ async fn reconnect_with_backoff(client: &Client) {
     loop {
         match client.reconnect().await {
             Ok(()) => {
-                log::info!("reconnected, generation: {}", client.generation().await);
+                log::info!("reconnected, generation: {}", client.generation());
                 delay = Duration::from_secs(1); // reset
                 return; // or continue serving
             }

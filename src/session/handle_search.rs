@@ -30,7 +30,7 @@ impl Client {
     /// Syncs controller descriptors first when the cache is incomplete.
     pub async fn find_by_name(&self, name: &str) -> Result<Option<DeviceId>, Error> {
         self.ensure_cache_complete().await?;
-        let snap = self.snapshot().await;
+        let snap = self.snapshot();
         Ok(search_by_name(&snap, name))
     }
 
@@ -44,7 +44,7 @@ impl Client {
             return Ok(None);
         }
         self.ensure_cache_complete().await?;
-        let snap = self.snapshot().await;
+        let snap = self.snapshot();
         Ok(search_by_name_contains(&snap, substring))
     }
 
@@ -57,7 +57,7 @@ impl Client {
             return Ok(None);
         }
         self.ensure_cache_complete().await?;
-        let snap = self.snapshot().await;
+        let snap = self.snapshot();
         Ok(snap
             .controllers
             .iter()
@@ -72,7 +72,7 @@ impl Client {
     pub async fn find_by_type(&self, device_type: impl Into<i32>) -> Result<Vec<DeviceId>, Error> {
         let device_type = device_type.into();
         self.ensure_cache_complete().await?;
-        let snap = self.snapshot().await;
+        let snap = self.snapshot();
         Ok(snap
             .controllers
             .iter()
@@ -84,7 +84,7 @@ impl Client {
     /// Fetch descriptors for every known device ID so searches see the
     /// full picture. No-op when the cache already covers all IDs.
     async fn ensure_cache_complete(&self) -> Result<(), Error> {
-        let snap = self.snapshot().await;
+        let snap = self.snapshot();
         let missing = snap.ids.iter().any(|id| !snap.controllers.contains_key(id));
         if !missing {
             return Ok(());

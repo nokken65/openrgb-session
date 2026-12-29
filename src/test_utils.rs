@@ -14,7 +14,7 @@
 //! let mut cfg = SessionConfig::default();
 //! cfg.addr = server.addr().into();
 //! let client = Client::connect_with(cfg).await?;
-//! assert_eq!(client.device_ids().await.as_ref(), &[DeviceId(1)]);
+//! assert_eq!(client.device_ids().as_ref(), &[DeviceId(1)]);
 //!
 //! // Inject an event, verify client sees it:
 //! server.emit_device_list_updated().await?;
@@ -676,10 +676,7 @@ mod tests {
             .await;
 
         let client = Client::connect_with(cfg(&server)).await.unwrap();
-        assert_eq!(
-            client.device_ids().await.as_ref(),
-            &[DeviceId(1), DeviceId(2)]
-        );
+        assert_eq!(client.device_ids().as_ref(), &[DeviceId(1), DeviceId(2)]);
 
         let kb = client.controller_data(DeviceId(1)).await.unwrap();
         assert_eq!(kb.name, "Keyboard");
@@ -710,11 +707,11 @@ mod tests {
 
         let client = Client::connect_with(cfg(&server)).await.unwrap();
         // Subscribe BEFORE emitting so the event is captured (broadcast has no replay).
-        let mut rx = client.subscribe();
+        let mut stream = client.event_stream();
 
         server.emit_device_list_updated().await.unwrap();
 
-        let ev = rx.recv().await.unwrap();
+        let ev = stream.next().await.unwrap();
         assert!(matches!(ev, Event::DeviceListUpdated));
 
         server.shutdown().await;
@@ -729,7 +726,7 @@ mod tests {
             .await;
 
         let client = Client::connect_with(cfg(&server)).await.unwrap();
-        let mut rx = client.subscribe();
+        let mut stream = client.event_stream();
 
         let colors = [Color::new(255, 0, 0), Color::new(0, 255, 0)];
         server
@@ -737,7 +734,7 @@ mod tests {
             .await
             .unwrap();
 
-        let ev = rx.recv().await.unwrap();
+        let ev = stream.next().await.unwrap();
         let parsed = ev.signal_update_colors().unwrap();
         assert_eq!(parsed, colors);
 
@@ -753,13 +750,13 @@ mod tests {
             .await;
 
         let client = Client::connect_with(cfg(&server)).await.unwrap();
-        assert_eq!(client.device_ids().await.as_ref(), &[DeviceId(1)]);
+        assert_eq!(client.device_ids().as_ref(), &[DeviceId(1)]);
 
         server.disconnect().await;
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         client.reconnect().await.unwrap();
-        assert_eq!(client.device_ids().await.as_ref(), &[DeviceId(1)]);
+        assert_eq!(client.device_ids().as_ref(), &[DeviceId(1)]);
 
         server.shutdown().await;
     }
@@ -1015,11 +1012,7 @@ mod tests {
         server.state().add_device(DeviceId(1), data).await;
         let client = Client::connect_with(cfg(&server)).await.unwrap();
         assert_eq!(
-            client
-                .cached_controller(DeviceId(1))
-                .await
-                .unwrap()
-                .active_mode,
+            client.cached_controller(DeviceId(1)).unwrap().active_mode,
             7
         );
 
@@ -1037,13 +1030,7 @@ mod tests {
 
         let mut patched = false;
         for _ in 0..400 {
-            if client
-                .cached_controller(DeviceId(1))
-                .await
-                .unwrap()
-                .active_mode
-                == 0
-            {
+            if client.cached_controller(DeviceId(1)).unwrap().active_mode == 0 {
                 patched = true;
                 break;
             }
@@ -1108,13 +1095,7 @@ mod tests {
 
         let mut patched = false;
         for _ in 0..400 {
-            if client
-                .cached_controller(DeviceId(1))
-                .await
-                .unwrap()
-                .active_mode
-                != 7
-            {
+            if client.cached_controller(DeviceId(1)).unwrap().active_mode != 7 {
                 patched = true;
                 break;
             }
@@ -1128,11 +1109,7 @@ mod tests {
         // clobber the patch with the rejected index.
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(
-            client
-                .cached_controller(DeviceId(1))
-                .await
-                .unwrap()
-                .active_mode,
+            client.cached_controller(DeviceId(1)).unwrap().active_mode,
             0,
             "the rejected switch clobbered the cached active_mode"
         );
@@ -1152,7 +1129,7 @@ mod tests {
         // the cache ends up without it.
         server.state().withhold_descriptor(DeviceId(1)).await;
         let client = Client::connect_with(cfg(&server)).await.unwrap();
-        assert!(client.device_ids().await.contains(&DeviceId(1)));
+        assert!(client.device_ids().contains(&DeviceId(1)));
 
         // The fetch works now; set_mode must re-fetch on its own
         // (no prior controller_data() call — the cache is still empty).
@@ -1211,7 +1188,7 @@ mod tests {
         );
         assert_eq!(report.failed[0].0, DeviceId(2));
         // The healthy device is cached despite its neighbour failing.
-        let snap = client.snapshot().await;
+        let snap = client.snapshot();
         assert!(snap.controllers.contains_key(&DeviceId(1)));
         assert!(!snap.controllers.contains_key(&DeviceId(2)));
 
@@ -1653,7 +1630,7 @@ mod tests {
 
         let client = Client::connect_with(cfg(&server)).await.unwrap();
 
-        let snap = client.snapshot().await;
+        let snap = client.snapshot();
         let c = snap
             .controller(DeviceId(1))
             .expect("descriptor must be fetched during connect");
@@ -1694,7 +1671,7 @@ mod tests {
             .await;
         client.refresh_device_ids().await.unwrap();
 
-        let snap = client.snapshot().await;
+        let snap = client.snapshot();
         let c = snap
             .controller(DeviceId(7))
             .expect("refresh must fetch the new descriptor");
@@ -1724,14 +1701,14 @@ mod tests {
         server.state().withhold_descriptor(DeviceId(1)).await;
         server.state().withhold_descriptor(DeviceId(2)).await;
         let client = Client::connect_with(cfg(&server)).await.unwrap();
-        let snap = client.snapshot().await;
+        let snap = client.snapshot();
         assert!(snap.controllers.is_empty());
         drop(snap);
 
         server.state().release_descriptor(DeviceId(1)).await;
         let data = client.controller_data(DeviceId(1)).await.unwrap();
         assert_eq!(data.leds.len(), 2);
-        let snap = client.snapshot().await;
+        let snap = client.snapshot();
         assert!(
             snap.controllers.contains_key(&DeviceId(1)),
             "the single-fetch reply must see the cached descriptor"
@@ -1744,7 +1721,7 @@ mod tests {
         server.state().release_descriptor(DeviceId(2)).await;
         let found = client.find_by_name("MS").await.unwrap();
         assert_eq!(found, Some(DeviceId(2)));
-        let snap = client.snapshot().await;
+        let snap = client.snapshot();
         assert!(
             snap.controllers.contains_key(&DeviceId(2)),
             "the batch reply must see the cached descriptors"

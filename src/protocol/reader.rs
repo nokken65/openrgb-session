@@ -71,15 +71,6 @@ impl<'a> ByteReader<'a> {
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    /// Read a boolean byte; errors on any value other than 0 or 1.
-    pub fn read_bool(&mut self) -> Result<bool, ProtocolError> {
-        match self.read_u8()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            other => Err(ProtocolError::InvalidBool(other)),
-        }
-    }
-
     /// Read a `u16`-length-prefixed string (null-terminated; the length
     /// includes the terminator).
     ///
@@ -254,15 +245,6 @@ mod tests {
         let colors = r.read_colors(2).unwrap();
         assert_eq!(colors[0], Color::new(255, 0, 0));
         assert_eq!(colors[1], Color::new(0, 255, 0));
-    }
-
-    #[test]
-    fn bool_rejects_non_binary() {
-        let mut r = ByteReader::new(&[2]);
-        assert!(matches!(
-            r.read_bool().unwrap_err(),
-            ProtocolError::InvalidBool(2)
-        ));
     }
 
     #[test]

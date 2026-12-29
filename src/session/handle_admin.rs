@@ -18,8 +18,7 @@ use crate::protocol::packets::{
 use crate::protocol::{ByteReader, ByteWriter, DeviceId, PacketId};
 
 use crate::session::errors::{Error, ValidationError};
-use crate::session::handle::Client;
-use tokio::sync::broadcast;
+use crate::session::handle::{Client, EventStream};
 
 /// How long profile-load helpers wait for the server's confirmation
 /// (`ProfileLoaded` / `ActiveProfileChanged`) before re-syncing
@@ -33,7 +32,7 @@ impl Client {
     /// clients fail fast with `ValidationError::NotLocalClient` instead of
     /// paying a round-trip for the server's error ACK.
     pub async fn is_local_client(&self) -> bool {
-        self.server_flags().await & server_flag::LOCAL_CLIENT != 0
+        self.server_flags() & server_flag::LOCAL_CLIENT != 0
     }
 
     /// Fail fast unless the server granted local-client status.
@@ -96,12 +95,12 @@ impl Client {
     /// Per-device re-fetch problems are reported in the log (healthy
     /// devices are still cached); a session fault propagates.
     pub async fn load_profile_and_refresh(&self, name: &str) -> Result<(), Error> {
-        let mut rx = self.subscribe();
+        let mut stream = self.event_stream();
         self.send_load_profile(name).await?;
-        self.wait_for_profile_confirmation(&mut rx).await;
+        self.wait_for_profile_confirmation(&mut stream).await;
         // Re-fetch every known descriptor so the snapshot reflects the
         // profile's state.
-        let ids: Vec<DeviceId> = self.device_ids().await.to_vec();
+        let ids: Vec<DeviceId> = self.device_ids().to_vec();
         let failed = self.controller_data_batch(ids).await?;
         for (id, e) in &failed {
             log::warn!("profile refresh: descriptor re-fetch failed for {id:?}: {e}");
@@ -114,7 +113,7 @@ impl Client {
     /// that write LEDs directly afterwards.
     pub async fn load_profile_and_force_custom(&self, name: &str) -> Result<(), Error> {
         self.load_profile_and_refresh(name).await?;
-        let ids: Vec<DeviceId> = self.device_ids().await.to_vec();
+        let ids: Vec<DeviceId> = self.device_ids().to_vec();
         for id in ids {
             self.set_custom_mode(id).await?;
         }
@@ -131,18 +130,18 @@ impl Client {
     }
 
     /// Wait for the server's profile-load confirmation on an existing
-    /// subscription.
+    /// event stream.
     ///
-    /// The subscription must be created *before* the load request is
-    /// sent: the broadcast has no replay, so a confirmation arriving
-    /// between the send and the subscribe would be lost, and the wait
-    /// would burn its whole timeout for nothing.
+    /// The stream must be created *before* the load request is sent: the
+    /// broadcast has no replay, so a confirmation arriving between the
+    /// send and the stream creation would be lost, and the wait would
+    /// burn its whole timeout for nothing.
     ///
     /// Returns `true` when `ProfileLoaded` or `ActiveProfileChanged`
     /// arrived within [`PROFILE_LOAD_TIMEOUT`]. Other events don't count
     /// as confirmation; a timeout logs a warning and returns `false` —
     /// the caller may still re-sync on a best-effort basis.
-    async fn wait_for_profile_confirmation(&self, rx: &mut broadcast::Receiver<Event>) -> bool {
+    async fn wait_for_profile_confirmation(&self, stream: &mut EventStream) -> bool {
         let deadline = tokio::time::Instant::now() + PROFILE_LOAD_TIMEOUT;
         loop {
             let now = tokio::time::Instant::now();
@@ -153,16 +152,18 @@ impl Client {
             let sleep = tokio::time::sleep_until(deadline.min(now + Duration::from_millis(100)));
             tokio::pin!(sleep);
             tokio::select! {
-                ev = rx.recv() => {
+                ev = stream.next() => {
                     match ev {
                         Ok(Event::ProfileLoaded(_)) | Ok(Event::ActiveProfileChanged(_)) => {
                             return true;
                         }
+                        // Anything else — including the Lagged marker,
+                        // whose dropped slots are not a confirmation —
+                        // is not a confirmation: keep waiting. An Err
+                        // means the event channel closed and the session
+                        // is gone.
                         Ok(_) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
-                        // This private subscription lagged; a lagged slot
-                        // is not a confirmation — keep waiting.
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => return false,
                     }
                 }
                 _ = &mut sleep => {

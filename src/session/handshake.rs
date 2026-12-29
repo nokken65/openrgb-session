@@ -149,8 +149,8 @@ async fn wait_for_server_flags(
         let (header, body) = framing::read_frame(read).await?;
         if header.packet_id == PacketId::SetServerFlags {
             if body.len() != 4 {
-                return Err(Error::Protocol(ProtocolError::DataSizeMismatch {
-                    declared: 4,
+                return Err(Error::Protocol(ProtocolError::InvalidLength {
+                    expected: 4,
                     actual: body.len() as u32,
                 }));
             }

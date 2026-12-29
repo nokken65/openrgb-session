@@ -34,29 +34,32 @@
 //! # use openrgb_rs_helper::Event;
 //! # async fn example(client: &Client) -> Result<(), Error> {
 //! // Subscribe first: the actor applies event semantics to the snapshot
-//! // itself; the broadcast stream is a best-effort heads-up.
-//! let mut rx = client.subscribe();
+//! // itself; the event stream is a best-effort heads-up.
+//! let mut stream = client.event_stream();
 //! loop {
-//!     match rx.recv().await {
+//!     match stream.next().await {
 //!         Ok(Event::DeviceListUpdated) => {
 //!             // Pure heads-up: this event carries no state and the
 //!             // actor does not apply it, so the snapshot's ID list is
 //!             // unchanged. Re-sync before trusting the device set.
 //!             client.resync().await?;
-//!             let snap = client.snapshot().await;
+//!             let snap = client.snapshot();
 //!             println!("{} device(s)", snap.ids.len());
 //!         }
 //!         Ok(Event::SignalUpdate { device_id, .. }) => {
 //!             // The actor applied the new state already: a full
 //!             // descriptor for most reasons, or the new LED colors
 //!             // for UPDATELEDS.
-//!             if let Some(data) = client.cached_controller(device_id).await {
+//!             if let Some(data) = client.cached_controller(device_id) {
 //!                 println!("{device_id}: {} modes", data.modes.len());
 //!             }
 //!         }
+//!         // Everything else — including the Lagged marker for a
+//!         // stream that fell behind (re-sync before trusting the
+//!         // view) — needs no special handling here.
 //!         Ok(_) => {}
-//!         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-//!         Err(_) => continue,
+//!         // The event channel closed: the session is over.
+//!         Err(_) => break,
 //!     }
 //!     // ... do normal work (set_leds, mode changes, etc.)
 //! }
@@ -248,9 +251,7 @@ pub enum Event {
     /// [`EventStream::next`](crate::session::EventStream::next)
     /// resolves with this marker instead of an I/O error so consumers
     /// know their view may be incomplete and should re-sync (e.g. call
-    /// [`refresh_device_ids`] or re-fetch controller data). Callers
-    /// reading the raw [`Client::subscribe`](crate::session::Client::subscribe)
-    /// channel get tokio's `RecvError::Lagged` instead.
+    /// [`refresh_device_ids`] or re-fetch controller data).
     ///
     /// Per the module's consistency contract, the
     /// snapshot remains the source of truth: after a lag, reconcile
@@ -272,8 +273,7 @@ pub enum Event {
     /// `auto_reconnect` disabled.
     ///
     /// Without it, a consumer waiting on an
-    /// [`event stream`](crate::session::Client::event_stream) (or a raw
-    /// [`subscribe`](crate::session::Client::subscribe) channel) would
+    /// [`event stream`](crate::session::Client::event_stream) would
     /// hang forever after the actor dies: the broadcast sender is kept
     /// alive by every `Client` handle, so the channel never reports
     /// `Closed` while the caller still holds one. Receiving this event
