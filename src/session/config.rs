@@ -90,10 +90,12 @@ pub struct SessionConfig {
     /// Largest incoming frame the client will accept, in bytes. A frame
     /// whose header claims more fails the session *before* its payload
     /// buffer is allocated, so a bogus (or hostile) header cannot make
-    /// the client allocate arbitrary memory. Defaults to the protocol's
-    /// wire limit ([`MAX_PACKET_SIZE`](crate::protocol::MAX_PACKET_SIZE));
-    /// lower it to tighten the memory bound, raise it never — values
-    /// above the wire limit are clamped down to it.
+    /// the client allocate arbitrary memory. Applies from the very
+    /// first frame — the negotiation handshake included. Defaults to
+    /// the protocol's wire limit
+    /// ([`MAX_PACKET_SIZE`](crate::protocol::MAX_PACKET_SIZE)); lower
+    /// it to tighten the memory bound, raise it never — values above
+    /// the wire limit are clamped down to it.
     pub max_frame_size: u32,
     /// Command-channel capacity. The channel is bounded: a
     /// slow or busy actor applies backpressure to senders instead of
@@ -178,9 +180,10 @@ impl SessionConfig {
 
     /// Set the largest accepted incoming frame (see
     /// [`max_frame_size`](Self::max_frame_size)). Values above the
-    /// protocol's wire limit are effectively treated as that limit.
+    /// protocol's wire limit are clamped down to it, so the field
+    /// always holds the effective limit.
     pub fn with_max_frame_size(mut self, max: u32) -> Self {
-        self.max_frame_size = max;
+        self.max_frame_size = max.min(MAX_PACKET_SIZE);
         self
     }
 

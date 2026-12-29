@@ -21,6 +21,11 @@ pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Run the full handshake over a freshly connected socket pair.
 ///
+/// `max_frame_size` is the session's configured incoming-frame cap:
+/// negotiation frames are held to the same bound as steady state, so a
+/// hostile server cannot make the client allocate a huge payload
+/// *before* the cap would first apply.
+///
 /// Returns the server's capability flags **and** every frame that was
 /// not the expected reply along the way (server pushes that arrived
 /// mid-negotiation, e.g. `SetServerName`). The caller replays them
@@ -32,6 +37,7 @@ pub(crate) async fn run_handshake(
     write: &mut OwnedWriteHalf,
     client_name: &str,
     client_flags: u32,
+    max_frame_size: u32,
 ) -> Result<(u32, Vec<(Header, Vec<u8>)>), Error> {
     // Frames skipped while waiting for the expected replies — replayed
     // by the actor after the handshake.
@@ -48,6 +54,7 @@ pub(crate) async fn run_handshake(
         DeviceId(0),
         &payload,
         &mut skipped,
+        max_frame_size,
     )
     .await?;
     if reply.len() != 4 {
@@ -80,7 +87,7 @@ pub(crate) async fn run_handshake(
     let payload = w.into_bytes();
     write_frame(write, PacketId::SetClientFlags, DeviceId(0), &payload).await?;
 
-    let flags = wait_for_server_flags(read, &mut skipped).await?;
+    let flags = wait_for_server_flags(read, &mut skipped, max_frame_size).await?;
     Ok((flags, skipped))
 }
 
@@ -119,10 +126,11 @@ pub(crate) async fn request_raw(
     device: DeviceId,
     payload: &[u8],
     skipped: &mut Vec<(Header, Vec<u8>)>,
+    max_frame_size: u32,
 ) -> Result<Vec<u8>, Error> {
     write_frame(write, packet, device, payload).await?;
     loop {
-        let (header, body) = framing::read_frame(read).await?;
+        let (header, body) = framing::read_frame(read, max_frame_size).await?;
         if header.packet_id == packet && header.device_id == device {
             return Ok(body);
         }
@@ -144,9 +152,10 @@ pub(crate) async fn request_raw(
 async fn wait_for_server_flags(
     read: &mut OwnedReadHalf,
     skipped: &mut Vec<(Header, Vec<u8>)>,
+    max_frame_size: u32,
 ) -> Result<u32, Error> {
     loop {
-        let (header, body) = framing::read_frame(read).await?;
+        let (header, body) = framing::read_frame(read, max_frame_size).await?;
         if header.packet_id == PacketId::SetServerFlags {
             if body.len() != 4 {
                 return Err(Error::Protocol(ProtocolError::InvalidLength {

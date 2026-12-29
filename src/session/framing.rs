@@ -144,17 +144,21 @@ impl Framer {
     }
 }
 
-/// Read one full frame with a throwaway framer (handshake-only).
+/// Read one full frame with a throwaway framer.
 ///
-/// The actor's steady-state path uses a persistent [`Framer`] instead —
-/// this helper exists solely for the one-shot reads during negotiation,
-/// where no other branch can cancel a partial frame.
+/// `max_frame_size` bounds the payload the header may claim — a frame
+/// over it faults [`SessionFault::OversizedFrame`] *before* any payload
+/// buffer is allocated. The handshake passes the session's configured
+/// cap, so negotiation is held to the same bound as steady state;
+/// test helpers reading client-emitted frames pass the protocol's wire
+/// limit. The actor's steady-state path uses a persistent [`Framer`]
+/// instead — this helper exists for the one-shot reads where no other
+/// branch can cancel a partial frame.
 pub(crate) async fn read_frame<R: AsyncRead + Unpin>(
     read: &mut R,
+    max_frame_size: u32,
 ) -> Result<(Header, Vec<u8>), Error> {
-    // Handshake frames obey the wire limit; the session's configured
-    // incoming cap applies from the first steady-state frame on.
-    let mut framer = Framer::new(MAX_PACKET_SIZE);
+    let mut framer = Framer::new(max_frame_size);
     framer.next_frame(read).await
 }
 
@@ -184,6 +188,23 @@ mod tests {
         assert!(matches!(
             check_frame_size(MAX_PACKET_SIZE as usize + 1).unwrap_err(),
             Error::Protocol(ProtocolError::PacketTooLarge { .. })
+        ));
+    }
+
+    /// A header claiming more than the *caller's* limit faults before
+    /// any allocation — the bound is the caller's, not just the wire's.
+    #[tokio::test]
+    async fn read_frame_enforces_caller_limit() {
+        let (mut a, mut b) = tokio::io::duplex(64);
+        let header = Header::new(PacketId::GetSettings, crate::protocol::DeviceId(1), 4096);
+        b.write_all(&header.serialize()).await.unwrap();
+        let e = read_frame(&mut a, 64).await.unwrap_err();
+        assert!(matches!(
+            e,
+            Error::Session(SessionFault::OversizedFrame {
+                size: 4096,
+                max: 64
+            })
         ));
     }
 

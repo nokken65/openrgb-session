@@ -355,13 +355,17 @@ pub fn spawn(
 
 impl Actor {
     fn new(
-        cfg: SessionConfig,
+        mut cfg: SessionConfig,
         shared: Arc<SessionShared>,
         first_connect: oneshot::Sender<Result<(), Error>>,
     ) -> Self {
         // Above the wire limit there is nothing legitimate to gain:
         // clamp instead of silently accepting the larger allocation.
-        let max_frame = cfg.max_frame_size.min(MAX_PACKET_SIZE);
+        // The builder already clamps; this backstops direct field
+        // assignment (the field is public) and keeps the framer and the
+        // handshake on the same effective limit.
+        cfg.max_frame_size = cfg.max_frame_size.min(MAX_PACKET_SIZE);
+        let max_frame = cfg.max_frame_size;
         Self {
             cfg,
             shared,
@@ -671,6 +675,7 @@ impl Actor {
                 &mut write,
                 &self.cfg.client_name,
                 self.cfg.client_flags,
+                self.cfg.max_frame_size,
             ),
         )
         .await

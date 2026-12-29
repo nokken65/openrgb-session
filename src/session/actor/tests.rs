@@ -1448,9 +1448,10 @@ mod mock {
             // Complete the handshake: answer the protocol request,
             // then wait for SetClientFlags and send the server flags.
             loop {
-                let (header, _body) = crate::session::framing::read_frame(&mut stream)
-                    .await
-                    .unwrap();
+                let (header, _body) =
+                    crate::session::framing::read_frame(&mut stream, MAX_PACKET_SIZE)
+                        .await
+                        .unwrap();
                 match header.packet_id {
                     PacketId::RequestProtocolVersion => {
                         let mut w = ByteWriter::new();
@@ -1492,9 +1493,10 @@ mod mock {
                 let mut ack = None;
                 let mut saw_count = false;
                 while ack.is_none() || !saw_count {
-                    let (header, body) = crate::session::framing::read_frame(&mut stream)
-                        .await
-                        .unwrap();
+                    let (header, body) =
+                        crate::session::framing::read_frame(&mut stream, MAX_PACKET_SIZE)
+                            .await
+                            .unwrap();
                     order.push(header.packet_id);
                     if header.packet_id == PacketId::RequestControllerCount {
                         saw_count = true;
@@ -1545,6 +1547,40 @@ mod mock {
         server.await.unwrap();
     }
 
+    /// Regression: the handshake reads under the *configured* frame
+    /// limit, not just the wire limit. A hostile server claiming a
+    /// 1 MiB payload (far below the 4 MiB wire limit, far above the
+    /// configured 4 KiB) must fail the connection before any payload
+    /// buffer is allocated — previously the negotiation frames slipped
+    /// past the configured bound.
+    #[tokio::test]
+    async fn handshake_respects_configured_frame_limit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            // Claim a huge payload right after accept — before the
+            // client's protocol-version request is even written.
+            let header = Header::new(PacketId::GetSettings, DeviceId(0), 1 << 20);
+            stream.write_all(&header.serialize()).await.unwrap();
+            // Hold the socket open until the client gives up.
+            let _ = tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let cfg = SessionConfig::new(addr).with_max_frame_size(4096);
+        let err = Client::connect_with(cfg).await.unwrap_err();
+        // 1 << 20, spelled out: shift operators are not patterns.
+        assert!(matches!(
+            err,
+            Error::Session(SessionFault::OversizedFrame {
+                size: 1048576,
+                max: 4096
+            })
+        ));
+        server.abort();
+    }
+
     /// Regression: an auto-ACK for a push that arrives
     /// *while a request is in flight* must be flushed during the wait —
     /// the old code wrote it inline in the read loop (`write_all`),
@@ -1563,9 +1599,10 @@ mod mock {
             // Handshake: answer the protocol request, then the client
             // flags (same shape as the replay test above).
             loop {
-                let (header, _body) = crate::session::framing::read_frame(&mut stream)
-                    .await
-                    .unwrap();
+                let (header, _body) =
+                    crate::session::framing::read_frame(&mut stream, MAX_PACKET_SIZE)
+                        .await
+                        .unwrap();
                 match header.packet_id {
                     PacketId::RequestProtocolVersion => {
                         let mut w = ByteWriter::new();
@@ -1603,9 +1640,10 @@ mod mock {
             // so the push below is guaranteed to land *during* the
             // request wait.
             let header = loop {
-                let (header, _body) = crate::session::framing::read_frame(&mut stream)
-                    .await
-                    .unwrap();
+                let (header, _body) =
+                    crate::session::framing::read_frame(&mut stream, MAX_PACKET_SIZE)
+                        .await
+                        .unwrap();
                 if header.packet_id == PacketId::RequestControllerCount {
                     let payload = [0u8; 4]; // empty list
                     let h = Header::new(PacketId::RequestControllerCount, header.device_id, 4);
@@ -1636,9 +1674,10 @@ mod mock {
             // no deadlock behind the in-flight request.
             let got = tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
-                    let (header, body) = crate::session::framing::read_frame(&mut stream)
-                        .await
-                        .unwrap();
+                    let (header, body) =
+                        crate::session::framing::read_frame(&mut stream, MAX_PACKET_SIZE)
+                            .await
+                            .unwrap();
                     if header.packet_id == PacketId::Ack {
                         return (header, body);
                     }
@@ -1705,9 +1744,10 @@ mod mock {
             // Handshake: answer the protocol request, then the client
             // flags (same shape as the replay test above).
             loop {
-                let (header, _body) = crate::session::framing::read_frame(&mut stream)
-                    .await
-                    .unwrap();
+                let (header, _body) =
+                    crate::session::framing::read_frame(&mut stream, MAX_PACKET_SIZE)
+                        .await
+                        .unwrap();
                 match header.packet_id {
                     PacketId::RequestProtocolVersion => {
                         let mut w = ByteWriter::new();
@@ -1745,9 +1785,10 @@ mod mock {
             // inline (it is not one of the rounds).
             let mut served = 0;
             while served < ROUNDS {
-                let (header, _body) = crate::session::framing::read_frame(&mut stream)
-                    .await
-                    .unwrap();
+                let (header, _body) =
+                    crate::session::framing::read_frame(&mut stream, MAX_PACKET_SIZE)
+                        .await
+                        .unwrap();
                 if header.packet_id == PacketId::RequestControllerCount {
                     let payload = [0u8; 4]; // empty list
                     let h = Header::new(PacketId::RequestControllerCount, header.device_id, 4);
@@ -1839,9 +1880,10 @@ mod mock {
 
             // Handshake (same shape as the replay test above).
             loop {
-                let (header, _body) = crate::session::framing::read_frame(&mut stream)
-                    .await
-                    .unwrap();
+                let (header, _body) =
+                    crate::session::framing::read_frame(&mut stream, MAX_PACKET_SIZE)
+                        .await
+                        .unwrap();
                 match header.packet_id {
                     PacketId::RequestProtocolVersion => {
                         let mut w = ByteWriter::new();
@@ -1896,7 +1938,7 @@ mod mock {
             }
 
             // ── Round 0: initial sync ─────────────────────────────
-            let (header, _body) = crate::session::framing::read_frame(&mut stream)
+            let (header, _body) = crate::session::framing::read_frame(&mut stream, MAX_PACKET_SIZE)
                 .await
                 .unwrap();
             assert_eq!(header.packet_id, PacketId::RequestControllerCount);
@@ -1919,9 +1961,10 @@ mod mock {
             // when the resync batch runs (the non-conforming part).
             let mut initial: Vec<DeviceId> = Vec::new();
             while initial.len() < 2 {
-                let (header, _body) = crate::session::framing::read_frame(&mut stream)
-                    .await
-                    .unwrap();
+                let (header, _body) =
+                    crate::session::framing::read_frame(&mut stream, MAX_PACKET_SIZE)
+                        .await
+                        .unwrap();
                 assert_eq!(header.packet_id, PacketId::RequestControllerData);
                 initial.push(header.device_id);
             }
@@ -1930,7 +1973,7 @@ mod mock {
             }
 
             // ── Round 1: resync ───────────────────────────────────
-            let (header, _body) = crate::session::framing::read_frame(&mut stream)
+            let (header, _body) = crate::session::framing::read_frame(&mut stream, MAX_PACKET_SIZE)
                 .await
                 .unwrap();
             assert_eq!(header.packet_id, PacketId::RequestControllerCount);
@@ -1947,9 +1990,10 @@ mod mock {
 
             let mut resync: Vec<DeviceId> = Vec::new();
             while resync.len() < 2 {
-                let (header, _body) = crate::session::framing::read_frame(&mut stream)
-                    .await
-                    .unwrap();
+                let (header, _body) =
+                    crate::session::framing::read_frame(&mut stream, MAX_PACKET_SIZE)
+                        .await
+                        .unwrap();
                 assert_eq!(header.packet_id, PacketId::RequestControllerData);
                 resync.push(header.device_id);
             }
@@ -2027,9 +2071,10 @@ mod mock {
             // Handshake: answer the protocol request, then the client
             // flags (same shape as the replay test above).
             loop {
-                let (header, _body) = crate::session::framing::read_frame(&mut stream)
-                    .await
-                    .unwrap();
+                let (header, _body) =
+                    crate::session::framing::read_frame(&mut stream, MAX_PACKET_SIZE)
+                        .await
+                        .unwrap();
                 match header.packet_id {
                     PacketId::RequestProtocolVersion => {
                         let mut w = ByteWriter::new();
@@ -2066,9 +2111,10 @@ mod mock {
             let mut batch: Vec<DeviceId> = Vec::new();
             let mut rounds = 0;
             while rounds < 2 {
-                let (header, _body) = crate::session::framing::read_frame(&mut stream)
-                    .await
-                    .unwrap();
+                let (header, _body) =
+                    crate::session::framing::read_frame(&mut stream, MAX_PACKET_SIZE)
+                        .await
+                        .unwrap();
                 match header.packet_id {
                     PacketId::RequestControllerCount => {
                         let list = ControllerList {
@@ -2145,9 +2191,10 @@ mod mock {
 
             // Handshake (same shape as above).
             loop {
-                let (header, _body) = crate::session::framing::read_frame(&mut stream)
-                    .await
-                    .unwrap();
+                let (header, _body) =
+                    crate::session::framing::read_frame(&mut stream, MAX_PACKET_SIZE)
+                        .await
+                        .unwrap();
                 match header.packet_id {
                     PacketId::RequestProtocolVersion => {
                         let mut w = ByteWriter::new();
@@ -2184,9 +2231,10 @@ mod mock {
             let mut round = 0;
             let mut batch: Vec<(DeviceId, Vec<u8>)> = Vec::new();
             while round < 2 {
-                let (header, _body) = crate::session::framing::read_frame(&mut stream)
-                    .await
-                    .unwrap();
+                let (header, _body) =
+                    crate::session::framing::read_frame(&mut stream, MAX_PACKET_SIZE)
+                        .await
+                        .unwrap();
                 match header.packet_id {
                     PacketId::RequestControllerCount => {
                         let list = ControllerList {
