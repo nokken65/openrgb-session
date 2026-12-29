@@ -466,6 +466,33 @@ mod mock {
         wait_dead(&shared).await;
     }
 
+    /// Regression: a client name with an internal NUL fails cleanly
+    /// (a local protocol error before the name is sent) instead of
+    /// truncating server-side and leaving the remaining bytes in the
+    /// stream — a framing desync. `write_null_terminated` rejects it;
+    /// the old hand-rolled payload did not.
+    #[tokio::test]
+    async fn client_name_with_internal_nul_fails_cleanly() {
+        let server = MockServer::start().await.unwrap();
+        let cfg = SessionConfig {
+            addr: server.addr().into(),
+            client_name: "bad\0name".to_string(),
+            ..Default::default()
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(2), Client::connect_with(cfg))
+            .await
+            .expect("connect hung on a NUL client name")
+            .expect_err("NUL client name must fail, not connect");
+        assert!(
+            matches!(
+                outcome,
+                Error::Protocol(crate::error::ProtocolError::StringContainsNul)
+            ),
+            "expected a clean StringContainsNul error, got {outcome:?}"
+        );
+        server.shutdown().await;
+    }
+
     /// Regression: a cache-mutating packet marks the descriptor
     /// Stale, and the next layout-dependent write is refused with
     /// LayoutUnavailable until the descriptor is re-fetched

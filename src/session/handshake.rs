@@ -8,8 +8,6 @@
 //! 3. `SetClientFlags(...)` and wait for the server's `SetServerFlags`
 //!    event within the handshake deadline.
 
-use std::time::Duration;
-
 use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
@@ -20,9 +18,6 @@ use crate::session::framing;
 
 /// The OpenRGB protocol version this crate speaks (v6).
 pub const PROTOCOL_VERSION: u32 = 6;
-
-/// Total budget for the `SetClientFlags` → `SetServerFlags` step.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Run the full handshake over a freshly connected socket pair.
 ///
@@ -67,10 +62,14 @@ pub(crate) async fn run_handshake(
         )));
     }
 
-    // 2. Client name (NUL-terminated).
-    let mut payload = Vec::with_capacity(client_name.len() + 1);
-    payload.extend_from_slice(client_name.as_bytes());
-    payload.push(0);
+    // 2. Client name (NUL-terminated). The writer rejects an internal
+    //    NUL: the server reads until the *first* 0x00, so a NUL inside
+    //    the name would truncate it and leave the remaining bytes in
+    //    the stream — a framing desync on the server side. Failing here
+    //    (before anything is sent) keeps the connection clean.
+    let mut w = ByteWriter::new();
+    w.write_null_terminated(client_name)?;
+    let payload = w.into_bytes();
     write_frame(write, PacketId::SetClientName, DeviceId(0), &payload).await?;
 
     // 3. Client flags + wait for SetServerFlags.
@@ -133,36 +132,32 @@ pub(crate) async fn request_raw(
     }
 }
 
-/// Wait for the server's `SetServerFlags` event within the handshake budget.
+/// Wait for the server's `SetServerFlags` event.
+///
+/// No deadline of its own: the caller wraps the whole handshake in
+/// `timeout(cfg.handshake_timeout)`, which is the single budget. An
+/// internal hard-coded deadline here would (a) cap the configured budget
+/// at that constant and (b) report the wrong `after` value on timeout —
+/// both were true before, so the config was silently clipped and the
+/// diagnostic lied. A stalled server simply never answers, and the
+/// caller's timeout cancels this read.
 async fn wait_for_server_flags(
     read: &mut OwnedReadHalf,
     skipped: &mut Vec<(Header, Vec<u8>)>,
 ) -> Result<u32, Error> {
-    let deadline = tokio::time::sleep(HANDSHAKE_TIMEOUT);
-    tokio::pin!(deadline);
     loop {
-        tokio::select! {
-            frame = framing::read_frame(read) => {
-                let (header, body) = frame?;
-                if header.packet_id == PacketId::SetServerFlags {
-                    if body.len() != 4 {
-                        return Err(Error::Protocol(ProtocolError::DataSizeMismatch {
-                            declared: 4,
-                            actual: body.len() as u32,
-                        }));
-                    }
-                    return Ok(ByteReader::new(&body).read_u32()?);
-                }
-                // Other packets during handshake: keep them for the
-                // actor to replay after the handshake completes.
-                skipped.push((header, body));
+        let (header, body) = framing::read_frame(read).await?;
+        if header.packet_id == PacketId::SetServerFlags {
+            if body.len() != 4 {
+                return Err(Error::Protocol(ProtocolError::DataSizeMismatch {
+                    declared: 4,
+                    actual: body.len() as u32,
+                }));
             }
-            _ = &mut deadline => {
-                return Err(Error::Timeout {
-                    op: crate::session::errors::Op::Handshake,
-                    after: HANDSHAKE_TIMEOUT,
-                });
-            }
+            return Ok(ByteReader::new(&body).read_u32()?);
         }
+        // Other packets during handshake: keep them for the
+        // actor to replay after the handshake completes.
+        skipped.push((header, body));
     }
 }
