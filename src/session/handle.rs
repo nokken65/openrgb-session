@@ -9,9 +9,12 @@ use crate::events::Event;
 use crate::fingerprint::{DeviceChanges, DeviceFingerprint};
 use crate::protocol::packets::ControllerData;
 use crate::protocol::{DeviceId, PacketId};
-use crate::session::actor::{Command, SessionConfig, SessionShared, Stats, StatsSnapshot};
+use crate::session::actor::SessionShared;
+use crate::session::command::Command;
+use crate::session::config::SessionConfig;
 use crate::session::errors::{Error, SessionFault};
 use crate::session::snapshot::{Freshness, Snapshot};
+use crate::session::stats::{Stats, StatsSnapshot};
 use crate::session::validation::Target;
 
 /// Async OpenRGB v6 client handle.

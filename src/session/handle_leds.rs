@@ -63,7 +63,7 @@ impl Client {
         let mut w = ByteWriter::with_capacity(6 + colors.len() * 4);
         UpdateLeds::serialize_colors(colors, &mut w).map_err(Error::Protocol)?;
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.send_cmd_pub(crate::session::actor::Command::SetLeds {
+        self.send_cmd_pub(crate::session::command::Command::SetLeds {
             device,
             payload: w.into_bytes(),
             reply: tx,

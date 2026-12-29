@@ -1,0 +1,1408 @@
+//! Actor regressions: golden-wire frames, lifecycle, fault handling and
+//! the mock-server reconnect/lifecycle suite.
+//!
+//! Moved verbatim out of the pre-split `actor.rs`; `use super::*` reaches
+//! the actor module exactly as the inline `mod tests` used to.
+
+use super::*;
+
+fn test_shared() -> Arc<SessionShared> {
+    let (events, rx) = broadcast::channel(4);
+    Arc::new(SessionShared {
+        snapshot: arc_swap::ArcSwap::from_pointee(Snapshot::empty()),
+        events,
+        events_rx: tokio::sync::Mutex::new(rx),
+        dead: AtomicBool::new(false),
+        stats: Stats::default(),
+    })
+}
+
+/// An actor with default config and shared state (the first-connect
+/// oneshot is dropped by the test — nobody is waiting for it).
+fn test_actor() -> Actor {
+    let (ftx, _frx) = oneshot::channel();
+    Actor::new(SessionConfig::default(), test_shared(), ftx)
+}
+
+/// Golden-wire regression (audit C4, reshaped by F2): the actor-spliced
+/// `UpdateLeds` frame must be the wire payload (u32 data_size, u16
+/// num_colors, [r,g,b,0]*n — produced at the inlet by
+/// `UpdateLeds::serialize_colors`) behind a header carrying the
+/// *target* device. The old (wrong) layout was u32 1 + u32 device +
+/// u32 count + colors with a hardcoded DeviceId(0) header.
+#[test]
+fn golden_update_leds_frame() {
+    let mut actor = test_actor();
+    let (tx, mut rx) = oneshot::channel();
+    // The inlet-serialized payload for two colors (red, green).
+    let payload: Vec<u8> = vec![
+        0x0E, 0x00, 0x00, 0x00, // data_size = 14
+        0x02, 0x00, // 2 colors
+        0xFF, 0x00, 0x00, 0x00, // red
+        0x00, 0xFF, 0x00, 0x00, // green
+    ];
+    actor.led_frames.insert(DeviceId(1), (payload, tx));
+
+    assert!(actor.serialize_pending());
+
+    // header: magic | device 1 | UpdateLeds (1050) | size 14
+    let header: Vec<u8> = vec![
+        0x4F, 0x52, 0x47, 0x42, 0x01, 0x00, 0x00, 0x00, 0x1A, 0x04, 0x00, 0x00, 0x0E, 0x00, 0x00,
+        0x00,
+    ];
+    let mut expected = header;
+    expected.extend_from_slice(&[
+        0x0E, 0x00, 0x00, 0x00, 0x02, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00,
+    ]);
+    assert_eq!(actor.out_buf, expected);
+    // The caller's reply slot is queued for post-write resolution.
+    assert_eq!(actor.out_replies.len(), 1);
+    assert!(matches!(
+        rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+}
+
+/// Golden-wire regression (audit C5): the auto-ACK for
+/// ProfileAboutToLoad must be a full 8-byte Ack payload — u32
+/// acked_packet_id (159) + u32 status (0) — not an empty Ack (the old
+/// behaviour made the peer read two u32s past the packet).
+#[test]
+fn golden_auto_ack_bytes() {
+    let bytes = auto_ack_bytes(PacketId::ProfileAboutToLoad, DeviceId(3));
+    // header: magic | device 3 | Ack (10) | size 8
+    let header: Vec<u8> = vec![
+        0x4F, 0x52, 0x47, 0x42, 0x03, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00,
+        0x00,
+    ];
+    // payload: acked 159 (ProfileAboutToLoad) | status ok
+    let payload: Vec<u8> = vec![0x9F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    let mut expected = header;
+    expected.extend_from_slice(&payload);
+    assert_eq!(bytes, expected);
+}
+
+/// `handle_frame` must return the ACK bytes for ProfileAboutToLoad (the
+/// caller flushes them) and `None` for everything else.
+#[test]
+fn handle_frame_returns_ack_only_for_profile_about_to_load() {
+    let mut actor = test_actor();
+
+    let ack = actor.handle_frame(
+        Header::new(PacketId::ProfileAboutToLoad, DeviceId(1), 0),
+        Vec::new(),
+    );
+    assert_eq!(
+        ack,
+        Some(auto_ack_bytes(PacketId::ProfileAboutToLoad, DeviceId(1)))
+    );
+
+    // Unknown packets parse to no event and need no ACK.
+    assert!(actor
+        .handle_frame(
+            Header::new(PacketId::Unknown(9999), DeviceId(1), 0),
+            Vec::new()
+        )
+        .is_none());
+}
+
+/// A9 regression: freshly connected streams carry SO_KEEPALIVE, and
+/// TCP_NODELAY — set *after* the keepalive round trip (the round trip
+/// can reset other socket options; the pre-actor client hit exactly
+/// that, commit `6885bee`) — survives.
+#[tokio::test]
+async fn enable_keepalive_sets_so_keepalive() {
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Connect completes via the listener backlog; no accept needed —
+    // enable_keepalive performs no I/O on the peer.
+    let stream = TcpStream::connect(addr).await.unwrap();
+
+    let stream = Actor::enable_keepalive(stream).unwrap();
+    stream.set_nodelay(true).unwrap();
+
+    // Inspect through a duplicated fd (socket2 takes ownership).
+    let std_stream = stream.into_std().unwrap();
+    let dup = std_stream.try_clone().unwrap();
+    let sock = socket2::Socket::from(dup);
+    assert!(sock.keepalive().unwrap(), "SO_KEEPALIVE must be set");
+    assert!(sock.tcp_nodelay().unwrap(), "TCP_NODELAY must survive");
+}
+
+// (The old `serialize_pending_rejects_oversized_led_frame` test is
+// gone with F2: oversize is now impossible by construction — the
+// inlet serializes through `UpdateLeds::serialize_colors`, which
+// rejects > u16::MAX colors with `TooManyItems` before a command is
+// ever queued; see `protocol::packets::update_leds` tests.)
+
+/// C1 regression: a frame read future dropped mid-frame (the `select!`
+/// cmd branch won) must not lose the bytes already consumed — a command
+/// processed between the drop and the resume, then the frame completes
+/// exactly where it stopped.
+#[tokio::test]
+async fn partial_frame_survives_command_handling() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut actor = test_actor();
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (mut peer, _accepted) = listener.accept().await.unwrap();
+    let (read, write) = stream.into_split();
+    actor.read = Some(read);
+    actor.write = Some(write);
+
+    // Peer sends one frame, split mid-payload.
+    let payload = [1u8, 2, 3, 4, 5, 6, 7, 8];
+    let header = Header::new(PacketId::Ack, DeviceId(1), payload.len() as u32);
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&header.serialize());
+    frame.extend_from_slice(&payload);
+    let split = crate::protocol::HEADER_SIZE + 4;
+    peer.write_all(&frame[..split]).await.unwrap();
+
+    // The frame future loses the select: dropped mid-read.
+    let dropped = tokio::time::timeout(Duration::from_millis(50), actor.next_frame()).await;
+    assert!(
+        dropped.is_err(),
+        "frame incomplete — future must stay pending"
+    );
+
+    // A concurrent command is processed between drop and resume.
+    let (tx, _rx) = oneshot::channel();
+    let outcome = actor
+        .handle_command(Command::SendControl {
+            packet: PacketId::RequestRescanDevices,
+            device: DeviceId(1),
+            payload: vec![7],
+            target: None,
+            reply: tx,
+        })
+        .await;
+    assert!(matches!(outcome, LoopOutcome::Continue));
+    assert_eq!(actor.control_queue.len(), 1);
+
+    // Resume: the rest arrives; the frame must reassemble intact.
+    peer.write_all(&frame[split..]).await.unwrap();
+    let (h, body) = actor.next_frame().await.unwrap();
+    assert_eq!(h.packet_id, PacketId::Ack);
+    assert_eq!(body, payload);
+    // ...and the command state was not clobbered by the read.
+    assert_eq!(actor.control_queue.len(), 1);
+}
+
+/// C2 regression: a session fault clears the socket halves *and they
+/// stay cleared* — there is no take/restore path that could resurrect
+/// stale halves over a replaced session.
+#[tokio::test]
+async fn fault_clears_socket_and_fails_waiters() {
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (_peer, _accepted) = listener.accept().await.unwrap();
+
+    let mut actor = test_actor();
+    let (read, write) = stream.into_split();
+    actor.read = Some(read);
+    actor.write = Some(write);
+
+    let (ltx, mut lrx) = oneshot::channel();
+    // Minimal valid UpdateLeds payload (0 colors) — content is
+    // irrelevant, the fault must fail the reply anyway.
+    actor
+        .led_frames
+        .insert(DeviceId(1), (vec![6, 0, 0, 0, 0, 0], ltx));
+    let (ctx, mut crx) = oneshot::channel();
+    actor.control_queue.push_back(PendingFrame {
+        bytes: vec![0; 16],
+        reply: ctx,
+    });
+
+    actor.on_fault(Error::Session(SessionFault::Eof));
+
+    assert!(actor.read.is_none() && actor.write.is_none());
+    assert!(actor.led_frames.is_empty() && actor.control_queue.is_empty());
+    match crx.try_recv() {
+        Ok(Err(Error::Session(SessionFault::Eof))) => {}
+        other => panic!("control reply must get the fault, got {other:?}"),
+    }
+    match lrx.try_recv() {
+        Ok(Err(Error::Session(SessionFault::Eof))) => {}
+        other => panic!("LED reply must get the fault, got {other:?}"),
+    }
+}
+
+/// C3 regression: a failed *first* connect kills the actor instead of
+/// lurking as an orphan retry loop (the handle side observes `dead`).
+#[tokio::test]
+async fn first_connect_failure_kills_actor() {
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener); // port closed: connect is refused
+
+    let cfg = SessionConfig {
+        addr: addr.into(),
+        auto_reconnect: true, // old behaviour: retry forever in background
+        ..Default::default()
+    };
+    let (shared, _cmd_tx, first) = spawn(cfg);
+
+    // C7: the real first-connect error (connection refused → Io) is
+    // reported through the oneshot, not swallowed into Shutdown.
+    let outcome = tokio::time::timeout(Duration::from_secs(2), first)
+        .await
+        .expect("actor never reported the first-connect outcome")
+        .expect("actor dropped the first-connect sender");
+    assert!(
+        matches!(outcome, Err(Error::Io(_))),
+        "expected the real I/O error, got {outcome:?}"
+    );
+
+    // ...and the actor is gone (C3), not an orphan retry loop.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !shared.dead.load(Ordering::SeqCst) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "actor became an orphan retry loop"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Mock-server-backed regressions (C2 reconnect-in-place, C3 lifecycle).
+#[cfg(feature = "test-utils")]
+mod mock {
+    use super::*;
+    use crate::protocol::ControllerList;
+    use crate::session::Client;
+    use crate::test_utils::MockServer;
+    use tokio::io::AsyncWriteExt;
+
+    fn cfg_for(server: &MockServer) -> SessionConfig {
+        SessionConfig {
+            addr: server.addr().into(),
+            request_timeout: Duration::from_secs(2),
+            ..Default::default()
+        }
+    }
+
+    /// Wait until the published snapshot reaches `gen` (or fail).
+    async fn wait_generation(shared: &Arc<SessionShared>, gen: u64) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if shared.snapshot.load().generation >= gen {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "generation never reached {gen}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Wait until the actor task has exited (or fail).
+    async fn wait_dead(shared: &Arc<SessionShared>) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !shared.dead.load(Ordering::SeqCst) {
+            assert!(tokio::time::Instant::now() < deadline, "actor did not exit");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// C2 regression: `Reconnect` replaces the socket *in place* and the
+    /// new session serves requests. (The old take/restore loop put the
+    /// stale, already-dead halves back after the reconnect.)
+    #[tokio::test]
+    async fn reconnect_replaces_socket_and_session_works() {
+        let server = MockServer::start().await.unwrap();
+        let (shared, cmd_tx, _first) = spawn(cfg_for(&server));
+        wait_generation(&shared, 1).await;
+
+        let (tx, rx) = oneshot::channel();
+        cmd_tx.send(Command::Reconnect { reply: tx }).await.unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("reconnect hung")
+            .unwrap();
+        assert!(r.is_ok(), "reconnect failed: {r:?}");
+        wait_generation(&shared, 2).await;
+
+        // The session is alive: a request round-trips on the NEW socket.
+        let mut w = ByteWriter::new();
+        w.write_u32(crate::session::handshake::PROTOCOL_VERSION);
+        let (tx, rx) = oneshot::channel();
+        cmd_tx
+            .send(Command::Request {
+                packet: PacketId::RequestControllerCount,
+                device: DeviceId(0),
+                payload: w.into_bytes(),
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("request hung")
+            .unwrap();
+        assert!(r.is_ok(), "request on new session failed: {r:?}");
+        assert!(!shared.dead.load(Ordering::SeqCst));
+
+        server.shutdown().await;
+    }
+
+    /// C3 regression: `Command::Close` actually terminates the actor.
+    #[tokio::test]
+    async fn close_command_terminates_actor() {
+        let server = MockServer::start().await.unwrap();
+        let (shared, cmd_tx, _first) = spawn(cfg_for(&server));
+        wait_generation(&shared, 1).await;
+
+        let (tx, rx) = oneshot::channel();
+        cmd_tx.send(Command::Close { reply: tx }).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("close hung")
+            .expect("actor died without replying to Close");
+        assert!(reply.is_ok());
+
+        wait_dead(&shared).await;
+        server.shutdown().await;
+    }
+
+    /// C3 regression: dropping every command sender (all `Client`
+    /// handles) closes the channel and stops the actor — no leak.
+    #[tokio::test]
+    async fn dropping_senders_terminates_actor() {
+        let server = MockServer::start().await.unwrap();
+        let (shared, cmd_tx, _first) = spawn(cfg_for(&server));
+        wait_generation(&shared, 1).await;
+
+        drop(cmd_tx);
+        wait_dead(&shared).await;
+        server.shutdown().await;
+    }
+
+    /// A2 regression: a cache-mutating packet marks the descriptor
+    /// Stale, and the next layout-dependent write is refused with
+    /// LayoutUnavailable until the descriptor is re-fetched
+    /// (Confirmed). An accepted `SetLeds` marks PendingWrite.
+    #[tokio::test]
+    async fn cache_mutating_write_marks_stale_and_gates_next_write() {
+        let mut actor = test_actor();
+        actor.ids = vec![DeviceId(1)];
+        actor.cache_controller_data(DeviceId(1), Arc::new(ControllerData::mock_simple("KB", 2)));
+        assert_eq!(actor.freshness[&DeviceId(1)], Freshness::Confirmed);
+
+        // SetHidden changes server-side state; the cached entry is
+        // suspect from now on (published Stale for the handle side).
+        let (tx, _rx) = oneshot::channel();
+        actor
+            .handle_command(Command::SendControl {
+                packet: PacketId::SetHidden,
+                device: DeviceId(1),
+                payload: vec![0],
+                target: None,
+                reply: tx,
+            })
+            .await;
+        assert_eq!(actor.freshness[&DeviceId(1)], Freshness::Stale);
+
+        // A geometry-dependent write is refused until re-fetch.
+        let (tx, mut rx) = oneshot::channel();
+        actor
+            .handle_command(Command::SetLeds {
+                device: DeviceId(1),
+                payload: vec![
+                    0x0E, 0x00, 0x00, 0x00, // data_size 14
+                    0x02, 0x00, // 2 colors
+                    0x01, 0x02, 0x03, 0x00, 0x01, 0x02, 0x03, 0x00,
+                ],
+                reply: tx,
+            })
+            .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Err(Error::Validation(ValidationError::LayoutUnavailable(
+                DeviceId(1)
+            ))))
+        ));
+
+        // Re-fetch the descriptor (Confirmed) → the write goes
+        // through and is marked PendingWrite until the UPDATELEDS
+        // echo arrives (A3).
+        actor.cache_controller_data(DeviceId(1), Arc::new(ControllerData::mock_simple("KB", 2)));
+        let (tx, mut rx) = oneshot::channel();
+        actor
+            .handle_command(Command::SetLeds {
+                device: DeviceId(1),
+                payload: vec![
+                    0x0E, 0x00, 0x00, 0x00, // data_size 14
+                    0x02, 0x00, // 2 colors
+                    0x01, 0x02, 0x03, 0x00, 0x01, 0x02, 0x03, 0x00,
+                ],
+                reply: tx,
+            })
+            .await;
+        assert!(
+            matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "accepted write resolves the reply after the flush"
+        );
+        assert!(actor.led_frames.contains_key(&DeviceId(1)));
+        assert_eq!(actor.freshness[&DeviceId(1)], Freshness::PendingWrite);
+    }
+
+    /// A3 regression: an UPDATELEDS SignalUpdate applies the new colors
+    /// to the cached descriptor and confirms a pending LED write — the
+    /// old code returned here early and left `colors` frozen forever.
+    #[test]
+    fn updateleds_signal_update_applies_colors_and_confirms() {
+        let mut actor = test_actor();
+        actor
+            .cache
+            .insert(DeviceId(1), Arc::new(ControllerData::mock_simple("KB", 2)));
+        actor.freshness.insert(DeviceId(1), Freshness::PendingWrite);
+
+        // Color Description payload: u16 count + [r,g,b,0] × n —
+        // exactly what `Event::signal_update_colors` parses.
+        let mut w = ByteWriter::new();
+        w.write_u16(2);
+        w.write_colors(&[
+            crate::protocol::Color::new(1, 2, 3),
+            crate::protocol::Color::new(4, 5, 6),
+        ]);
+        let event = Event::SignalUpdate {
+            device_id: DeviceId(1),
+            reason: crate::events::signal_reason::UPDATELEDS,
+            payload: w.into_bytes(),
+        };
+        actor.apply_event(&event);
+
+        let cached = Arc::clone(&actor.cache[&DeviceId(1)]);
+        assert_eq!(
+            cached.colors,
+            vec![
+                crate::protocol::Color::new(1, 2, 3),
+                crate::protocol::Color::new(4, 5, 6),
+            ]
+        );
+        assert_eq!(
+            actor.freshness[&DeviceId(1)],
+            Freshness::Confirmed,
+            "the UPDATELEDS echo confirms a pending LED write"
+        );
+    }
+
+    /// A3: colors apply, but geometry is *not* blessed — a Stale
+    /// descriptor (e.g. after a resize) stays Stale through a
+    /// color-only update.
+    #[test]
+    fn updateleds_does_not_confirm_stale_geometry() {
+        let mut actor = test_actor();
+        actor
+            .cache
+            .insert(DeviceId(1), Arc::new(ControllerData::mock_simple("KB", 2)));
+        actor.freshness.insert(DeviceId(1), Freshness::Stale);
+
+        let mut w = ByteWriter::new();
+        w.write_u16(1);
+        w.write_colors(&[crate::protocol::Color::new(9, 9, 9)]);
+        let event = Event::SignalUpdate {
+            device_id: DeviceId(1),
+            reason: crate::events::signal_reason::UPDATELEDS,
+            payload: w.into_bytes(),
+        };
+        actor.apply_event(&event);
+
+        assert_eq!(actor.cache[&DeviceId(1)].colors.len(), 1);
+        assert_eq!(actor.freshness[&DeviceId(1)], Freshness::Stale);
+    }
+
+    /// A1 regression: a fired write deadline faults the session — the
+    /// kernel may have taken part of the frame, so the old "keep the
+    /// offset and retry silently" behaviour broke the "error means
+    /// not delivered" contract (a FLASH duplicate hazard). The queued
+    /// reply gets the fault and the socket is dropped.
+    #[tokio::test]
+    async fn write_timeout_faults_session() {
+        // Real TCP pair with a tiny send buffer; the server side
+        // accepts and never reads, so the write parks and the
+        // deadline fires. (std's buffer setter is unstable —
+        // socket2 does the job; this is the dependency's one use.)
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::net::TcpStream::connect(addr).unwrap();
+        let sock = socket2::Socket::from(client.try_clone().unwrap());
+        sock.set_send_buffer_size(4096).unwrap();
+        drop(sock);
+        let _server = listener.accept().unwrap(); // hold, never read
+        client.set_nonblocking(true).unwrap();
+        let stream = tokio::net::TcpStream::from_std(client).unwrap();
+        let (read, write) = stream.into_split();
+
+        let mut actor = test_actor();
+        actor.cfg.write_timeout = Duration::from_millis(100);
+        actor.read = Some(read);
+        actor.write = Some(write);
+        let (tx, mut rx) = oneshot::channel();
+        actor.control_queue.push_back(PendingFrame {
+            bytes: vec![0u8; 256 * 1024], // far beyond the send buffer
+            reply: tx,
+        });
+
+        actor.drain_outbound().await;
+
+        assert!(actor.read.is_none(), "fault must drop the socket");
+        assert!(actor.write.is_none());
+        match rx.try_recv() {
+            Ok(Err(Error::Session(SessionFault::WriteTimeout(_)))) => {}
+            other => panic!("expected a WriteTimeout fault on the reply, got {other:?}"),
+        }
+        assert_eq!(
+            actor
+                .shared
+                .stats
+                .faults
+                .write_timeout
+                .load(Ordering::Relaxed),
+            1
+        );
+    }
+
+    /// A5 regression: server pushes that arrive *during* the handshake
+    /// are replayed through the event path instead of being dropped
+    /// forever. Observable via the auto-ACK: the server pushes
+    /// ProfileAboutToLoad mid-negotiation; the old code skipped the
+    /// frame and no ACK would ever arrive.
+    #[tokio::test]
+    async fn handshake_pushes_are_replayed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+
+            // Push ProfileAboutToLoad immediately — before answering
+            // the protocol request.
+            let header = Header::new(PacketId::ProfileAboutToLoad, DeviceId(0), 0);
+            stream.write_all(&header.serialize()).await.unwrap();
+
+            // Complete the handshake: answer the protocol request,
+            // then wait for SetClientFlags and send the server flags.
+            loop {
+                let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                    .await
+                    .unwrap();
+                match header.packet_id {
+                    PacketId::RequestProtocolVersion => {
+                        let mut w = ByteWriter::new();
+                        w.write_u32(handshake::PROTOCOL_VERSION);
+                        let payload = w.into_bytes();
+                        let h = Header::new(
+                            PacketId::RequestProtocolVersion,
+                            DeviceId(0),
+                            payload.len() as u32,
+                        );
+                        stream.write_all(&h.serialize()).await.unwrap();
+                        stream.write_all(&payload).await.unwrap();
+                    }
+                    PacketId::SetClientFlags => {
+                        let mut w = ByteWriter::new();
+                        w.write_u32(0);
+                        let payload = w.into_bytes();
+                        let h = Header::new(
+                            PacketId::SetServerFlags,
+                            DeviceId(0),
+                            payload.len() as u32,
+                        );
+                        stream.write_all(&h.serialize()).await.unwrap();
+                        stream.write_all(&payload).await.unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+
+            // Wait (bounded) for the replayed auto-ACK, answering the
+            // controller-count request with an empty list on the way.
+            let got = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let (header, body) = crate::session::framing::read_frame(&mut stream)
+                        .await
+                        .unwrap();
+                    if header.packet_id == PacketId::RequestControllerCount {
+                        let payload = [0u8; 4]; // empty list
+                        let h = Header::new(PacketId::RequestControllerCount, header.device_id, 4);
+                        stream.write_all(&h.serialize()).await.unwrap();
+                        stream.write_all(&payload).await.unwrap();
+                        continue;
+                    }
+                    if header.packet_id == PacketId::Ack {
+                        return (header, body);
+                    }
+                }
+            })
+            .await;
+            assert!(
+                got.is_ok(),
+                "auto-ACK for the replayed push never arrived (A5 regression)"
+            );
+
+            let (header, body) = got.unwrap();
+            assert_eq!(header.device_id, DeviceId(0));
+            // Payload: acked 159 (ProfileAboutToLoad) + status ok.
+            assert_eq!(body, vec![0x9F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        });
+
+        let cfg = SessionConfig {
+            addr: addr.into(),
+            ..Default::default()
+        };
+        let _client = Client::connect_with(cfg).await.unwrap();
+
+        // The server task carries the assertions; awaiting it fails
+        // the test on a panic.
+        server.await.unwrap();
+    }
+
+    /// §2.2 (audit v3) regression: an auto-ACK for a push that arrives
+    /// *while a request is in flight* must be flushed during the wait —
+    /// the old code wrote it inline in the read loop (`write_all`),
+    /// an unbounded block when the kernel send buffer is full (the
+    /// request deadline does not apply to it). The ACK now goes
+    /// through the bounded outbound drain, and the request still
+    /// completes.
+    #[tokio::test]
+    async fn auto_ack_flushed_during_inflight_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+
+            // Handshake: answer the protocol request, then the client
+            // flags (same shape as the A5 test above).
+            loop {
+                let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                    .await
+                    .unwrap();
+                match header.packet_id {
+                    PacketId::RequestProtocolVersion => {
+                        let mut w = ByteWriter::new();
+                        w.write_u32(handshake::PROTOCOL_VERSION);
+                        let payload = w.into_bytes();
+                        let h = Header::new(
+                            PacketId::RequestProtocolVersion,
+                            DeviceId(0),
+                            payload.len() as u32,
+                        );
+                        stream.write_all(&h.serialize()).await.unwrap();
+                        stream.write_all(&payload).await.unwrap();
+                    }
+                    PacketId::SetClientFlags => {
+                        let mut w = ByteWriter::new();
+                        w.write_u32(0);
+                        let payload = w.into_bytes();
+                        let h = Header::new(
+                            PacketId::SetServerFlags,
+                            DeviceId(0),
+                            payload.len() as u32,
+                        );
+                        stream.write_all(&h.serialize()).await.unwrap();
+                        stream.write_all(&payload).await.unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+
+            // The initial sync (connect_and_sync) sends
+            // RequestControllerCount; answer it with an empty list,
+            // then wait for the test's RequestControllerData. The
+            // request is sent only once its command is being handled,
+            // so the push below is guaranteed to land *during* the
+            // request wait.
+            let header = loop {
+                let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                    .await
+                    .unwrap();
+                if header.packet_id == PacketId::RequestControllerCount {
+                    let payload = [0u8; 4]; // empty list
+                    let h = Header::new(PacketId::RequestControllerCount, header.device_id, 4);
+                    stream.write_all(&h.serialize()).await.unwrap();
+                    stream.write_all(&payload).await.unwrap();
+                    continue;
+                }
+                break header;
+            };
+            assert_eq!(header.packet_id, PacketId::RequestControllerData);
+            let h = Header::new(PacketId::ProfileAboutToLoad, DeviceId(0), 0);
+            stream.write_all(&h.serialize()).await.unwrap();
+
+            // Answer with a minimal descriptor.
+            let data = ControllerData::mock_simple("Bench", 0);
+            let mut w = ByteWriter::new();
+            data.serialize(&mut w).unwrap();
+            let payload = w.into_bytes();
+            let h = Header::new(
+                PacketId::RequestControllerData,
+                header.device_id,
+                payload.len() as u32,
+            );
+            stream.write_all(&h.serialize()).await.unwrap();
+            stream.write_all(&payload).await.unwrap();
+
+            // The auto-ACK must arrive within the bounded window —
+            // no deadlock behind the in-flight request.
+            let got = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let (header, body) = crate::session::framing::read_frame(&mut stream)
+                        .await
+                        .unwrap();
+                    if header.packet_id == PacketId::Ack {
+                        return (header, body);
+                    }
+                }
+            })
+            .await;
+            assert!(
+                got.is_ok(),
+                "auto-ACK for the in-flight push never arrived (§2.2 regression)"
+            );
+
+            let (header, body) = got.unwrap();
+            assert_eq!(header.device_id, DeviceId(0));
+            // Payload: acked 159 (ProfileAboutToLoad) + status ok.
+            assert_eq!(body, vec![0x9F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        });
+
+        let client = Client::connect_with(SessionConfig {
+            addr: addr.into(),
+            request_timeout: Duration::from_secs(2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let result = client.controller_data(DeviceId(1)).await;
+        assert!(
+            result.is_ok(),
+            "request must complete despite the interleaved push: {result:?}"
+        );
+
+        // The server task carries the assertions; awaiting it fails
+        // the test on a panic.
+        server.await.unwrap();
+    }
+
+    /// Stray-Ack cross-match regression (found via a flaky
+    /// `live_settings_manager_roundtrip`): the server answers every
+    /// v6 request with `[reply][Ack]`, the completion Ack going out
+    /// right after the data frame. When the next request of the *same*
+    /// (packet_id, device) kind is sent before that Ack is consumed,
+    /// the header alone cannot tell the stale Ack from the new
+    /// request's own — the old code resolved the new wait with the
+    /// stale Ack (`EmptyAckForDataRequest`). `request_on_wire` /
+    /// `fetch_controller_data_batch` now attribute marked Acks to the
+    /// request that earned them and keep waiting.
+    ///
+    /// The server below delays each completion Ack by 50 ms so it is
+    /// *still in flight* when the next identical request is being
+    /// processed — exactly the live failure window (a loaded server
+    /// leaves the Ack inbound for microseconds-to-milliseconds; the
+    /// delay makes the window deterministic). Round 1's wait reads
+    /// round 0's stale Ack first: under the old code that resolves
+    /// the wait with an error, under the fix it is attributed and
+    /// consumed.
+    #[tokio::test]
+    async fn back_to_back_identical_requests_do_not_cross_match_acks() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        const ROUNDS: usize = 5;
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+
+            // Handshake: answer the protocol request, then the client
+            // flags (same shape as the A5 test above).
+            loop {
+                let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                    .await
+                    .unwrap();
+                match header.packet_id {
+                    PacketId::RequestProtocolVersion => {
+                        let mut w = ByteWriter::new();
+                        w.write_u32(handshake::PROTOCOL_VERSION);
+                        let payload = w.into_bytes();
+                        let h = Header::new(
+                            PacketId::RequestProtocolVersion,
+                            DeviceId(0),
+                            payload.len() as u32,
+                        );
+                        stream.write_all(&h.serialize()).await.unwrap();
+                        stream.write_all(&payload).await.unwrap();
+                    }
+                    PacketId::SetClientFlags => {
+                        let mut w = ByteWriter::new();
+                        w.write_u32(0);
+                        let payload = w.into_bytes();
+                        let h = Header::new(
+                            PacketId::SetServerFlags,
+                            DeviceId(0),
+                            payload.len() as u32,
+                        );
+                        stream.write_all(&h.serialize()).await.unwrap();
+                        stream.write_all(&payload).await.unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+
+            // Serve exactly ROUNDS schema requests with the real
+            // server's reply shape: data frame immediately, then the
+            // completion Ack *50 ms later* (the regression window).
+            // The initial sync's RequestControllerCount is answered
+            // inline (it is not one of the rounds).
+            let mut served = 0;
+            while served < ROUNDS {
+                let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                    .await
+                    .unwrap();
+                if header.packet_id == PacketId::RequestControllerCount {
+                    let payload = [0u8; 4]; // empty list
+                    let h = Header::new(PacketId::RequestControllerCount, header.device_id, 4);
+                    stream.write_all(&h.serialize()).await.unwrap();
+                    stream.write_all(&payload).await.unwrap();
+                    continue;
+                }
+                assert_eq!(
+                    header.packet_id,
+                    PacketId::GetSettingsSchema,
+                    "round {served}: expected a schema request, got {:?}",
+                    header.packet_id
+                );
+
+                // Data frame: null-terminated JSON (what
+                // get_settings_schema parses).
+                let reply = format!("{{\"round\":{served}}}").into_bytes();
+                let h = Header::new(
+                    PacketId::GetSettingsSchema,
+                    header.device_id,
+                    reply.len() as u32 + 1,
+                );
+                stream.write_all(&h.serialize()).await.unwrap();
+                stream.write_all(&reply).await.unwrap();
+                stream.write_all(&[0u8]).await.unwrap();
+
+                // The Ack is still in flight when the client issues
+                // the next identical request — the regression window.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+
+                // Completion Ack: acked_pkt_id + status, 8 bytes —
+                // exactly what the real server's SendAck writes.
+                let mut w = ByteWriter::new();
+                w.write_u32(PacketId::GetSettingsSchema.as_raw());
+                w.write_u32(0); // status ok
+                let ack = w.into_bytes();
+                let h = Header::new(PacketId::Ack, header.device_id, ack.len() as u32);
+                stream.write_all(&h.serialize()).await.unwrap();
+                stream.write_all(&ack).await.unwrap();
+
+                served += 1;
+            }
+        });
+
+        let client = Client::connect_with(SessionConfig {
+            addr: addr.into(),
+            request_timeout: Duration::from_secs(2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // Back to back: round N's wait must survive round N-1's
+        // still-in-flight Ack (5 rounds × 50 ms ≈ 250 ms total).
+        for round in 0..ROUNDS {
+            let schema = client
+                .get_settings_schema(&format!("S{round}"))
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("round {round}: {e} — stray Ack cross-matched (regression)")
+                });
+            assert_eq!(schema, format!("{{\"round\":{round}}}"));
+        }
+
+        // The server task carries the round assertions; awaiting it
+        // fails the test on a panic.
+        server.await.unwrap();
+    }
+
+    /// Batch-path variant of the stray-Ack regression: the initial
+    /// sync's descriptor fetch leaves completion Acks inbound (the
+    /// server below holds them until the resync's requests are on the
+    /// wire); the resync batch then sees a stale Ack for a device that
+    /// *is* pending in its own batch. Without attribution the old code
+    /// misresolved it as "the data never arrived" (the batch failed and
+    /// rolled back); with attribution the marked Ack is consumed and
+    /// the resync completes.
+    #[tokio::test]
+    async fn resync_batch_attributes_stray_acks_from_initial_sync() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+
+            // Handshake (same shape as the A5 test above).
+            loop {
+                let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                    .await
+                    .unwrap();
+                match header.packet_id {
+                    PacketId::RequestProtocolVersion => {
+                        let mut w = ByteWriter::new();
+                        w.write_u32(handshake::PROTOCOL_VERSION);
+                        let payload = w.into_bytes();
+                        let h = Header::new(
+                            PacketId::RequestProtocolVersion,
+                            DeviceId(0),
+                            payload.len() as u32,
+                        );
+                        stream.write_all(&h.serialize()).await.unwrap();
+                        stream.write_all(&payload).await.unwrap();
+                    }
+                    PacketId::SetClientFlags => {
+                        let mut w = ByteWriter::new();
+                        w.write_u32(0);
+                        let payload = w.into_bytes();
+                        let h = Header::new(
+                            PacketId::SetServerFlags,
+                            DeviceId(0),
+                            payload.len() as u32,
+                        );
+                        stream.write_all(&h.serialize()).await.unwrap();
+                        stream.write_all(&payload).await.unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+
+            async fn reply_descriptor(stream: &mut tokio::net::TcpStream, dev: DeviceId) {
+                let data = ControllerData::mock_simple(&format!("Dev{}", dev.raw()), 0);
+                let mut w = ByteWriter::new();
+                data.serialize(&mut w).unwrap();
+                let payload = w.into_bytes();
+                let h = Header::new(PacketId::RequestControllerData, dev, payload.len() as u32);
+                stream.write_all(&h.serialize()).await.unwrap();
+                stream.write_all(&payload).await.unwrap();
+            }
+            async fn send_ack(stream: &mut tokio::net::TcpStream, dev: DeviceId) {
+                let mut w = ByteWriter::new();
+                w.write_u32(PacketId::RequestControllerData.as_raw());
+                w.write_u32(0); // status ok
+                let ack = w.into_bytes();
+                let h = Header::new(PacketId::Ack, dev, ack.len() as u32);
+                stream.write_all(&h.serialize()).await.unwrap();
+                stream.write_all(&ack).await.unwrap();
+            }
+
+            // ── Round 0: initial sync ─────────────────────────────
+            let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                .await
+                .unwrap();
+            assert_eq!(header.packet_id, PacketId::RequestControllerCount);
+            let list = ControllerList {
+                device_ids: vec![DeviceId(1), DeviceId(2)],
+            };
+            let mut w = ByteWriter::new();
+            list.serialize(&mut w).unwrap();
+            let payload = w.into_bytes();
+            let h = Header::new(
+                PacketId::RequestControllerCount,
+                header.device_id,
+                payload.len() as u32,
+            );
+            stream.write_all(&h.serialize()).await.unwrap();
+            stream.write_all(&payload).await.unwrap();
+
+            // The initial batch: both data replies go out, the
+            // completion Acks are *held* (the regression window —
+            // they must still be inbound when the resync batch runs).
+            let mut initial: Vec<DeviceId> = Vec::new();
+            while initial.len() < 2 {
+                let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                    .await
+                    .unwrap();
+                assert_eq!(header.packet_id, PacketId::RequestControllerData);
+                initial.push(header.device_id);
+            }
+            for dev in &initial {
+                reply_descriptor(&mut stream, *dev).await;
+            }
+
+            // ── Round 1: resync ───────────────────────────────────
+            let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                .await
+                .unwrap();
+            assert_eq!(header.packet_id, PacketId::RequestControllerCount);
+            let mut w = ByteWriter::new();
+            list.serialize(&mut w).unwrap();
+            let payload = w.into_bytes();
+            let h = Header::new(
+                PacketId::RequestControllerCount,
+                header.device_id,
+                payload.len() as u32,
+            );
+            stream.write_all(&h.serialize()).await.unwrap();
+            stream.write_all(&payload).await.unwrap();
+
+            let mut resync: Vec<DeviceId> = Vec::new();
+            while resync.len() < 2 {
+                let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                    .await
+                    .unwrap();
+                assert_eq!(header.packet_id, PacketId::RequestControllerData);
+                resync.push(header.device_id);
+            }
+            // The held Acks land *now* — while the resync batch is
+            // awaiting its (not yet sent) data replies.
+            for dev in &resync {
+                send_ack(&mut stream, *dev).await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            for dev in &resync {
+                reply_descriptor(&mut stream, *dev).await;
+            }
+        });
+
+        let client = Client::connect_with(SessionConfig {
+            addr: addr.into(),
+            request_timeout: Duration::from_secs(2),
+            ..Default::default()
+        })
+        .await
+        .expect("initial sync must complete");
+
+        let changes = client
+            .resync()
+            .await
+            .expect("resync must attribute the stray Acks and succeed");
+        assert!(changes.added.is_empty(), "added: {:?}", changes.added);
+        assert!(changes.removed.is_empty(), "removed: {:?}", changes.removed);
+        assert!(
+            changes.id_changed.is_empty(),
+            "id_changed: {:?}",
+            changes.id_changed
+        );
+        assert_eq!(changes.unchanged.len(), 2);
+
+        // The server task carries the round assertions; awaiting it
+        // fails the test on a panic.
+        server.await.unwrap();
+    }
+
+    /// §1.1 (audit v3) regression: descriptor fetches must be
+    /// *pipelined* — every `RequestControllerData` of a batch has to
+    /// arrive before the first reply goes out. This server withholds
+    /// each batch's answers until it has seen all three requests; the
+    /// old sequential code deadlocks against it (request 2 is only
+    /// sent after reply 1), so a regression fails fast via the
+    /// request timeout instead of passing.
+    #[tokio::test]
+    async fn resync_pipelines_descriptor_requests() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+
+            // Handshake: answer the protocol request, then the client
+            // flags (same shape as the A5 test above).
+            loop {
+                let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                    .await
+                    .unwrap();
+                match header.packet_id {
+                    PacketId::RequestProtocolVersion => {
+                        let mut w = ByteWriter::new();
+                        w.write_u32(handshake::PROTOCOL_VERSION);
+                        let payload = w.into_bytes();
+                        let h = Header::new(
+                            PacketId::RequestProtocolVersion,
+                            DeviceId(0),
+                            payload.len() as u32,
+                        );
+                        stream.write_all(&h.serialize()).await.unwrap();
+                        stream.write_all(&payload).await.unwrap();
+                    }
+                    PacketId::SetClientFlags => {
+                        let mut w = ByteWriter::new();
+                        w.write_u32(0);
+                        let payload = w.into_bytes();
+                        let h = Header::new(
+                            PacketId::SetServerFlags,
+                            DeviceId(0),
+                            payload.len() as u32,
+                        );
+                        stream.write_all(&h.serialize()).await.unwrap();
+                        stream.write_all(&payload).await.unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+
+            // Two batches of three descriptor requests (initial sync
+            // + resync), each answered only once *all three* have
+            // arrived — pipelining made observable.
+            let mut batch: Vec<DeviceId> = Vec::new();
+            let mut rounds = 0;
+            while rounds < 2 {
+                let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                    .await
+                    .unwrap();
+                match header.packet_id {
+                    PacketId::RequestControllerCount => {
+                        let list = ControllerList {
+                            device_ids: vec![DeviceId(1), DeviceId(2), DeviceId(3)],
+                        };
+                        let mut w = ByteWriter::new();
+                        list.serialize(&mut w).unwrap();
+                        let payload = w.into_bytes();
+                        let h = Header::new(
+                            PacketId::RequestControllerCount,
+                            header.device_id,
+                            payload.len() as u32,
+                        );
+                        stream.write_all(&h.serialize()).await.unwrap();
+                        stream.write_all(&payload).await.unwrap();
+                    }
+                    PacketId::RequestControllerData => {
+                        batch.push(header.device_id);
+                        if batch.len() < 3 {
+                            continue;
+                        }
+                        // All three arrived before any answer — now
+                        // reply to all of them (header-matched).
+                        for dev in batch.drain(..) {
+                            let data = ControllerData::mock_simple(&format!("Dev{}", dev.raw()), 0);
+                            let mut w = ByteWriter::new();
+                            data.serialize(&mut w).unwrap();
+                            let payload = w.into_bytes();
+                            let h = Header::new(
+                                PacketId::RequestControllerData,
+                                dev,
+                                payload.len() as u32,
+                            );
+                            stream.write_all(&h.serialize()).await.unwrap();
+                            stream.write_all(&payload).await.unwrap();
+                        }
+                        rounds += 1;
+                    }
+                    other => panic!("unexpected packet {other:?}"),
+                }
+            }
+        });
+
+        let client = Client::connect_with(SessionConfig {
+            addr: addr.into(),
+            request_timeout: Duration::from_secs(2),
+            ..Default::default()
+        })
+        .await
+        .expect("initial sync must pipeline its descriptor batch");
+
+        let changes = client
+            .resync()
+            .await
+            .expect("resync must pipeline its descriptor batch");
+        // Nothing changed between the two identical fetch rounds.
+        assert!(changes.added.is_empty() && changes.removed.is_empty());
+        assert_eq!(changes.unchanged.len(), 3);
+
+        server.await.unwrap();
+    }
+
+    /// §1.1 batch semantics: a per-device problem (unparseable reply)
+    /// surfaces as an error *after* the whole batch was collected, and
+    /// resync rolls the state back intact (audit A6) — the old entry
+    /// for the broken device survives.
+    #[tokio::test]
+    async fn resync_batch_device_error_rolls_back() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+
+            // Handshake (same shape as above).
+            loop {
+                let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                    .await
+                    .unwrap();
+                match header.packet_id {
+                    PacketId::RequestProtocolVersion => {
+                        let mut w = ByteWriter::new();
+                        w.write_u32(handshake::PROTOCOL_VERSION);
+                        let payload = w.into_bytes();
+                        let h = Header::new(
+                            PacketId::RequestProtocolVersion,
+                            DeviceId(0),
+                            payload.len() as u32,
+                        );
+                        stream.write_all(&h.serialize()).await.unwrap();
+                        stream.write_all(&payload).await.unwrap();
+                    }
+                    PacketId::SetClientFlags => {
+                        let mut w = ByteWriter::new();
+                        w.write_u32(0);
+                        let payload = w.into_bytes();
+                        let h = Header::new(
+                            PacketId::SetServerFlags,
+                            DeviceId(0),
+                            payload.len() as u32,
+                        );
+                        stream.write_all(&h.serialize()).await.unwrap();
+                        stream.write_all(&payload).await.unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+
+            // Round 0 (initial sync): both devices answer validly with
+            // the names the test asserts after rollback. Round 1
+            // (resync): device 1 valid, device 2 answers garbage.
+            let mut round = 0;
+            let mut batch: Vec<(DeviceId, Vec<u8>)> = Vec::new();
+            while round < 2 {
+                let (header, _body) = crate::session::framing::read_frame(&mut stream)
+                    .await
+                    .unwrap();
+                match header.packet_id {
+                    PacketId::RequestControllerCount => {
+                        let list = ControllerList {
+                            device_ids: vec![DeviceId(1), DeviceId(2)],
+                        };
+                        let mut w = ByteWriter::new();
+                        list.serialize(&mut w).unwrap();
+                        let payload = w.into_bytes();
+                        let h = Header::new(
+                            PacketId::RequestControllerCount,
+                            header.device_id,
+                            payload.len() as u32,
+                        );
+                        stream.write_all(&h.serialize()).await.unwrap();
+                        stream.write_all(&payload).await.unwrap();
+                    }
+                    PacketId::RequestControllerData => {
+                        batch.push((header.device_id, Vec::new()));
+                        if batch.len() < 2 {
+                            continue;
+                        }
+                        for (dev, _) in batch.drain(..) {
+                            let garbage = round == 1 && dev == DeviceId(2);
+                            let data = ControllerData::mock_simple(
+                                &format!(
+                                    "{}{}",
+                                    if round == 0 { "Init" } else { "Res" },
+                                    dev.raw()
+                                ),
+                                0,
+                            );
+                            let mut w = ByteWriter::new();
+                            if garbage {
+                                // Lies about its size: unparseable.
+                                w.write_u32(0xFFFF_FFFF);
+                            } else {
+                                data.serialize(&mut w).unwrap();
+                            }
+                            let payload = w.into_bytes();
+                            let h = Header::new(
+                                PacketId::RequestControllerData,
+                                dev,
+                                payload.len() as u32,
+                            );
+                            stream.write_all(&h.serialize()).await.unwrap();
+                            stream.write_all(&payload).await.unwrap();
+                        }
+                        round += 1;
+                    }
+                    other => panic!("unexpected packet {other:?}"),
+                }
+            }
+        });
+
+        let client = Client::connect_with(SessionConfig {
+            addr: addr.into(),
+            request_timeout: Duration::from_secs(2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        // Initial sync cached both descriptors ("Init1"/"Init2").
+        assert_eq!(
+            client.cached_controller(DeviceId(2)).await.unwrap().name,
+            "Init2"
+        );
+
+        let err = client
+            .resync()
+            .await
+            .expect_err("garbage reply must fail the resync");
+        assert!(
+            matches!(err, Error::Protocol(_)),
+            "expected a protocol error, got {err:?}"
+        );
+
+        // Rollback: the pre-resync entry survives (the batch collected
+        // *all* replies, then resync restored the previous state).
+        let cached = client.cached_controller(DeviceId(2)).await.unwrap();
+        assert_eq!(cached.name, "Init2", "rollback must restore the old entry");
+
+        // The session stayed healthy (a per-device problem is not a
+        // fault) — a second resync round would work; just prove the
+        // handle is still usable.
+        let _ = client.snapshot().await;
+
+        // The server task carries the round assertions; awaiting it
+        // fails the test on a panic.
+        server.await.unwrap();
+    }
+
+    /// A8 regression: the command channel is bounded — with capacity
+    /// 1 one command fits and the second is rejected (backpressure
+    /// instead of unbounded accumulation while the actor is busy).
+    #[tokio::test]
+    async fn command_channel_is_bounded() {
+        let server = MockServer::start().await.unwrap();
+        let cfg = SessionConfig {
+            addr: server.addr().into(),
+            command_capacity: 1,
+            ..Default::default()
+        };
+        let (shared, cmd_tx, _first) = spawn(cfg);
+        wait_generation(&shared, 1).await;
+
+        // No await between the two sends: the actor cannot have
+        // drained the channel, so the second send must hit the bound.
+        let (tx, _rx) = oneshot::channel();
+        assert!(cmd_tx.try_send(Command::Rescan { reply: tx }).is_ok());
+        let (tx2, _rx2) = oneshot::channel();
+        assert!(
+            cmd_tx.try_send(Command::Rescan { reply: tx2 }).is_err(),
+            "channel must be bounded at command_capacity"
+        );
+
+        server.shutdown().await;
+    }
+}

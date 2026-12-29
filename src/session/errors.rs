@@ -260,6 +260,64 @@ pub enum Op {
     Handshake,
 }
 
+/// Clone helpers: `SessionFault`/`Error` carry `io::Error` (not Clone), so
+/// faults are cloned by reconstruction with the same kind and message.
+pub(crate) trait CloneFault {
+    fn clone_fault(&self) -> SessionFault;
+    fn clone_err(&self) -> Error;
+}
+
+impl CloneFault for SessionFault {
+    fn clone_fault(&self) -> SessionFault {
+        match self {
+            SessionFault::Eof => SessionFault::Eof,
+            SessionFault::MalformedHeader { reason } => SessionFault::MalformedHeader {
+                reason: reason.clone(),
+            },
+            SessionFault::OversizedFrame { size, max } => SessionFault::OversizedFrame {
+                size: *size,
+                max: *max,
+            },
+            SessionFault::WriteIo(e) => {
+                SessionFault::WriteIo(std::io::Error::new(e.kind(), e.to_string()))
+            }
+            SessionFault::ReadIo(e) => {
+                SessionFault::ReadIo(std::io::Error::new(e.kind(), e.to_string()))
+            }
+            SessionFault::RequestTimeout(d) => SessionFault::RequestTimeout(*d),
+            SessionFault::WriteTimeout(d) => SessionFault::WriteTimeout(*d),
+            SessionFault::Shutdown => SessionFault::Shutdown,
+        }
+    }
+
+    fn clone_err(&self) -> Error {
+        Error::Session(self.clone_fault())
+    }
+}
+
+impl CloneFault for Error {
+    fn clone_fault(&self) -> SessionFault {
+        match self {
+            Error::Session(f) => f.clone_fault(),
+            _ => SessionFault::Shutdown,
+        }
+    }
+
+    fn clone_err(&self) -> Error {
+        match self {
+            Error::Session(f) => Error::Session(f.clone_fault()),
+            Error::Timeout { op, after } => Error::Timeout {
+                op: *op,
+                after: *after,
+            },
+            other => {
+                log::debug!("cloning non-clonable error as Io: {other}");
+                Error::Io(std::io::Error::other(other.to_string()))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

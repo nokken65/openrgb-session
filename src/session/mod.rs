@@ -49,6 +49,8 @@ pub mod validation;
 
 mod actor;
 mod addr;
+mod command;
+mod config;
 mod framing;
 mod handle;
 mod handle_admin;
@@ -57,10 +59,12 @@ mod handle_leds;
 mod handle_modes;
 mod handle_search;
 mod handshake;
+mod stats;
 
-pub use actor::{FaultSnapshot, FaultStats, SessionConfig, StatsSnapshot};
 pub use addr::Addr;
+pub use config::SessionConfig;
 pub use errors::{Error, Op, SessionFault, ValidationError};
+pub use stats::{FaultSnapshot, FaultStats, StatsSnapshot};
 
 /// Type alias for backwards compatibility with old test code that imported
 /// `SessionError` from `session`.

@@ -1,0 +1,779 @@
+//! The session actor: one task owning the socket and all mutable state.
+//!
+//! # Loop shape
+//!
+//! - **Connecting** — TCP connect + handshake + `RequestControllerCount`.
+//!   A failed *first* connect exits the actor (the handle side observes
+//!   `dead` and reports the failure — no orphan retry loops); later
+//!   failures retry with exponential backoff when `auto_reconnect`.
+//! - **Steady state** — one `tokio::select!` over:
+//!   - commands from `Client` handles (mpsc),
+//!   - incoming frames (read half, via the persistent [`Framer`]).
+//!
+//! The socket halves and the framer live in the actor struct for the whole
+//! loop: nothing is taken out and restored, so a reconnect or fault can
+//! never be overwritten by stale locals, and a `select!` cancellation
+//! mid-frame loses no socket bytes.
+//!
+//! Requests are handled *inline* inside command processing (the actor is
+//! the only writer, so there is no re-entrancy: while a command runs, no
+//! other command starts). Commands are therefore serialized — but *within*
+//! a command, descriptor fetches pipeline (audit v3 §1.1):
+//! [`Actor::fetch_controller_data_batch`] puts every request on the wire
+//! before awaiting the first reply. Reply matching stays unambiguous
+//! because each in-flight request within a batch is unique by
+//! (packet_id, device_id) — the same key the server echoes in its reply
+//! header.
+//!
+//! A request timeout (an *idle* deadline for batches, reset per received
+//! frame) is a [`SessionFault`] — the session is dropped and
+//! re-established; no tombstones, no TTL, no `reset_tombstones`.
+//!
+//! # Design notes (considered, deferred)
+//!
+//! Audit v3 §1.2 proposed decomposing the actor into `Connection` /
+//! `DeviceCache` / `OutboundQueue` *components* — separate structs with
+//! their own state. Deferred deliberately: the production code is ~1600
+//! lines, isolated unit tests without a mock server already exist
+//! (`test_actor()` + golden-wire tests), and the single-owner design is
+//! what makes the COW snapshot, the write deadlines and the fault
+//! semantics provably simple — splitting it across components would
+//! reintroduce shared-state reasoning for no measurable gain at this
+//! size. Revisit if the production code outgrows ~2500 lines.
+//!
+//! What this module does do is the harmless half of that idea: it is a
+//! directory, and the inherent methods live in focused files — `wire`
+//! (request/reply + frame routing), `outbound` (write queue), `state`
+//! (cache/events/snapshot) and `sync` (ID refresh + resync). Still
+//! **one** `Actor` struct with `&mut self` methods only — no new state,
+//! no channels between the pieces. The pure data types live beside the
+//! module: `SessionConfig`, `Command` and the stats types.
+//!
+//! # Write model
+//!
+//! Writes are deadline-bounded: a fired write deadline is a
+//! [`SessionFault::WriteTimeout`] — the kernel may have accepted part of
+//! the frame, so delivered bytes cannot be un-sent and silently retrying
+//! them would duplicate side effects (FLASH ops). The fault fails every
+//! queued reply and the actor reconnects (audit A1). LED frames coalesce
+//! latest-wins per device; control frames are FIFO and never dropped.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::TcpStream;
+use tokio::sync::{broadcast, mpsc, oneshot};
+
+use crate::events::Event;
+use crate::fingerprint::DeviceFingerprint;
+use crate::protocol::packets::ControllerData;
+use crate::protocol::{ByteReader, ByteWriter, DeviceId, Header, PacketId};
+use crate::session::command::Command;
+use crate::session::config::SessionConfig;
+use crate::session::errors::{CloneFault, Error, Op, SessionFault, ValidationError};
+use crate::session::framing::{self, Framer};
+use crate::session::handshake;
+use crate::session::snapshot::{Freshness, Snapshot};
+use crate::session::stats::{fault_cell, Stats};
+use crate::session::validation::{validate, Target};
+
+/// Reconnect backoff bounds.
+const BACKOFF_MIN: Duration = Duration::from_millis(250);
+const BACKOFF_MAX: Duration = Duration::from_secs(8);
+
+/// Shared state every `Client` handle clones cheaply.
+///
+/// Deliberately does *not* contain the command sender: the actor side of
+/// the session must never hold `cmd_tx`, or the channel could never close
+/// and dropping all `Client` handles would not stop the actor (audit C3).
+/// The sender lives in [`Client`](crate::session::Client) itself.
+pub struct SessionShared {
+    /// Published snapshot (COW: the actor swaps the `Arc`, readers clone).
+    ///
+    /// `arc_swap::ArcSwap` (audit v3 §3.1/§3.2): readers do a wait-free
+    /// atomic `load()` — no lock, no cache-line bouncing between readers,
+    /// and no poison to ignore (the old `RwLock<Arc<Snapshot>>` needed an
+    /// `unwrap_or_else(into_inner)` everywhere just to survive a panicked
+    /// reader). Publication can never be silently skipped — the old
+    /// try-write-and-spin dropped the update after 64 failed spins and the
+    /// snapshot lagged behind.
+    pub snapshot: arc_swap::ArcSwap<Snapshot>,
+    /// Best-effort event notifications (semantics already applied by the actor).
+    pub events: broadcast::Sender<Event>,
+    /// Persistent subscription backing `Client::next_event`: created at
+    /// spawn so the stream starts from the first event of the session,
+    /// and shared by all `Client` handles (queue semantics — each event
+    /// is delivered to exactly one caller). A caller that falls behind
+    /// sees the documented [`Event::Lagged`] marker (audit A4).
+    pub events_rx: tokio::sync::Mutex<broadcast::Receiver<Event>>,
+    /// Set once the actor has exited (graceful close or fatal error).
+    pub dead: AtomicBool,
+    /// Atomic operation counters for [`Stats`].
+    pub stats: Stats,
+}
+
+/// One pending frame in the outbound buffer.
+struct PendingFrame {
+    /// Fully serialized bytes (header + payload).
+    bytes: Vec<u8>,
+    /// Resolves the caller once the frame is fully written (or failed).
+    reply: oneshot::Sender<Result<(), Error>>,
+}
+
+/// A queued LED frame: the pre-serialized wire payload + the caller's
+/// reply slot (F2: no `Vec<Color>` retained, no serialization at drain).
+type LedFrame = (Vec<u8>, oneshot::Sender<Result<(), Error>>);
+
+/// The actor's mutable state.
+struct Actor {
+    cfg: SessionConfig,
+    shared: Arc<SessionShared>,
+    /// Resolves `Client::connect_with` with the *real* first-connect
+    /// outcome (audit C7); taken once, on the first connect attempt.
+    first_connect: Option<oneshot::Sender<Result<(), Error>>>,
+
+    read: Option<OwnedReadHalf>,
+    write: Option<OwnedWriteHalf>,
+    /// Persistent frame reader: partial header/payload survive a dropped
+    /// `select!` future (audit C1). Reset on every new socket.
+    framer: Framer,
+
+    /// Serialized bytes not yet accepted by the kernel.
+    out_buf: Vec<u8>,
+    /// How many bytes of `out_buf` the kernel has accepted.
+    out_off: usize,
+    /// Replies for the frames currently sitting in `out_buf`.
+    out_replies: Vec<oneshot::Sender<Result<(), Error>>>,
+    /// Latest-wins LED frames awaiting serialization.
+    led_frames: HashMap<DeviceId, LedFrame>,
+    /// FIFO control frames awaiting serialization.
+    control_queue: VecDeque<PendingFrame>,
+
+    ids: Vec<DeviceId>,
+    /// Device descriptors — a `BTreeMap` mirroring
+    /// [`Snapshot::controllers`](crate::Snapshot) so the published
+    /// snapshot iterates in `DeviceId` order (audit A10).
+    cache: BTreeMap<DeviceId, Arc<ControllerData>>,
+    /// Fingerprint → IDs. Collisions (identical serials from bad firmware)
+    /// keep both entries — dropping one would silently lose a device.
+    fingerprints: HashMap<DeviceFingerprint, Vec<DeviceId>>,
+    freshness: HashMap<DeviceId, Freshness>,
+    server_flags: u32,
+    generation: u64,
+
+    /// (acked packet id, device) pairs whose *data* reply has been
+    /// received but whose completion Ack has not been consumed yet
+    /// (stray-Ack attribution).
+    ///
+    /// The server answers every v6 request with `[reply][Ack]` — the
+    /// Ack going out right after the data frame, from the same thread.
+    /// A wait that returns on the data frame leaves the Ack inbound;
+    /// the next request of the *same* (packet_id, device) kind cannot
+    /// tell the stale Ack from its own by the header alone (they are
+    /// identical). The mark records "an Ack for this pair is still
+    /// owed", so a wait that sees such an Ack *before* its own data
+    /// reply attributes it to the previous request (the server's FIFO
+    /// per-client send queue guarantees the stale Ack precedes our
+    /// data) and keeps waiting instead of resolving with
+    /// `EmptyAckForDataRequest`.
+    ///
+    /// Every Ack consumption goes through [`Actor::handle_frame`],
+    /// which clears the mark — whoever reads the frame first owns it,
+    /// so marks never go stale. Cleared wholesale on every (re)connect:
+    /// a fresh stream cannot carry replies to this generation's
+    /// requests.
+    outstanding_data_acks: HashSet<(u32, DeviceId)>,
+
+    backoff: Duration,
+}
+
+/// Spawn the session actor.
+///
+/// Returns the shared handle state, the command sender, and a oneshot
+/// that resolves with the **real** first-connect outcome (audit C7:
+/// connection refused / protocol mismatch / handshake timeout surface
+/// verbatim instead of being swallowed into `Session(Shutdown)`).
+///
+/// The sender is deliberately **not** part of [`SessionShared`]: when the
+/// last `Client` handle drops it, the actor's `recv()` returns `None` and
+/// the session shuts down (audit C3).
+pub fn spawn(
+    cfg: SessionConfig,
+) -> (
+    Arc<SessionShared>,
+    mpsc::Sender<Command>,
+    oneshot::Receiver<Result<(), Error>>,
+) {
+    // A8: bounded command channel — a slow or busy actor applies
+    // backpressure to senders instead of accumulating commands without
+    // limit (the old unbounded channel let a 60 FPS × N-device loop
+    // pile up thousands of commands during a 5s inline request).
+    let (cmd_tx, cmd_rx) = mpsc::channel(cfg.command_capacity.max(1));
+    let (first_tx, first_rx) = oneshot::channel();
+    let (events, first_events_rx) = broadcast::channel(cfg.event_capacity.max(1));
+    let shared = Arc::new(SessionShared {
+        snapshot: arc_swap::ArcSwap::from_pointee(Snapshot::empty()),
+        events,
+        events_rx: tokio::sync::Mutex::new(first_events_rx),
+        dead: AtomicBool::new(false),
+        stats: Stats::default(),
+    });
+    let shared2 = Arc::clone(&shared);
+    tokio::spawn(async move {
+        let mut actor = Actor::new(cfg, shared2, first_tx);
+        actor.run(cmd_rx).await;
+        actor.shared.dead.store(true, Ordering::SeqCst);
+    });
+    (shared, cmd_tx, first_rx)
+}
+
+impl Actor {
+    fn new(
+        cfg: SessionConfig,
+        shared: Arc<SessionShared>,
+        first_connect: oneshot::Sender<Result<(), Error>>,
+    ) -> Self {
+        Self {
+            cfg,
+            shared,
+            first_connect: Some(first_connect),
+            read: None,
+            write: None,
+            framer: Framer::new(),
+            out_buf: Vec::new(),
+            out_off: 0,
+            out_replies: Vec::new(),
+            led_frames: HashMap::new(),
+            control_queue: VecDeque::new(),
+            ids: Vec::new(),
+            cache: BTreeMap::new(),
+            fingerprints: HashMap::new(),
+            freshness: HashMap::new(),
+            server_flags: 0,
+            generation: 0,
+            outstanding_data_acks: HashSet::new(),
+            backoff: BACKOFF_MIN,
+        }
+    }
+
+    /// Main loop.
+    ///
+    /// Shape (audit v2 C1/C2/C3): the socket halves and the framer live in
+    /// `self` for the whole loop — nothing is taken out and restored, so a
+    /// reconnect or a fault can never be overwritten by stale locals. The
+    /// `select!` yields an owned [`Tick`] because the frame future borrows
+    /// `self`; all state mutation happens after it resolves.
+    async fn run(&mut self, mut cmd_rx: mpsc::Receiver<Command>) {
+        loop {
+            // ── Phase 1: ensure a live session ────────────────────────────
+            if self.read.is_none() || self.write.is_none() {
+                let is_first = self.generation == 0;
+                match self.connect_and_sync().await {
+                    Ok(()) => {
+                        if is_first {
+                            // Tell connect_with the session is really up.
+                            if let Some(tx) = self.first_connect.take() {
+                                let _ = tx.send(Ok(()));
+                            }
+                        }
+                        // Flush frames queued during connect (A5: the
+                        // replayed handshake pushes may have queued
+                        // auto-ACKs — they must not wait for the next
+                        // select! tick).
+                        self.drain_outbound().await;
+                    }
+                    Err(e) => {
+                        if is_first {
+                            // First connect never succeeded: report the
+                            // *real* reason to connect_with (audit C7) and
+                            // die instead of lurking as an orphan retry
+                            // loop (audit C3).
+                            log::warn!("first connect failed: {e}; session actor exiting");
+                            if let Some(tx) = self.first_connect.take() {
+                                let _ = tx.send(Err(e));
+                            }
+                            return;
+                        }
+                        log::warn!("connect failed: {e}");
+                        if !self.cfg.auto_reconnect {
+                            return;
+                        }
+                        tokio::time::sleep(self.backoff).await;
+                        self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
+                        continue;
+                    }
+                }
+            }
+
+            // ── Phase 2: steady state ─────────────────────────────────────
+            let tick = tokio::select! {
+                cmd = cmd_rx.recv() => Tick::Cmd(cmd),
+                frame = self.next_frame() => Tick::Frame(frame),
+            };
+            let outcome = match tick {
+                Tick::Cmd(Some(cmd)) => self.handle_command(cmd).await,
+                // All senders dropped: bounded flush, then exit.
+                Tick::Cmd(None) => {
+                    self.graceful_close().await;
+                    LoopOutcome::Exit
+                }
+                Tick::Frame(Ok((header, payload))) => {
+                    self.shared
+                        .stats
+                        .bytes_rx
+                        .fetch_add((header.packet_size as u64) + 16, Ordering::Relaxed);
+                    if let Some(ack) = self.handle_frame(header, payload) {
+                        // Queue with the other outbound frames; the
+                        // post-iteration drain flushes them in order.
+                        let (tx, _rx) = oneshot::channel();
+                        self.control_queue.push_back(PendingFrame {
+                            bytes: ack,
+                            reply: tx,
+                        });
+                    }
+                    LoopOutcome::Continue
+                }
+                Tick::Frame(Err(e)) => {
+                    self.on_fault(e);
+                    LoopOutcome::Reconnect
+                }
+            };
+
+            match outcome {
+                LoopOutcome::Exit => return,
+                LoopOutcome::Continue => {
+                    // Flush pending writes after every iteration (commands
+                    // may have queued frames; a fired write deadline resumes
+                    // here).
+                    self.drain_outbound().await;
+                }
+                LoopOutcome::Reconnect => {}
+            }
+        }
+    }
+
+    /// Read the next inbound frame through the persistent framer.
+    ///
+    /// The framer's partial state lives in `self`, so dropping the returned
+    /// future (a `select!` branch won) loses nothing (audit C1).
+    async fn next_frame(&mut self) -> Result<(Header, Vec<u8>), Error> {
+        let Self { framer, read, .. } = self;
+        let read = read
+            .as_mut()
+            .ok_or(Error::Session(SessionFault::Shutdown))?;
+        framer.next_frame(read).await
+    }
+
+    /// Enable TCP keepalive on a freshly connected stream (audit A9).
+    ///
+    /// tokio doesn't expose `SO_KEEPALIVE`, so the stream makes a short
+    /// round trip through `std::net::TcpStream` and socket2 (which
+    /// encapsulates the `setsockopt` call — no `unsafe` in this crate).
+    /// OS default probe timings apply; the timing knobs would need
+    /// socket2's `all` feature plus per-platform `cfg` mirrors, which
+    /// isn't worth the portability burden for a localhost-oriented SDK.
+    ///
+    /// Callers must set `TCP_NODELAY` *after* this: the round trip can
+    /// reset other socket options (the pre-actor client hit exactly
+    /// that — see commit `6885bee`).
+    fn enable_keepalive(stream: TcpStream) -> Result<TcpStream, Error> {
+        let std_stream = stream.into_std()?;
+        let socket = socket2::Socket::from(std_stream);
+        socket.set_keepalive(true)?;
+        let std_stream: std::net::TcpStream = socket.into();
+        Ok(TcpStream::from_std(std_stream)?)
+    }
+
+    /// Connect, handshake, sync IDs, publish snapshot.
+    async fn connect_and_sync(&mut self) -> Result<(), Error> {
+        // A fresh stream cannot carry replies to the previous generation's
+        // requests — drop any stray-Ack attribution marks so they can
+        // never misresolve a wait on this connection.
+        self.outstanding_data_acks.clear();
+        // Audit C7: every connect step is deadline-bounded — a server that
+        // accepts the TCP connection and then goes silent must not hang the
+        // actor (and `connect_with`) forever.
+        let stream = match tokio::time::timeout(
+            self.cfg.connect_timeout,
+            TcpStream::connect(self.cfg.addr.as_str()),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(Error::Io(e)),
+            Err(_) => {
+                return Err(Error::Timeout {
+                    op: Op::Connect,
+                    after: self.cfg.connect_timeout,
+                })
+            }
+        };
+        // A9: keepalive first, NODELAY second — the std round-trip
+        // inside enable_keepalive can reset other socket options.
+        let stream = Self::enable_keepalive(stream)?;
+        stream.set_nodelay(true)?;
+        let (read, write) = stream.into_split();
+        let mut read = read;
+        let mut write = write;
+
+        // New socket ⇒ new stream: any partial frame state is stale (C1).
+        self.framer.reset();
+
+        let (flags, skipped) = match tokio::time::timeout(
+            self.cfg.handshake_timeout,
+            handshake::run_handshake(
+                &mut read,
+                &mut write,
+                &self.cfg.client_name,
+                self.cfg.client_flags,
+            ),
+        )
+        .await
+        {
+            Ok(r) => r?,
+            Err(_) => {
+                return Err(Error::Timeout {
+                    op: Op::Handshake,
+                    after: self.cfg.handshake_timeout,
+                })
+            }
+        };
+        self.server_flags = flags;
+        self.generation += 1;
+        self.shared.stats.reconnects.fetch_add(1, Ordering::Relaxed);
+
+        self.read = Some(read);
+        self.write = Some(write);
+
+        // Per-ID state is invalidated: a new session may reassign IDs.
+        // Fingerprints survive so `resync` can diff before/after.
+        self.cache.clear();
+        self.freshness.clear();
+        self.reset_outbound();
+
+        // A5: frames the handshake had to skip (server pushes that
+        // arrived mid-negotiation — SetServerName, a device-list update,
+        // even a ProfileAboutToLoad awaiting our auto-ACK) are replayed
+        // through the normal event path instead of being dropped forever.
+        // Queued auto-ACKs flush with the regular drain.
+        for (header, body) in skipped {
+            if let Some(ack) = self.handle_frame(header, body) {
+                let (tx, _rx) = oneshot::channel();
+                self.control_queue.push_back(PendingFrame {
+                    bytes: ack,
+                    reply: tx,
+                });
+            }
+        }
+
+        self.refresh_ids_internal().await?;
+
+        // C6: download every missing descriptor before the session is
+        // usable. Without this the cache is empty right after connect and
+        // the first geometry-dependent call (set_custom_mode, set_leds,
+        // …) fails with NoSuchDevice; the handle side also reads LED
+        // counts from the snapshot. A failed fetch is not fatal: the
+        // device falls back to lazy fetching (`ensure_layout_ready`).
+        self.fetch_missing_descriptors().await?;
+
+        self.publish_snapshot();
+        self.backoff = BACKOFF_MIN;
+        Ok(())
+    }
+
+    /// Record a session fault: drop the socket, count stats, fail waiters.
+    fn on_fault(&mut self, e: Error) {
+        let fault = match &e {
+            Error::Session(f) => f.clone_fault(),
+            other => {
+                log::error!("non-fault error in actor loop: {other}");
+                return;
+            }
+        };
+        log::warn!("session fault: {fault}");
+        fault_cell(&self.shared.stats.faults, &fault).fetch_add(1, Ordering::Relaxed);
+        // Fail everything already dequeued into `out_buf` *with the
+        // fault* — dropping those senders would leave their callers
+        // waiting on a dead oneshot (audit A1 cleanup).
+        self.fail_outbound(Error::Session(fault.clone_fault()));
+        self.reset_outbound();
+        self.read = None;
+        self.write = None;
+        // Fail queued senders — their frames never landed.
+        while let Some(frame) = self.control_queue.pop_front() {
+            let _ = frame.reply.send(Err(Error::Session(fault.clone_fault())));
+        }
+        for (_, (_, tx)) in self.led_frames.drain() {
+            let _ = tx.send(Err(Error::Session(fault.clone_fault())));
+        }
+    }
+
+    /// Handle one command from a `Client` handle.
+    ///
+    /// Mutates `self` in place — the socket halves are never taken out, so
+    /// a [`Command::Reconnect`] or an internal fault cannot be overwritten
+    /// by stale locals (audit C2).
+    async fn handle_command(&mut self, cmd: Command) -> LoopOutcome {
+        match cmd {
+            Command::SetLeds {
+                device,
+                payload,
+                reply,
+            } => {
+                // F2: the color count lives in the payload itself — the
+                // UpdateLeds wire format is `u32 data_size`, `u16
+                // num_colors`, colors, and the inlet serializes via
+                // `UpdateLeds::serialize_colors`, so the offset is
+                // guaranteed. Validation stays authoritative in the actor.
+                let Some(count_bytes) = payload.get(4..6) else {
+                    let _ = reply.send(Err(Error::Protocol(
+                        crate::error::ProtocolError::UnexpectedEof {
+                            needed: 6,
+                            got: payload.len(),
+                        },
+                    )));
+                    return LoopOutcome::Continue;
+                };
+                let count = u16::from_le_bytes([count_bytes[0], count_bytes[1]]) as usize;
+                if let Err(e) = self.validate_write(device, Target::AllLeds, Some(count)) {
+                    let _ = reply.send(Err(e));
+                    return LoopOutcome::Continue;
+                }
+                // A2: the frame is queued but not yet confirmed — the
+                // cached colors are about to diverge from the server
+                // state. PendingWrite keeps the layout usable (see
+                // `Freshness`); the UPDATELEDS echo (apply_event)
+                // confirms it. Not published: both Confirmed and
+                // PendingWrite are usable, and high-FPS loops must not
+                // pay a snapshot swap per frame.
+                self.freshness.insert(device, Freshness::PendingWrite);
+                if self.led_frames.insert(device, (payload, reply)).is_some() {
+                    self.shared
+                        .stats
+                        .frames_coalesced
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
+            Command::SendControl {
+                packet,
+                device,
+                payload,
+                target,
+                reply,
+            } => {
+                if let Some((t, count)) = target {
+                    if let Err(e) = self.validate_write(device, t, count) {
+                        let _ = reply.send(Err(e));
+                        return LoopOutcome::Continue;
+                    }
+                }
+                // P5: reject oversized payloads before they hit the queue
+                // (the old code only checked the u32 conversion and
+                // reported a bogus ColorCount error on overflow).
+                let size = match framing::check_frame_size(payload.len()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        return LoopOutcome::Continue;
+                    }
+                };
+                let header = Header::new(packet, device, size);
+                let mut bytes = Vec::with_capacity(16 + payload.len());
+                bytes.extend_from_slice(&header.serialize());
+                bytes.extend_from_slice(&payload);
+                self.control_queue.push_back(PendingFrame { bytes, reply });
+                // A2: cache-mutating packets (resize/configure/…) change
+                // the server-side structure; mark the descriptor Stale
+                // *before* the write lands so the next layout-dependent
+                // call re-fetches instead of acting on a possibly wrong
+                // cached layout. The old code stayed Confirmed through a
+                // zone resize and then sent wrong-sized LED packets.
+                if packet.mutates_cache() {
+                    self.freshness.insert(device, Freshness::Stale);
+                    self.publish_snapshot();
+                }
+            }
+
+            Command::Request {
+                packet,
+                device,
+                payload,
+                reply,
+            } => {
+                let result = self.request_on_wire(packet, device, &payload).await;
+                let _ = reply.send(result);
+            }
+
+            Command::ControllerData { device, reply } => {
+                let result = self.fetch_controller_data(device).await;
+                let _ = reply.send(result);
+            }
+
+            Command::ControllerDataBatch { devices, reply } => {
+                let result = self.fetch_controller_data_batch(&devices).await;
+                let _ = reply.send(result);
+            }
+
+            Command::RefreshDeviceIds { reply } => {
+                // C6: a refresh guarantees the snapshot is *usable* —
+                // ids and their descriptors (live tests and examples
+                // read controller data straight after a refresh).
+                let r = match self.refresh_ids_internal().await {
+                    Ok(()) => self.fetch_missing_descriptors().await,
+                    Err(e) => Err(e),
+                };
+                self.publish_snapshot();
+                let _ = reply.send(r);
+            }
+
+            Command::Resync { reply } => {
+                let r = self.resync_internal().await;
+                self.publish_snapshot();
+                let _ = reply.send(r);
+            }
+
+            Command::Rescan { reply } => {
+                // Fire-and-forget: queue the packet; the server's detection
+                // events arrive through the normal event path.
+                let header = Header::new(PacketId::RequestRescanDevices, DeviceId(0), 0);
+                let mut bytes = Vec::with_capacity(16);
+                bytes.extend_from_slice(&header.serialize());
+                self.control_queue.push_back(PendingFrame { bytes, reply });
+            }
+
+            Command::Reconnect { reply } => {
+                self.on_fault(Error::Session(SessionFault::Shutdown));
+                self.cache.clear();
+                self.freshness.clear();
+                self.ids.clear();
+                let r = self.connect_and_sync().await;
+                let _ = reply.send(r);
+            }
+
+            Command::Close { reply } => {
+                // Bounded flush, then actually exit (audit C3: the old code
+                // answered Ok and kept the session alive forever).
+                self.graceful_close().await;
+                let _ = reply.send(Ok(()));
+                return LoopOutcome::Exit;
+            }
+        }
+        LoopOutcome::Continue
+    }
+
+    /// Validate a write against the device list and the cached geometry
+    /// (invariant I6).
+    fn validate_write(
+        &self,
+        device: DeviceId,
+        target: Target,
+        color_count: Option<usize>,
+    ) -> Result<(), Error> {
+        // A write to a device the server never listed is always wrong —
+        // even CustomMode, which needs no geometry (audit C6).
+        if !self.ids.contains(&device) {
+            return Err(Error::Validation(ValidationError::NoSuchDevice(device)));
+        }
+        if matches!(target, Target::CustomMode) {
+            return Ok(());
+        }
+        // A2: the geometry may have changed server-side (resize/config/…)
+        // and the cache has not been re-fetched yet — refuse instead of
+        // validating against a possibly wrong layout. The handle side
+        // re-fetches on Stale (`ensure_layout_ready`), so this is a
+        // backstop for direct `send_control` callers.
+        if self.freshness.get(&device) == Some(&Freshness::Stale) {
+            return Err(Error::Validation(ValidationError::LayoutUnavailable(
+                device,
+            )));
+        }
+        let controller = self.cache.get(&device).map(Arc::clone);
+        validate(device, controller.as_deref(), target, color_count).map_err(Error::Validation)
+    }
+
+    /// Graceful close: bounded write flush, then drop the socket.
+    async fn graceful_close(&mut self) {
+        // Give pending writes one bounded chance to land.
+        let deadline = tokio::time::sleep(Duration::from_secs(1));
+        tokio::pin!(deadline);
+        loop {
+            if self.led_frames.is_empty()
+                && self.control_queue.is_empty()
+                && self.out_off >= self.out_buf.len()
+            {
+                break;
+            }
+            tokio::select! {
+                _ = &mut deadline => {
+                    log::debug!("close: write flush timed out; dropping socket");
+                    break;
+                }
+                _ = self.drain_outbound() => {}
+            }
+        }
+        self.reset_outbound();
+        self.read = None;
+        self.write = None;
+    }
+}
+
+/// What the steady-state select produced (owned, so `self` is free to
+/// mutate while the handler runs).
+enum Tick {
+    /// A command arrived (`None` = all senders dropped).
+    Cmd(Option<Command>),
+    /// An inbound frame was read (or the read failed).
+    Frame(Result<(Header, Vec<u8>), Error>),
+}
+
+/// What the steady-state select decided to do next.
+enum LoopOutcome {
+    /// Keep going with the same session.
+    Continue,
+    /// Session died; reconnect.
+    Reconnect,
+    /// Exit the loop.
+    Exit,
+}
+
+/// Parse an `Ack` packet payload: u32 acked_packet_id + u32 status.
+/// `None` when the payload is not in that shape (the packet is then routed
+/// through the normal event path, which logs the parse failure).
+fn parse_ack_pair(payload: &[u8]) -> Option<(u32, u32)> {
+    if payload.len() != 8 {
+        return None;
+    }
+    let mut r = ByteReader::new(payload);
+    let acked = r.read_u32().ok()?;
+    let status = r.read_u32().ok()?;
+    Some((acked, status))
+}
+
+/// Build the auto-ACK frame for a received packet.
+///
+/// Wire format (mirrors [`crate::events::parse_ack`]): `u32 acked_packet_id`
+/// followed by `u32 status`, where `0` means success. An empty Ack (the old
+/// behaviour) is a protocol violation — the peer reads two `u32`s and would
+/// run past the packet — so the payload is always 8 bytes.
+fn auto_ack_bytes(acked: PacketId, device: DeviceId) -> Vec<u8> {
+    let mut w = ByteWriter::with_capacity(8);
+    w.write_u32(acked.as_raw());
+    w.write_u32(0); // status: ok
+    let payload = w.into_bytes();
+    let mut bytes = Vec::with_capacity(crate::protocol::HEADER_SIZE + payload.len());
+    bytes.extend_from_slice(&Header::new(PacketId::Ack, device, payload.len() as u32).serialize());
+    bytes.extend_from_slice(&payload);
+    bytes
+}
+
+mod outbound;
+mod state;
+mod sync;
+mod wire;
+
+#[cfg(test)]
+mod tests;
