@@ -436,4 +436,106 @@ mod tests {
             zone_flag::GEOMETRY_MAY_CHANGE,
         ]);
     }
+
+    /// Bit values pinned to the OpenRGB SDK headers
+    /// (`RGBControllerInterface.h`: `MODE_FLAG_*`, `CONTROLLER_FLAG_*`,
+    /// `ZONE_FLAG_*`, `SEGMENT_FLAG_*`; `NetworkProtocol.h`:
+    /// `NET_CLIENT_FLAG_*`, `NET_SERVER_FLAG_*`). Uniqueness alone
+    /// wouldn't catch a wrong bit: a wrong `CAN_SAVE` bit silently
+    /// breaks capability gating — operations get rejected locally, or
+    /// sent to devices that don't support them.
+    #[test]
+    fn flag_bits_match_openrgb_sdk() {
+        // MODE_FLAG_* (SDK names: MANUAL_SAVE / AUTOMATIC_SAVE for
+        // bits 8/9; our names follow the audit vocabulary).
+        let mode_bits = [
+            (mode_flag::HAS_SPEED, 0),
+            (mode_flag::HAS_DIRECTION_LR, 1),
+            (mode_flag::HAS_DIRECTION_UD, 2),
+            (mode_flag::HAS_DIRECTION_HV, 3),
+            (mode_flag::HAS_BRIGHTNESS, 4),
+            (mode_flag::HAS_PER_LED_COLORS, 5),
+            (mode_flag::HAS_MODE_SPECIFIC_COLORS, 6),
+            (mode_flag::HAS_RANDOM_COLOR, 7),
+            (mode_flag::CAN_SAVE, 8),
+            (mode_flag::AUTO_SAVES, 9),
+            (mode_flag::REQUIRES_ENTIRE_DEVICE, 10),
+        ];
+        for &(bit, shift) in &mode_bits {
+            assert_eq!(bit, 1 << shift, "mode_flag bit {shift}");
+        }
+
+        let controller_bits = [
+            (controller_flag::LOCAL, 0),
+            (controller_flag::REMOTE, 1),
+            (controller_flag::VIRTUAL, 2),
+            (controller_flag::HIDDEN, 3),
+            (controller_flag::RESET_BEFORE_UPDATE, 8),
+            (controller_flag::MANUALLY_CONFIGURABLE_NAME, 16),
+            (controller_flag::MANUALLY_CONFIGURABLE_DEVICE_SPECIFIC, 17),
+            (controller_flag::MANUALLY_CONFIGURED_NAME, 24),
+            (controller_flag::MANUALLY_CONFIGURED_DEVICE_SPECIFIC, 25),
+        ];
+        for &(bit, shift) in &controller_bits {
+            assert_eq!(bit, 1 << shift, "controller_flag bit {shift}");
+        }
+
+        let zone_bits = [
+            (zone_flag::MANUALLY_CONFIGURABLE_SIZE_EFFECTS_ONLY, 0),
+            (zone_flag::MANUALLY_CONFIGURABLE_SIZE, 1),
+            (zone_flag::MANUALLY_CONFIGURABLE_NAME, 2),
+            (zone_flag::MANUALLY_CONFIGURABLE_TYPE, 3),
+            (zone_flag::MANUALLY_CONFIGURABLE_MATRIX_MAP, 4),
+            (zone_flag::MANUALLY_CONFIGURABLE_SEGMENTS, 5),
+            (zone_flag::MANUALLY_CONFIGURABLE_DEVICE_SPECIFIC, 6),
+            (zone_flag::MANUALLY_CONFIGURED_SIZE, 12),
+            (zone_flag::MANUALLY_CONFIGURED_NAME, 13),
+            (zone_flag::MANUALLY_CONFIGURED_TYPE, 14),
+            (zone_flag::MANUALLY_CONFIGURED_MATRIX_MAP, 15),
+            (zone_flag::MANUALLY_CONFIGURED_SEGMENTS, 16),
+            (zone_flag::MANUALLY_CONFIGURED_DEVICE_SPECIFIC, 17),
+            (zone_flag::GEOMETRY_MAY_CHANGE, 24),
+        ];
+        for &(bit, shift) in &zone_bits {
+            assert_eq!(bit, 1 << shift, "zone_flag bit {shift}");
+        }
+
+        assert_eq!(segment_flag::GROUP_START, 1 << 0);
+        assert_eq!(segment_flag::GROUP_MEMBER, 1 << 1);
+
+        let client_bits = [
+            (client_flag::SUPPORTS_RGBCONTROLLER, 0),
+            (client_flag::SUPPORTS_LOGMANAGER, 1),
+            (client_flag::SUPPORTS_PROFILEMANAGER, 2),
+            (client_flag::SUPPORTS_PLUGINMANAGER, 3),
+            (client_flag::SUPPORTS_SETTINGSMANAGER, 4),
+            (client_flag::REQUEST_LOCAL_CLIENT, 16),
+        ];
+        for &(bit, shift) in &client_bits {
+            assert_eq!(bit, 1 << shift, "client_flag bit {shift}");
+        }
+        assert_eq!(
+            client_flag::DEFAULT,
+            client_flag::SUPPORTS_RGBCONTROLLER
+                | client_flag::SUPPORTS_LOGMANAGER
+                | client_flag::SUPPORTS_PROFILEMANAGER
+                | client_flag::SUPPORTS_PLUGINMANAGER
+                | client_flag::SUPPORTS_SETTINGSMANAGER
+                | client_flag::REQUEST_LOCAL_CLIENT
+        );
+
+        let server_bits = [
+            (server_flag::SUPPORTS_RGBCONTROLLER, 0),
+            (server_flag::SUPPORTS_LOGMANAGER, 1),
+            (server_flag::SUPPORTS_PROFILEMANAGER, 2),
+            (server_flag::SUPPORTS_PLUGINMANAGER, 3),
+            (server_flag::SUPPORTS_SETTINGSMANAGER, 4),
+            (server_flag::SUPPORTS_DETECTION, 5),
+            (server_flag::SUPPORTS_DEVICE_INFO, 6),
+            (server_flag::LOCAL_CLIENT, 16),
+        ];
+        for &(bit, shift) in &server_bits {
+            assert_eq!(bit, 1 << shift, "server_flag bit {shift}");
+        }
+    }
 }

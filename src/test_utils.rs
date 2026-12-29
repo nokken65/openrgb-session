@@ -849,6 +849,47 @@ mod tests {
         server.shutdown().await;
     }
 
+    /// A descriptor the server refuses must show up in the refresh
+    /// report as a per-device failure — not vanish silently, and not
+    /// fail the whole refresh (a healthy device must still land in the
+    /// cache).
+    #[tokio::test]
+    async fn refresh_reports_per_device_descriptor_failures() {
+        let server = MockServer::start().await.unwrap();
+        server
+            .state()
+            .add_device(DeviceId(1), ControllerData::mock_simple("OK", 2))
+            .await;
+        server
+            .state()
+            .add_device(DeviceId(2), ControllerData::mock_simple("BAD", 2))
+            .await;
+        server.state().withhold_descriptor(DeviceId(2)).await;
+        // Connect tolerates the refused descriptor (lazy fetching
+        // covers it), so the session comes up.
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+
+        let report = client.refresh_device_ids().await.unwrap();
+        assert_eq!(
+            report.failed.len(),
+            1,
+            "exactly one failure: {:?}",
+            report.failed
+        );
+        assert_eq!(report.failed[0].0, DeviceId(2));
+        // The healthy device is cached despite its neighbour failing.
+        let snap = client.snapshot().await;
+        assert!(snap.controllers.contains_key(&DeviceId(1)));
+        assert!(!snap.controllers.contains_key(&DeviceId(2)));
+
+        // Released: the next refresh comes back clean.
+        server.state().release_descriptor(DeviceId(2)).await;
+        let report = client.refresh_device_ids().await.unwrap();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+
+        server.shutdown().await;
+    }
+
     /// The load+refresh helper must recognise a confirmation emitted
     /// right after the request (the subscription is created before the
     /// send — the broadcast has no replay) and re-fetch every

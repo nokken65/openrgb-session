@@ -258,17 +258,30 @@ impl Client {
     /// Pipelined descriptor fetch — internal batch path
     /// behind `ensure_cache_complete`: every request goes on the wire
     /// before the first reply is awaited (~1×RTT for the whole batch).
-    /// Per-device problems are tolerated by the actor (healthy devices
-    /// are still cached); a session fault surfaces here.
-    pub(super) async fn controller_data_batch(&self, devices: Vec<DeviceId>) -> Result<(), Error> {
+    /// Per-device problems don't fail the call: they come back in the
+    /// `Ok` list as `(device, error)` and the callers decide (log,
+    /// report, tolerate). A session fault surfaces as `Err`.
+    pub(super) async fn controller_data_batch(
+        &self,
+        devices: Vec<DeviceId>,
+    ) -> Result<Vec<(DeviceId, Error)>, Error> {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(Command::ControllerDataBatch { devices, reply: tx })
             .await?;
         rx.await.map_err(actor_gone)?
     }
 
-    /// Refresh the device list from the server.
-    pub async fn refresh_device_ids(&self) -> Result<(), Error> {
+    /// Refresh the device list from the server and backfill every
+    /// missing descriptor in one pipelined batch.
+    ///
+    /// The refresh itself only fails on a session fault. Per-device
+    /// descriptor problems (server rejection, unparseable reply) are
+    /// reported in the [`RefreshReport`] instead: the session stays
+    /// healthy, the affected device simply has no cached descriptor and
+    /// the next layout-dependent call re-fetches it lazily. A session
+    /// that just connected fetches everything up front, so an empty
+    /// `failed` list is the normal case.
+    pub async fn refresh_device_ids(&self) -> Result<RefreshReport, Error> {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(Command::RefreshDeviceIds { reply: tx })
             .await?;
@@ -400,6 +413,19 @@ impl Client {
     pub(crate) async fn send_cmd_pub(&self, cmd: Command) -> Result<(), Error> {
         self.send_cmd(cmd).await
     }
+}
+
+/// Per-device outcome of the descriptor backfill in
+/// [`Client::refresh_device_ids`].
+///
+/// A refresh only fails on a session fault; per-device descriptor
+/// problems land here instead, so the caller can tell "no devices"
+/// from "the descriptor of a known device could not be fetched".
+#[derive(Debug)]
+pub struct RefreshReport {
+    /// Devices whose descriptor could not be fetched or parsed, with
+    /// the cause of each failure. Empty on the happy path.
+    pub failed: Vec<(DeviceId, Error)>,
 }
 
 /// Fingerprint lookup failure.

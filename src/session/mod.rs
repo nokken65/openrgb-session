@@ -78,5 +78,5 @@ pub use stats::{FaultSnapshot, FaultStats, StatsSnapshot};
 /// Type alias for backwards compatibility with old test code that imported
 /// `SessionError` from `session`.
 pub type SessionError = Error;
-pub use handle::{Client, LookupError};
+pub use handle::{Client, LookupError, RefreshReport};
 pub use snapshot::{Freshness, Snapshot};

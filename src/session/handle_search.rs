@@ -95,9 +95,13 @@ impl Client {
         // request on the wire before awaiting the first reply, so the
         // completeness sync costs ~1×RTT for the whole batch instead of
         // N sequential round trips. A failed fetch leaves that device
-        // unsearchable but doesn't fail the whole search (per-device
-        // tolerance lives in the actor's batch path).
-        let _ = self.controller_data_batch(ids).await;
+        // unsearchable but doesn't fail the whole search — the failures
+        // are logged so a silently missing device is diagnosable.
+        if let Ok(failed) = self.controller_data_batch(ids).await {
+            for (id, e) in &failed {
+                log::warn!("search: descriptor fetch failed for {id:?}: {e}");
+            }
+        }
         Ok(())
     }
 }

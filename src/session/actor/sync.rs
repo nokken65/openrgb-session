@@ -15,11 +15,14 @@ use super::Actor;
 impl Actor {
     /// Fetch descriptors for listed devices missing from the cache.
     ///
-    /// Individual fetch failures are logged and skipped (lazy fetching on
-    /// the handle side covers them); a *session* fault (timeout/EoF) is
-    /// returned as [`SessionFault::Shutdown`] so the caller retries the
-    /// whole connect/refresh.
-    pub(super) async fn fetch_missing_descriptors(&mut self) -> Result<(), Error> {
+    /// Returns the per-device failures (device stays uncached; the lazy
+    /// fetching on the handle side covers them) instead of swallowing
+    /// them — a *session* fault (timeout/EoF/socket death) is returned
+    /// as [`SessionFault::Shutdown`] so the caller retries the whole
+    /// connect/refresh.
+    pub(super) async fn fetch_missing_descriptors(
+        &mut self,
+    ) -> Result<Vec<(DeviceId, Error)>, Error> {
         let ids = self.ids.clone();
         // One pipelined batch instead of N sequential round trips.
         let missing: Vec<DeviceId> = ids
@@ -27,21 +30,24 @@ impl Actor {
             .copied()
             .filter(|id| !self.cache.contains_key(id))
             .collect();
-        if !missing.is_empty() {
-            if let Err(e) = self.fetch_controller_data_batch(&missing).await {
-                // A *session* fault (timeout/EoF) drops the socket —
-                // surface Shutdown so the caller retries the whole
-                // connect/refresh. Per-device problems (unparseable
-                // reply, rejection) are logged inside the batch and
-                // skipped here: lazy fetching on the handle side covers
-                // them, and one bad device must not fail the refresh.
+        if missing.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self.fetch_controller_data_batch(&missing).await {
+            // A *session* fault (timeout/EoF) drops the socket —
+            // surface Shutdown so the caller retries the whole
+            // connect/refresh. Per-device problems (unparseable
+            // reply, rejection) are reported, not fatal: one bad
+            // device must not fail the refresh.
+            Err(e) => {
                 if self.read.is_none() || self.write.is_none() {
                     return Err(Error::Session(SessionFault::Shutdown));
                 }
                 log::warn!("descriptor batch fetch: {e}");
+                Ok(Vec::new())
             }
+            Ok(failed) => Ok(failed),
         }
-        Ok(())
     }
 
     /// Refresh the device list (set-compare; clear cache on change).
@@ -172,16 +178,23 @@ impl Actor {
         })
     }
 
-    /// Refresh IDs + fetch every descriptor; any failure aborts the whole
-    /// resync (the caller rolls back).
+    /// Refresh IDs + fetch every descriptor; any per-device failure or
+    /// session fault aborts the whole resync (the caller rolls back).
     pub(super) async fn resync_fetch_all(&mut self) -> Result<(), Error> {
         self.refresh_ids_internal().await?;
         let ids = self.ids.clone();
         // Pipeline the descriptor fetches — ~1×RTT for the whole
-        // batch instead of N sequential round trips. Any error (session
-        // fault or per-device problem) aborts; resync_internal rolls the
+        // batch instead of N sequential round trips. Any per-device
+        // problem or session fault aborts; resync_internal rolls the
         // state back.
-        self.fetch_controller_data_batch(&ids).await?;
+        let failed = self.fetch_controller_data_batch(&ids).await?;
+        if let Some((id, e)) = failed.into_iter().next() {
+            // Any per-device problem aborts the resync — a half-resynced
+            // snapshot would diff wrong. Log the first failure with its
+            // device (the parse-path errors don't name it otherwise).
+            log::warn!("resync: descriptor fetch failed for {id:?}: {e}");
+            return Err(e);
+        }
         Ok(())
     }
 }

@@ -138,137 +138,102 @@ pub enum PacketId {
     SignalUpdate,
 }
 
-impl PacketId {
-    /// Map a raw wire value to a known packet ID, or `None` if unknown.
-    pub fn from_raw(v: u32) -> Option<Self> {
-        Some(match v {
-            0 => Self::RequestControllerCount,
-            1 => Self::RequestControllerData,
-            10 => Self::Ack,
-            40 => Self::RequestProtocolVersion,
-            50 => Self::SetClientName,
-            51 => Self::SetServerName,
-            52 => Self::SetClientFlags,
-            53 => Self::SetServerFlags,
-            100 => Self::DeviceListUpdated,
-            101 => Self::DetectionStarted,
-            102 => Self::DetectionProgressChanged,
-            103 => Self::DetectionComplete,
-            120 => Self::GetI2cBusInfo,
-            121 => Self::GetHidDeviceInfo,
-            122 => Self::GetUsbDeviceInfo,
-            123 => Self::GetSerialPorts,
-            124 => Self::GetUsbSerialPorts,
-            140 => Self::RequestRescanDevices,
-            150 => Self::RequestProfileList,
-            151 => Self::RequestSaveProfile,
-            152 => Self::RequestLoadProfile,
-            153 => Self::RequestDeleteProfile,
-            154 => Self::UploadProfile,
-            155 => Self::DownloadProfile,
-            156 => Self::GetActiveProfile,
-            157 => Self::ActiveProfileChanged,
-            158 => Self::ProfileLoaded,
-            159 => Self::ProfileAboutToLoad,
-            160 => Self::ProfileListUpdated,
-            161 => Self::ClearActiveProfile,
-            200 => Self::GetPluginList,
-            201 => Self::PluginSpecific,
-            250 => Self::GetSettings,
-            251 => Self::GetSettingsSchema,
-            252 => Self::ModifySettings,
-            253 => Self::SetSettings,
-            254 => Self::SaveSettings,
-            300 => Self::ClearLogBuffer,
-            301 => Self::GetLogBuffer,
-            302 => Self::GetLogLevel,
-            303 => Self::SetLogLevel,
-            304 => Self::LoggedEntry,
-            1000 => Self::ResizeZone,
-            1001 => Self::ClearSegments,
-            1002 => Self::AddSegment,
-            1003 => Self::ConfigureZone,
-            1004 => Self::ConfigureDevice,
-            1005 => Self::SetHidden,
-            1050 => Self::UpdateLeds,
-            1051 => Self::UpdateZoneLeds,
-            1052 => Self::UpdateSingleLed,
-            1100 => Self::SetCustomMode,
-            1101 => Self::UpdateMode,
-            1102 => Self::SaveMode,
-            1103 => Self::UpdateZoneMode,
-            1130 => Self::SetDeviceSpecificConfiguration,
-            1131 => Self::SetDeviceSpecificZoneConfiguration,
-            1150 => Self::SignalUpdate,
-            _ => return None,
-        })
-    }
+/// Single source of truth for the variant ↔ wire-value correspondence:
+/// both lookup tables and the exhaustive test list are generated from
+/// this one list, so they cannot drift apart. Values transcribed from
+/// the `NET_PACKET_ID_*` constants in the OpenRGB SDK
+/// (`NetworkProtocol.h`).
+macro_rules! packet_ids {
+    ($($variant:ident = $raw:expr;)*) => {
+        impl PacketId {
+            /// Map a raw wire value to a known packet ID, or `None` if unknown.
+            pub fn from_raw(v: u32) -> Option<Self> {
+                match v {
+                    $($raw => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
 
-    /// Raw wire value of this packet ID.
-    pub const fn as_raw(self) -> u32 {
-        match self {
-            Self::Unknown(v) => v,
-            Self::RequestControllerCount => 0,
-            Self::RequestControllerData => 1,
-            Self::Ack => 10,
-            Self::RequestProtocolVersion => 40,
-            Self::SetClientName => 50,
-            Self::SetServerName => 51,
-            Self::SetClientFlags => 52,
-            Self::SetServerFlags => 53,
-            Self::DeviceListUpdated => 100,
-            Self::DetectionStarted => 101,
-            Self::DetectionProgressChanged => 102,
-            Self::DetectionComplete => 103,
-            Self::GetI2cBusInfo => 120,
-            Self::GetHidDeviceInfo => 121,
-            Self::GetUsbDeviceInfo => 122,
-            Self::GetSerialPorts => 123,
-            Self::GetUsbSerialPorts => 124,
-            Self::RequestRescanDevices => 140,
-            Self::RequestProfileList => 150,
-            Self::RequestSaveProfile => 151,
-            Self::RequestLoadProfile => 152,
-            Self::RequestDeleteProfile => 153,
-            Self::UploadProfile => 154,
-            Self::DownloadProfile => 155,
-            Self::GetActiveProfile => 156,
-            Self::ActiveProfileChanged => 157,
-            Self::ProfileLoaded => 158,
-            Self::ProfileAboutToLoad => 159,
-            Self::ProfileListUpdated => 160,
-            Self::ClearActiveProfile => 161,
-            Self::GetPluginList => 200,
-            Self::PluginSpecific => 201,
-            Self::GetSettings => 250,
-            Self::GetSettingsSchema => 251,
-            Self::ModifySettings => 252,
-            Self::SetSettings => 253,
-            Self::SaveSettings => 254,
-            Self::ClearLogBuffer => 300,
-            Self::GetLogBuffer => 301,
-            Self::GetLogLevel => 302,
-            Self::SetLogLevel => 303,
-            Self::LoggedEntry => 304,
-            Self::ResizeZone => 1000,
-            Self::ClearSegments => 1001,
-            Self::AddSegment => 1002,
-            Self::ConfigureZone => 1003,
-            Self::ConfigureDevice => 1004,
-            Self::SetHidden => 1005,
-            Self::UpdateLeds => 1050,
-            Self::UpdateZoneLeds => 1051,
-            Self::UpdateSingleLed => 1052,
-            Self::SetCustomMode => 1100,
-            Self::UpdateMode => 1101,
-            Self::SaveMode => 1102,
-            Self::UpdateZoneMode => 1103,
-            Self::SetDeviceSpecificConfiguration => 1130,
-            Self::SetDeviceSpecificZoneConfiguration => 1131,
-            Self::SignalUpdate => 1150,
+            /// Raw wire value of this packet ID.
+            pub const fn as_raw(self) -> u32 {
+                match self {
+                    $(Self::$variant => $raw,)*
+                    Self::Unknown(v) => v,
+                }
+            }
+
+            /// Every known packet ID (excluding [`Unknown`](Self::Unknown)).
+            ///
+            /// Generated from the same list as the lookup tables; the
+            /// exhaustive round-trip and duplicate tests iterate it.
+            #[cfg(test)]
+            pub(crate) const ALL_KNOWN: &'static [Self] = &[$(Self::$variant,)*];
         }
-    }
+    };
+}
 
+packet_ids! {
+    RequestControllerCount = 0;
+    RequestControllerData = 1;
+    Ack = 10;
+    RequestProtocolVersion = 40;
+    SetClientName = 50;
+    SetServerName = 51;
+    SetClientFlags = 52;
+    SetServerFlags = 53;
+    DeviceListUpdated = 100;
+    DetectionStarted = 101;
+    DetectionProgressChanged = 102;
+    DetectionComplete = 103;
+    GetI2cBusInfo = 120;
+    GetHidDeviceInfo = 121;
+    GetUsbDeviceInfo = 122;
+    GetSerialPorts = 123;
+    GetUsbSerialPorts = 124;
+    RequestRescanDevices = 140;
+    RequestProfileList = 150;
+    RequestSaveProfile = 151;
+    RequestLoadProfile = 152;
+    RequestDeleteProfile = 153;
+    UploadProfile = 154;
+    DownloadProfile = 155;
+    GetActiveProfile = 156;
+    ActiveProfileChanged = 157;
+    ProfileLoaded = 158;
+    ProfileAboutToLoad = 159;
+    ProfileListUpdated = 160;
+    ClearActiveProfile = 161;
+    GetPluginList = 200;
+    PluginSpecific = 201;
+    GetSettings = 250;
+    GetSettingsSchema = 251;
+    ModifySettings = 252;
+    SetSettings = 253;
+    SaveSettings = 254;
+    ClearLogBuffer = 300;
+    GetLogBuffer = 301;
+    GetLogLevel = 302;
+    SetLogLevel = 303;
+    LoggedEntry = 304;
+    ResizeZone = 1000;
+    ClearSegments = 1001;
+    AddSegment = 1002;
+    ConfigureZone = 1003;
+    ConfigureDevice = 1004;
+    SetHidden = 1005;
+    UpdateLeds = 1050;
+    UpdateZoneLeds = 1051;
+    UpdateSingleLed = 1052;
+    SetCustomMode = 1100;
+    UpdateMode = 1101;
+    SaveMode = 1102;
+    UpdateZoneMode = 1103;
+    SetDeviceSpecificConfiguration = 1130;
+    SetDeviceSpecificZoneConfiguration = 1131;
+    SignalUpdate = 1150;
+}
+
+impl PacketId {
     /// Whether the server expects the client to answer this packet with an
     /// [`Ack`](Self::Ack) **when it arrives as an inbound frame**.
     ///
@@ -315,52 +280,92 @@ impl PacketId {
 mod tests {
     use super::*;
 
+    /// Every known ID round-trips through both tables, and no two IDs
+    /// share a wire value. `ALL_KNOWN` and the tables come from the same
+    /// macro list, so this mainly guards the wire values themselves.
     #[test]
-    fn profile_ids_roundtrip() {
-        let ids = [
-            PacketId::RequestProfileList,
-            PacketId::RequestSaveProfile,
-            PacketId::RequestLoadProfile,
-            PacketId::RequestDeleteProfile,
-            PacketId::UploadProfile,
-            PacketId::DownloadProfile,
-            PacketId::GetActiveProfile,
-            PacketId::ActiveProfileChanged,
-            PacketId::ProfileLoaded,
-            PacketId::ProfileAboutToLoad,
-            PacketId::ProfileListUpdated,
-            PacketId::ClearActiveProfile,
+    fn all_known_ids_roundtrip_without_duplicates() {
+        let mut seen = std::collections::HashSet::new();
+        for &id in PacketId::ALL_KNOWN {
+            assert_eq!(PacketId::from_raw(id.as_raw()), Some(id), "{id:?}");
+            assert!(
+                seen.insert(id.as_raw()),
+                "duplicate wire value {} for {id:?}",
+                id.as_raw()
+            );
+        }
+    }
+
+    /// Wire values pinned to the `NET_PACKET_ID_*` constants of the
+    /// OpenRGB SDK (`NetworkProtocol.h`, cross-checked against the
+    /// release_1.1 tag). A typo in the table list fails here rather
+    /// than silently talking the wrong numbers on the wire.
+    #[test]
+    fn wire_values_match_openrgb_sdk() {
+        let golden: &[(PacketId, u32)] = &[
+            (PacketId::RequestControllerCount, 0),
+            (PacketId::RequestControllerData, 1),
+            (PacketId::Ack, 10),
+            (PacketId::RequestProtocolVersion, 40),
+            (PacketId::SetClientName, 50),
+            (PacketId::SetServerName, 51),
+            (PacketId::SetClientFlags, 52),
+            (PacketId::SetServerFlags, 53),
+            (PacketId::DeviceListUpdated, 100),
+            (PacketId::DetectionStarted, 101),
+            (PacketId::DetectionProgressChanged, 102),
+            (PacketId::DetectionComplete, 103),
+            (PacketId::GetI2cBusInfo, 120),
+            (PacketId::GetHidDeviceInfo, 121),
+            (PacketId::GetUsbDeviceInfo, 122),
+            (PacketId::GetSerialPorts, 123),
+            (PacketId::GetUsbSerialPorts, 124),
+            (PacketId::RequestRescanDevices, 140),
+            (PacketId::RequestProfileList, 150),
+            (PacketId::RequestSaveProfile, 151),
+            (PacketId::RequestLoadProfile, 152),
+            (PacketId::RequestDeleteProfile, 153),
+            (PacketId::UploadProfile, 154),
+            (PacketId::DownloadProfile, 155),
+            (PacketId::GetActiveProfile, 156),
+            (PacketId::ActiveProfileChanged, 157),
+            (PacketId::ProfileLoaded, 158),
+            (PacketId::ProfileAboutToLoad, 159),
+            (PacketId::ProfileListUpdated, 160),
+            (PacketId::ClearActiveProfile, 161),
+            (PacketId::GetPluginList, 200),
+            (PacketId::PluginSpecific, 201),
+            (PacketId::GetSettings, 250),
+            (PacketId::GetSettingsSchema, 251),
+            (PacketId::ModifySettings, 252),
+            (PacketId::SetSettings, 253),
+            (PacketId::SaveSettings, 254),
+            (PacketId::ClearLogBuffer, 300),
+            (PacketId::GetLogBuffer, 301),
+            (PacketId::GetLogLevel, 302),
+            (PacketId::SetLogLevel, 303),
+            (PacketId::LoggedEntry, 304),
+            (PacketId::ResizeZone, 1000),
+            (PacketId::ClearSegments, 1001),
+            (PacketId::AddSegment, 1002),
+            (PacketId::ConfigureZone, 1003),
+            (PacketId::ConfigureDevice, 1004),
+            (PacketId::SetHidden, 1005),
+            (PacketId::UpdateLeds, 1050),
+            (PacketId::UpdateZoneLeds, 1051),
+            (PacketId::UpdateSingleLed, 1052),
+            (PacketId::SetCustomMode, 1100),
+            (PacketId::UpdateMode, 1101),
+            (PacketId::SaveMode, 1102),
+            (PacketId::UpdateZoneMode, 1103),
+            (PacketId::SetDeviceSpecificConfiguration, 1130),
+            (PacketId::SetDeviceSpecificZoneConfiguration, 1131),
+            (PacketId::SignalUpdate, 1150),
         ];
-        for id in ids {
-            assert_eq!(PacketId::from_raw(id.as_raw()), Some(id));
-        }
-    }
-
-    #[test]
-    fn client_flags_id() {
-        assert_eq!(PacketId::from_raw(52), Some(PacketId::SetClientFlags));
-    }
-
-    #[test]
-    fn device_config_ids_roundtrip() {
-        for id in [
-            PacketId::ConfigureDevice,
-            PacketId::SetHidden,
-            PacketId::SetDeviceSpecificConfiguration,
-            PacketId::SetDeviceSpecificZoneConfiguration,
-        ] {
-            assert_eq!(PacketId::from_raw(id.as_raw()), Some(id));
-        }
-    }
-
-    #[test]
-    fn zone_config_ids_roundtrip() {
-        for id in [
-            PacketId::ClearSegments,
-            PacketId::AddSegment,
-            PacketId::ConfigureZone,
-        ] {
-            assert_eq!(PacketId::from_raw(id.as_raw()), Some(id));
+        assert_eq!(golden.len(), PacketId::ALL_KNOWN.len());
+        for &(id, raw) in golden {
+            assert_eq!(id.as_raw(), raw, "{id:?}");
+            assert_eq!(PacketId::from_raw(raw), Some(id), "{id:?}");
         }
     }
 

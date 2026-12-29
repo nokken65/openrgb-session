@@ -59,16 +59,17 @@ impl Actor {
     /// silent mid-batch still faults the session.
     ///
     /// Per-device problems (unparseable reply, rejecting Ack) do not
-    /// abort the batch: the device stays uncached and the first error is
-    /// returned once every reply arrived (callers decide — resync rolls
-    /// back, searches tolerate). Session faults (timeout, IO, socket
-    /// death) fault the session and abort immediately.
+    /// abort the batch: the device stays uncached and every failure is
+    /// returned as `(device, error)` once all replies arrived — callers
+    /// decide (resync rolls back, refresh reports, searches tolerate).
+    /// Session faults (timeout, IO, socket death) fault the session and
+    /// abort immediately with `Err`.
     pub(super) async fn fetch_controller_data_batch(
         &mut self,
         ids: &[DeviceId],
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<(DeviceId, Error)>, Error> {
         if ids.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         // One payload for every request: the protocol version.
         let mut w = ByteWriter::new();
@@ -100,7 +101,7 @@ impl Actor {
 
         let deadline = tokio::time::sleep(self.cfg.request_timeout);
         tokio::pin!(deadline);
-        let mut first_err: Option<Error> = None;
+        let mut failed: Vec<(DeviceId, Error)> = Vec::new();
         while !pending.is_empty() {
             enum BatchTick {
                 Frame(Result<(Header, Vec<u8>), Error>),
@@ -156,9 +157,7 @@ impl Actor {
                                             status: AckStatus::from_raw(status),
                                         }
                                     };
-                                    if first_err.is_none() {
-                                        first_err = Some(e);
-                                    }
+                                    failed.push((device, e));
                                     continue;
                                 }
                             }
@@ -190,9 +189,7 @@ impl Actor {
                                     "unparseable ControllerData for {:?}: {e}",
                                     header.device_id
                                 );
-                                if first_err.is_none() {
-                                    first_err = Some(Error::Protocol(e));
-                                }
+                                failed.push((header.device_id, Error::Protocol(e)));
                             }
                         }
                         continue;
@@ -221,10 +218,7 @@ impl Actor {
             }
         }
         self.publish_snapshot();
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        Ok(failed)
     }
 
     /// Put one request frame on the wire through the bounded queue.

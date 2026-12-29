@@ -94,6 +94,7 @@ use crate::session::command::Command;
 use crate::session::config::SessionConfig;
 use crate::session::errors::{CloneFault, Error, Op, SessionFault, ValidationError};
 use crate::session::framing::{self, Framer};
+use crate::session::handle::RefreshReport;
 use crate::session::handshake;
 use crate::session::snapshot::{Freshness, Snapshot};
 use crate::session::stats::{fault_cell, Stats};
@@ -540,9 +541,13 @@ impl Actor {
         // usable. Without this the cache is empty right after connect and
         // the first geometry-dependent call (set_leds, set_mode, …)
         // would pay a lazy fetch of its own; the handle side also reads
-        // LED counts from the snapshot. A failed fetch is not fatal: the
-        // device falls back to lazy fetching (`ensure_descriptor`).
-        self.fetch_missing_descriptors().await?;
+        // LED counts from the snapshot. A per-device fetch failure is
+        // not fatal: the device falls back to lazy fetching
+        // (`ensure_descriptor`); only a session fault aborts the connect.
+        let failed = self.fetch_missing_descriptors().await?;
+        for (id, e) in &failed {
+            log::warn!("connect: descriptor fetch failed for {id:?}: {e}");
+        }
 
         self.publish_snapshot();
         self.backoff = BACKOFF_MIN;
@@ -694,11 +699,15 @@ impl Actor {
             }
 
             Command::RefreshDeviceIds { reply } => {
-                // A refresh guarantees the snapshot is *usable* —
-                // ids and their descriptors (live tests and examples
-                // read controller data straight after a refresh).
+                // The refresh backfills descriptors, but per-device
+                // failures are part of the report, not an error: the
+                // session stays healthy and lazy fetching covers the
+                // rest. Only a session fault fails the command.
                 let r = match self.refresh_ids_internal().await {
-                    Ok(()) => self.fetch_missing_descriptors().await,
+                    Ok(()) => self
+                        .fetch_missing_descriptors()
+                        .await
+                        .map(|failed| RefreshReport { failed }),
                     Err(e) => Err(e),
                 };
                 self.publish_snapshot();

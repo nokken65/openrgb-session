@@ -12,6 +12,7 @@ use crate::fingerprint::DeviceChanges;
 use crate::protocol::packets::ControllerData;
 use crate::protocol::{DeviceId, PacketId};
 use crate::session::errors::Error;
+use crate::session::handle::RefreshReport;
 use crate::session::validation::Target;
 
 /// Commands sent from `Client` handles to the actor.
@@ -73,16 +74,17 @@ pub enum Command {
         /// Devices to fetch (duplicates are harmless — the second reply
         /// for a device is routed through the event path).
         devices: Vec<DeviceId>,
-        /// Resolves with the batch outcome: healthy devices are cached;
-        /// per-device parse/rejection problems surface as the first error
-        /// (the session stays healthy for those), session faults abort.
-        reply: oneshot::Sender<Result<(), Error>>,
+        /// Resolves with the per-device failures `(device, error)`:
+        /// healthy devices are cached, per-device parse/rejection
+        /// problems come back in the `Ok` list (the session stays
+        /// healthy for those); session faults abort with `Err`.
+        reply: oneshot::Sender<Result<Vec<(DeviceId, Error)>, Error>>,
     },
 
     /// Refresh the device list from the server.
     RefreshDeviceIds {
-        /// Resolves when done.
-        reply: oneshot::Sender<Result<(), Error>>,
+        /// Resolves with the per-device descriptor backfill report.
+        reply: oneshot::Sender<Result<RefreshReport, Error>>,
     },
 
     /// Resync: refresh IDs and re-fetch descriptors; report the changes.

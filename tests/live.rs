@@ -61,25 +61,26 @@ async fn connect() -> Client {
 
 /// Fetch all controllers and return cloned data for convenience.
 ///
-/// `refresh_device_ids` guarantees *usable* state — ids **and** their
-/// descriptors — so every id must have a cached descriptor;
-/// a missing one means the guarantee regressed.
+/// On healthy hardware every listed device must come back with a
+/// descriptor — `refresh_device_ids` reports per-device failures
+/// instead of erroring, so the assert below is what turns a partial
+/// backfill into a loud test failure.
 async fn synced_devices(client: &Client) -> Vec<(DeviceId, Arc<ControllerData>)> {
-    client
+    let report = client
         .refresh_device_ids()
         .await
         .expect("refresh_device_ids");
+    assert!(
+        report.failed.is_empty(),
+        "refresh must leave every device id with a descriptor, failed: {:?}",
+        report.failed
+    );
     let snap = client.snapshot().await;
     let devices: Vec<(DeviceId, Arc<ControllerData>)> = snap
         .ids
         .iter()
         .filter_map(|id| snap.controller(*id).map(|d| (*id, d)))
         .collect();
-    assert_eq!(
-        devices.len(),
-        snap.ids.len(),
-        "refresh must leave every device id with a descriptor"
-    );
     devices
 }
 

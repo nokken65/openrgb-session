@@ -93,8 +93,8 @@ impl Client {
     /// while waiting are already applied to the snapshot by the
     /// actor.
     ///
-    /// Per-device re-fetch problems are tolerated by the actor
-    /// (healthy devices are still cached); a session fault propagates.
+    /// Per-device re-fetch problems are reported in the log (healthy
+    /// devices are still cached); a session fault propagates.
     pub async fn load_profile_and_refresh(&self, name: &str) -> Result<(), Error> {
         let mut rx = self.subscribe();
         self.send_load_profile(name).await?;
@@ -102,7 +102,10 @@ impl Client {
         // Re-fetch every known descriptor so the snapshot reflects the
         // profile's state.
         let ids: Vec<DeviceId> = self.device_ids().await.to_vec();
-        self.controller_data_batch(ids).await?;
+        let failed = self.controller_data_batch(ids).await?;
+        for (id, e) in &failed {
+            log::warn!("profile refresh: descriptor re-fetch failed for {id:?}: {e}");
+        }
         Ok(())
     }
 
