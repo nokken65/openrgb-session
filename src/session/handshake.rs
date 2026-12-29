@@ -8,13 +8,18 @@
 //! 3. `SetClientFlags(...)` and wait for the server's `SetServerFlags`
 //!    event within the handshake deadline.
 
+use std::sync::atomic::Ordering;
+
 use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
 use crate::error::ProtocolError;
-use crate::protocol::{write_packet_vectored, ByteReader, ByteWriter, DeviceId, Header, PacketId};
+use crate::protocol::{
+    write_packet_vectored, ByteReader, ByteWriter, DeviceId, Header, PacketId, HEADER_SIZE,
+};
 use crate::session::errors::Error;
 use crate::session::framing;
+use crate::session::stats::Stats;
 
 /// The OpenRGB protocol version this crate speaks (v6).
 pub const PROTOCOL_VERSION: u32 = 6;
@@ -32,12 +37,17 @@ pub const PROTOCOL_VERSION: u32 = 6;
 /// through the normal event path so no packet is ever lost.
 /// Any failure returns an [`Error`] — the caller drops the socket and
 /// retries with backoff.
+///
+/// Every byte read from or written to the socket is counted into
+/// `stats`: the handshake is the one phase whose traffic bypasses the
+/// actor's single read/write counting points, so it counts its own.
 pub(crate) async fn run_handshake(
     read: &mut OwnedReadHalf,
     write: &mut OwnedWriteHalf,
     client_name: &str,
     client_flags: u32,
     max_frame_size: u32,
+    stats: &Stats,
 ) -> Result<(u32, Vec<(Header, Vec<u8>)>), Error> {
     // Frames skipped while waiting for the expected replies — replayed
     // by the actor after the handshake.
@@ -55,6 +65,7 @@ pub(crate) async fn run_handshake(
         &payload,
         &mut skipped,
         max_frame_size,
+        stats,
     )
     .await?;
     if reply.len() != 4 {
@@ -77,7 +88,7 @@ pub(crate) async fn run_handshake(
     let mut w = ByteWriter::new();
     w.write_null_terminated(client_name)?;
     let payload = w.into_bytes();
-    write_frame(write, PacketId::SetClientName, DeviceId(0), &payload).await?;
+    write_frame(write, PacketId::SetClientName, DeviceId(0), &payload, stats).await?;
 
     // 3. Client flags + wait for SetServerFlags.
     //    The flag set comes from `SessionConfig::client_flags`
@@ -85,9 +96,16 @@ pub(crate) async fn run_handshake(
     let mut w = ByteWriter::new();
     w.write_u32(client_flags);
     let payload = w.into_bytes();
-    write_frame(write, PacketId::SetClientFlags, DeviceId(0), &payload).await?;
+    write_frame(
+        write,
+        PacketId::SetClientFlags,
+        DeviceId(0),
+        &payload,
+        stats,
+    )
+    .await?;
 
-    let flags = wait_for_server_flags(read, &mut skipped, max_frame_size).await?;
+    let flags = wait_for_server_flags(read, &mut skipped, max_frame_size, stats).await?;
     Ok((flags, skipped))
 }
 
@@ -102,12 +120,18 @@ pub(crate) async fn write_frame(
     packet: PacketId,
     device: DeviceId,
     payload: &[u8],
+    stats: &Stats,
 ) -> Result<(), Error> {
     // One size check for every writer path (handshake included).
     let size = framing::check_frame_size(payload.len())?;
     let header = Header::new(packet, device, size);
     write_packet_vectored(write, &header, payload).await?;
     write.flush().await?;
+    // `write_packet_vectored` resumes partial writes internally, so a
+    // successful call means the whole frame landed.
+    stats
+        .bytes_tx
+        .fetch_add(HEADER_SIZE as u64 + payload.len() as u64, Ordering::Relaxed);
     Ok(())
 }
 
@@ -119,6 +143,11 @@ pub(crate) async fn write_frame(
 /// expected reply (server pushes during negotiation) are collected into
 /// `skipped` — the actor replays them through `handle_frame` after the
 /// handshake so nothing is lost.
+// The eight parameters are eight distinct concepts (the two socket
+// halves, the request triple, the skip collector, the frame cap, the
+// byte counter); grouping them into a context struct would add a type
+// without adding meaning. Single pub(crate) caller chain.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn request_raw(
     read: &mut OwnedReadHalf,
     write: &mut OwnedWriteHalf,
@@ -127,10 +156,15 @@ pub(crate) async fn request_raw(
     payload: &[u8],
     skipped: &mut Vec<(Header, Vec<u8>)>,
     max_frame_size: u32,
+    stats: &Stats,
 ) -> Result<Vec<u8>, Error> {
-    write_frame(write, packet, device, payload).await?;
+    write_frame(write, packet, device, payload, stats).await?;
     loop {
         let (header, body) = framing::read_frame(read, max_frame_size).await?;
+        stats.bytes_rx.fetch_add(
+            header.packet_size as u64 + HEADER_SIZE as u64,
+            Ordering::Relaxed,
+        );
         if header.packet_id == packet && header.device_id == device {
             return Ok(body);
         }
@@ -153,9 +187,14 @@ async fn wait_for_server_flags(
     read: &mut OwnedReadHalf,
     skipped: &mut Vec<(Header, Vec<u8>)>,
     max_frame_size: u32,
+    stats: &Stats,
 ) -> Result<u32, Error> {
     loop {
         let (header, body) = framing::read_frame(read, max_frame_size).await?;
+        stats.bytes_rx.fetch_add(
+            header.packet_size as u64 + HEADER_SIZE as u64,
+            Ordering::Relaxed,
+        );
         if header.packet_id == PacketId::SetServerFlags {
             if body.len() != 4 {
                 return Err(Error::Protocol(ProtocolError::InvalidLength {

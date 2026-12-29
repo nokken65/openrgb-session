@@ -7,7 +7,6 @@
 //! the design notes in the parent module).
 
 use std::collections::HashSet;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -192,10 +191,6 @@ impl Actor {
                     self.serve_command_while_waiting(cmd).await?;
                 }
                 BatchTick::Frame(Ok((header, body))) => {
-                    self.shared
-                        .stats
-                        .bytes_rx
-                        .fetch_add((header.packet_size as u64) + 16, Ordering::Relaxed);
                     // Any progress extends the idle window; the total
                     // budget keeps running regardless.
                     idle.as_mut()
@@ -300,10 +295,6 @@ impl Actor {
                         self.serve_command_while_waiting(cmd).await?;
                     }
                     DrainTick::Frame(Ok((header, body))) => {
-                        self.shared
-                            .stats
-                            .bytes_rx
-                            .fetch_add((header.packet_size as u64) + 16, Ordering::Relaxed);
                         if header.packet_id == PacketId::Ack {
                             if let Some((acked, _)) = parse_ack_pair(&body) {
                                 if acked == PacketId::RequestControllerData.as_raw()
@@ -463,10 +454,6 @@ impl Actor {
                     self.serve_command_while_waiting(cmd).await?;
                 }
                 ReqTick::Frame(Ok((header, body))) => {
-                    self.shared
-                        .stats
-                        .bytes_rx
-                        .fetch_add((header.packet_size as u64) + 16, Ordering::Relaxed);
                     // An Ack for *this* (packet_id, device) pair:
                     // - data already in hand → it is the completion Ack
                     //   the envelope is waiting for: consume it and

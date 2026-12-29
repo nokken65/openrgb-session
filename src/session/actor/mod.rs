@@ -113,7 +113,9 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use crate::events::Event;
 use crate::fingerprint::DeviceFingerprint;
 use crate::protocol::packets::ControllerData;
-use crate::protocol::{ByteReader, ByteWriter, Color, DeviceId, Header, PacketId, MAX_PACKET_SIZE};
+use crate::protocol::{
+    ByteReader, ByteWriter, Color, DeviceId, Header, PacketId, HEADER_SIZE, MAX_PACKET_SIZE,
+};
 use crate::session::command::Command;
 use crate::session::config::SessionConfig;
 use crate::session::errors::{CloneFault, Error, Op, SessionFault, ValidationError};
@@ -494,10 +496,6 @@ impl Actor {
                     LoopOutcome::Exit
                 }
                 Tick::Frame(Ok((header, payload))) => {
-                    self.shared
-                        .stats
-                        .bytes_rx
-                        .fetch_add((header.packet_size as u64) + 16, Ordering::Relaxed);
                     if let Some(ack) = self.handle_frame(header, payload) {
                         // Queue with the other outbound frames; the
                         // post-iteration drain flushes them in order.
@@ -614,12 +612,22 @@ impl Actor {
     ///
     /// The framer's partial state lives in `self`, so dropping the returned
     /// future (a `select!` branch won) loses nothing.
+    ///
+    /// This is the *single* counting point for post-handshake inbound
+    /// traffic: every loop (steady state, request wait, descriptor
+    /// batch, envelope drain) reads through here. The handshake counts
+    /// its own reads and writes (see [`handshake::run_handshake`]).
     async fn next_frame(&mut self) -> Result<(Header, Vec<u8>), Error> {
         let Self { framer, read, .. } = self;
         let read = read
             .as_mut()
             .ok_or(Error::Session(SessionFault::Shutdown))?;
-        framer.next_frame(read).await
+        let (header, body) = framer.next_frame(read).await?;
+        self.shared.stats.bytes_rx.fetch_add(
+            header.packet_size as u64 + HEADER_SIZE as u64,
+            Ordering::Relaxed,
+        );
+        Ok((header, body))
     }
 
     /// Enable TCP keepalive on a freshly connected stream.
@@ -702,6 +710,7 @@ impl Actor {
                 &self.cfg.client_name,
                 self.cfg.client_flags,
                 self.cfg.max_frame_size,
+                &self.shared.stats,
             ),
         )
         .await
