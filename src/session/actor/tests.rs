@@ -871,7 +871,9 @@ mod mock {
     /// - an `ErrorInvalidId` rejection evicts the *whole* ID-keyed
     ///   view whatever the packet was — the server says the device is
     ///   not at that ID, and keeping the entry would let writes to a
-    ///   dead device keep passing validation forever;
+    ///   dead device keep passing validation forever. `UpdateMode`
+    ///   rejections included: their Ack must not be swallowed by the
+    ///   mode-patch logic first;
     /// - any other rejection of a packet that does not mutate the
     ///   cache leaves the entry alone: the server rejected the
     ///   *payload*, not the geometry or the device.
@@ -940,6 +942,28 @@ mod mock {
                 .is_some_and(|(id, _)| *id == DeviceId(1)),
             "descriptor should be retired under its fingerprint"
         );
+
+        // Same again, but the rejection is for the UpdateMode packet
+        // itself: its Ack must reach the invalid-ID eviction, not be
+        // consumed by the mode-patch logic — and the in-flight mode
+        // queue must go with the device (a stale entry would be
+        // popped by a future UpdateMode Ack after ID reassignment).
+        actor.ids = vec![DeviceId(1)];
+        actor.cache_controller_data(
+            DeviceId(1),
+            Arc::new(ControllerData::mock_simple("KB", 2)),
+            vec![],
+        );
+        actor.pending_mode.insert(DeviceId(1), VecDeque::from([1]));
+        let changed = actor.apply_event(&Event::Ack {
+            device_id: DeviceId(1),
+            acked_packet_id: PacketId::UpdateMode.as_raw(),
+            status: crate::events::AckStatus::ErrorInvalidId,
+        });
+        assert!(changed, "invalid-ID eviction must publish a change");
+        assert!(!actor.ids.contains(&DeviceId(1)));
+        assert!(!actor.cache.contains_key(&DeviceId(1)));
+        assert!(!actor.pending_mode.contains_key(&DeviceId(1)));
     }
 
     /// A real TCP pair with a tiny send buffer: the peer accepts and

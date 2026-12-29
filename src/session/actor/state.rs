@@ -119,6 +119,44 @@ impl Actor {
                 device_id,
                 acked_packet_id,
                 status,
+            } if *status == AckStatus::ErrorInvalidId => {
+                // The server rejected the device ID itself — everything
+                // keyed by that ID describes a device that is not there
+                // (anymore). Drop the whole ID-keyed view, whatever the
+                // rejected packet was — this arm deliberately sits
+                // before the UpdateMode arm: an ErrorInvalidId for an
+                // UpdateMode would otherwise be consumed by the
+                // mode-patch logic and the dead ID would survive.
+                // Without the eviction, a write to a dead device keeps
+                // passing validation (the ID entry says the device
+                // exists) and keeps "succeeding" at the queue level
+                // while the server rejects every frame. The descriptor,
+                // if cached, moves to `retired` keyed by fingerprint —
+                // the part of the identity that survives renumbering —
+                // so a resync still reports the device as removed or
+                // id_changed instead of losing it.
+                let known = self.ids.contains(device_id);
+                if let Some(data) = self.cache.remove(device_id) {
+                    self.retired.insert(data.fingerprint(), (*device_id, data));
+                }
+                self.ids.retain(|id| id != device_id);
+                self.fingerprints.remove(device_id);
+                self.colors.remove(device_id);
+                self.freshness.remove(device_id);
+                // An in-flight mode switch for a dead ID can never be
+                // confirmed: dropping the queue here keeps a stale mode
+                // index from being consumed by a future UpdateMode Ack
+                // after the ID is reassigned to another device.
+                self.pending_mode.remove(device_id);
+                log::warn!(
+                    "server rejected device ID {device_id:?} (packet {acked_packet_id:#x}): {status:?}; device dropped from the ID-keyed view"
+                );
+                known
+            }
+            Event::Ack {
+                device_id,
+                acked_packet_id,
+                status,
             } if PacketId::from_raw(*acked_packet_id) == Some(PacketId::UpdateMode) => {
                 // Local echo of a mode switch *we* requested: an OK
                 // Ack patches the cached `active_mode` so the snapshot
@@ -158,30 +196,6 @@ impl Actor {
                 acked_packet_id,
                 status,
             } if *status != AckStatus::Ok => {
-                // The server rejected the device ID itself — everything
-                // keyed by that ID describes a device that is not there
-                // (anymore). Drop the whole ID-keyed view, whatever the
-                // rejected packet was: without this, a write to a dead
-                // device keeps passing validation (the ID entry says the
-                // device exists) and keeps "succeeding" at the queue
-                // level while the server rejects every frame. The
-                // descriptor, if cached, moves to `retired` keyed by
-                // fingerprint — the part of the identity that survives
-                // renumbering — so a resync still reports the device as
-                // removed or id_changed instead of losing it.
-                if *status == AckStatus::ErrorInvalidId {
-                    if let Some(data) = self.cache.remove(device_id) {
-                        self.retired.insert(data.fingerprint(), (*device_id, data));
-                    }
-                    self.ids.retain(|id| id != device_id);
-                    self.fingerprints.remove(device_id);
-                    self.colors.remove(device_id);
-                    self.freshness.remove(device_id);
-                    log::warn!(
-                        "server rejected device ID {device_id:?} (packet {acked_packet_id:#x}): {status:?}; device dropped from the ID-keyed view"
-                    );
-                    return true;
-                }
                 if PacketId::from_raw(*acked_packet_id).is_some_and(|id| id.mutates_cache()) {
                     log::warn!(
                         "server rejected cache-mutating packet {acked_packet_id:#x} for {device_id:?}: {status:?}; dropping optimistic cache entry"
