@@ -126,9 +126,14 @@ pub enum Event {
     /// Server's capability flags (sent once on connect).
     ServerFlags(u32),
 
-    /// Device list changed — the actor refreshes it automatically; call
+    /// Device list changed (hotplug, server-side re-detection).
+    ///
+    /// Pure notification: the actor does *not* re-read the list on its
+    /// own — deciding when to pay for a resync is the app's call. Call
     /// [`refresh_device_ids`](crate::session::Client::refresh_device_ids)
-    /// to force an immediate re-fetch.
+    /// for a cheap ID-list re-fetch, or
+    /// [`resync`](crate::session::Client::resync) to also re-read the
+    /// descriptors of the changed set.
     DeviceListUpdated,
 
     /// A controller's state changed (mode, color, config, etc.).

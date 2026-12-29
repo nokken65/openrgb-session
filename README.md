@@ -150,15 +150,17 @@ that sends commands via mpsc and receives replies via oneshot.
   timeout (an idle deadline for batches) invalidates the session
   (`SessionFault::RequestTimeout`) and triggers auto-reconnect.
 - **Events are best-effort notifications; the snapshot is the source of
-  truth.** Server-initiated packets (`DeviceListUpdated`, `SignalUpdate`,
-  `Ack`, profile notifications, log entries, detection progress) are
-  applied to the snapshot *inside the actor* before broadcasting. A missed
-  notification never means a missed state change — only a missed heads-up.
-  Event-driven reactions must therefore be **idempotent and reconcile
-  against the snapshot** (pull), never trust that every event was
-  delivered (push); after `Event::Lagged`, resync or re-read the snapshot
-  before acting. Subscribe with `client.subscribe()` or wait with
-  `client.next_event()`.
+  truth.** State-changing server pushes (`SignalUpdate`, `Ack`, profile
+  notifications, log entries, detection progress) are applied to the
+  snapshot *inside the actor* before broadcasting. A missed notification
+  never means a missed state change — only a missed heads-up.
+  `DeviceListUpdated` is the exception: it carries no state to apply, so
+  it is a pure heads-up — the snapshot stays as it was until you
+  `resync()`. Event-driven reactions must therefore be **idempotent and
+  reconcile against the snapshot** (pull), never trust that every event
+  was delivered (push); after `Event::Lagged`, resync or re-read the
+  snapshot before acting. Subscribe with `client.subscribe()` or wait
+  with `client.next_event()`.
 - **Fingerprints.** `DeviceId` is a per-session handle that can change after
   `rescan_devices`. Use `ControllerData::fingerprint()` (derived from
   serial/location/name) as a stable key across rescans. `resync()` atomically

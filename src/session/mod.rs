@@ -23,9 +23,12 @@
 //!    snapshot through an `arc_swap::ArcSwap` — a wait-free atomic load
 //!    (no lock, no poison) — and publication can
 //!    never be skipped.
-//! 3. **Consistency without the app reading events** — `SignalUpdate`,
-//!    `Ack`, `DeviceListUpdated` are applied to state *inside the actor*;
+//! 3. **Consistency without the app reading events** — `SignalUpdate`
+//!    and `Ack` semantics are applied to state *inside the actor*;
 //!    the broadcast stream is best-effort notification only.
+//!    `DeviceListUpdated` is the deliberate exception: a hotplug push
+//!    has no state to apply until the list is re-read, so it stays a
+//!    pure notification — the app decides when to resync.
 //! 4. **One validation point** — every write (single or batch) passes
 //!    [`validation::validate`] against the cached geometry before the
 //!    first byte is serialized.
