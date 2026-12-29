@@ -453,7 +453,9 @@ impl EventStream {
     ///
     /// Resolves with [`Event::SessionClosed`] as the actor exits (the
     /// last event it ever sends); subsequent calls resolve with a
-    /// channel-closed error. A stream created *after* the actor exits
+    /// channel-closed error. Events already broadcast to this stream
+    /// are always delivered first, even if the actor exited between
+    /// two `next()` calls. A stream created *after* the actor exits
     /// resolves its first `next()` with [`Event::SessionClosed`] —
     /// synthesised from the session's `dead` flag, since the terminal
     /// broadcast is not replayed to late subscribers — then the
@@ -462,10 +464,31 @@ impl EventStream {
         if self.ended {
             return Err(Error::Io(std::io::Error::other("event channel closed")));
         }
-        // `dead` is set before the terminal broadcast goes out, so
-        // this check closes the window a subscriber could otherwise
-        // slip through: created after the broadcast but before the
-        // flag, it would miss the event and park forever.
+        // Drain the buffer first: the actor may have exited (and
+        // broadcast its terminal event) since the last call, and a
+        // slow reader must not lose the events that were broadcast
+        // before it. The dead-check below only synthesises the
+        // terminal event for a stream that never saw it.
+        match self.rx.try_recv() {
+            Ok(Event::SessionClosed) => {
+                self.ended = true;
+                return Ok(Event::SessionClosed);
+            }
+            Ok(ev) => return Ok(ev),
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(count)) => {
+                return Ok(Event::Lagged { count });
+            }
+            // Empty, or closed without a terminal event in the buffer
+            // (impossible while this stream holds an `Arc` to the
+            // sender — falling through is harmless either way).
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            | Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {}
+        }
+        // Empty buffer. `dead` is set *before* the terminal broadcast
+        // goes out, so a stream subscribed after the broadcast never
+        // sees it (broadcasts are not replayed); synthesising the
+        // terminal event here is what keeps such a stream from
+        // parking forever.
         if self.shared.dead.load(std::sync::atomic::Ordering::SeqCst) {
             self.ended = true;
             return Ok(Event::SessionClosed);

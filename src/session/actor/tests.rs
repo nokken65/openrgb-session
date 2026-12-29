@@ -386,6 +386,36 @@ async fn event_stream_delivers_events_while_alive() {
     assert_eq!(ev, Event::DeviceListUpdated);
 }
 
+/// Slow reader: events were broadcast before the actor exited, but
+/// the stream has not read them yet. `next()` must drain the buffer
+/// before it falls back to the synthesised [`Event::SessionClosed`] —
+/// a dead-check that short-circuits would silently discard events
+/// that were already delivered to this subscriber.
+#[tokio::test]
+async fn event_stream_drains_buffer_before_dead_check() {
+    let shared = test_shared();
+    let mut stream = EventStream::from_shared(Arc::clone(&shared));
+
+    shared.events.send(Event::DeviceListUpdated).unwrap();
+    shared.dead.store(true, Ordering::SeqCst);
+
+    // The buffer holds an event broadcast before the session died:
+    // it must come out first, not be skipped for the terminal event.
+    let ev = tokio::time::timeout(Duration::from_secs(1), stream.next())
+        .await
+        .expect("next() hung with a buffered event")
+        .unwrap();
+    assert_eq!(ev, Event::DeviceListUpdated);
+
+    // Only once the buffer is drained does the synthesised terminal
+    // event follow.
+    let ev = tokio::time::timeout(Duration::from_secs(1), stream.next())
+        .await
+        .expect("next() hung after the buffer was drained")
+        .unwrap();
+    assert_eq!(ev, Event::SessionClosed);
+}
+
 /// Mock-server-backed regressions (reconnect-in-place, lifecycle).
 #[cfg(feature = "test-utils")]
 mod mock {
