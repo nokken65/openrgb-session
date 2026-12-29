@@ -32,6 +32,10 @@ impl Client {
     /// bugs (same policy as [`find_by_name_contains`](Self::find_by_name_contains)).
     ///
     /// Syncs controller descriptors first when the cache is incomplete.
+    /// The result reflects the cached view: hotplug changes arrive as
+    /// [`Event::DeviceListUpdated`](crate::events::Event::DeviceListUpdated)
+    /// and may leave it stale until
+    /// [`resync`](Self::resync) / [`refresh_device_ids`](Self::refresh_device_ids).
     pub async fn find_by_name(&self, name: &str) -> Result<Option<DeviceId>, Error> {
         if name.is_empty() {
             return Ok(None);
@@ -46,6 +50,11 @@ impl Client {
     ///
     /// An empty substring matches nothing (`Ok(None)`) — "contains
     /// everything" would make the result arbitrary and hide caller bugs.
+    ///
+    /// The result reflects the cached view: hotplug changes arrive as
+    /// [`Event::DeviceListUpdated`](crate::events::Event::DeviceListUpdated)
+    /// and may leave it stale until
+    /// [`resync`](Self::resync) / [`refresh_device_ids`](Self::refresh_device_ids).
     pub async fn find_by_name_contains(&self, substring: &str) -> Result<Option<DeviceId>, Error> {
         if substring.is_empty() {
             return Ok(None);
@@ -59,6 +68,11 @@ impl Client {
     ///
     /// An empty serial matches nothing (`Ok(None)`) — devices without a
     /// serial must not be found by an empty needle.
+    ///
+    /// The result reflects the cached view: hotplug changes arrive as
+    /// [`Event::DeviceListUpdated`](crate::events::Event::DeviceListUpdated)
+    /// and may leave it stale until
+    /// [`resync`](Self::resync) / [`refresh_device_ids`](Self::refresh_device_ids).
     pub async fn find_by_serial(&self, serial: &str) -> Result<Option<DeviceId>, Error> {
         if serial.is_empty() {
             return Ok(None);
@@ -76,6 +90,11 @@ impl Client {
     ///
     /// Accepts either a raw `i32` or a typed
     /// [`DeviceType`](crate::DeviceType) via `Into<i32>`.
+    ///
+    /// The result reflects the cached view: hotplug changes arrive as
+    /// [`Event::DeviceListUpdated`](crate::events::Event::DeviceListUpdated)
+    /// and may leave it stale until
+    /// [`resync`](Self::resync) / [`refresh_device_ids`](Self::refresh_device_ids).
     pub async fn find_by_type(&self, device_type: impl Into<i32>) -> Result<Vec<DeviceId>, Error> {
         let device_type = device_type.into();
         self.ensure_cache_complete().await?;

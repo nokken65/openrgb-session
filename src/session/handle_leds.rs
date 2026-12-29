@@ -87,6 +87,18 @@ impl Client {
     /// A full-device write and a zone write for the same device keep
     /// their call order, so whichever was issued last wins the
     /// overlapping LEDs.
+    ///
+    /// # Validation
+    ///
+    /// A negative `zone_idx` is rejected at serialization — the wire
+    /// field is unsigned. The actor then re-checks the zone index and
+    /// the color count against the cached layout before the frame
+    /// reaches the wire: an unknown device fails with
+    /// [`ValidationError::NoSuchDevice`](crate::session::ValidationError::NoSuchDevice),
+    /// a stale layout with
+    /// [`ValidationError::LayoutUnavailable`](crate::session::ValidationError::LayoutUnavailable),
+    /// an out-of-range zone with `ZoneIndex` and a wrong color count
+    /// with `ColorCount`. Rejections leave the session healthy.
     pub async fn set_zone_leds(
         &self,
         device: DeviceId,

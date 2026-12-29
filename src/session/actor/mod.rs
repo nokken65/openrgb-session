@@ -291,6 +291,11 @@ struct Actor {
     /// survives reassignment. Colliding fingerprints (identical
     /// serials from bad firmware) collapse to one entry — the resync
     /// diff already treats collisions at set level.
+    ///
+    /// Bounded by the hardware: at most one entry per observed
+    /// fingerprint that is not currently cached, so the map can never
+    /// grow beyond the number of devices the session has ever seen —
+    /// there is no eviction policy because there is nothing to evict.
     retired: HashMap<DeviceFingerprint, (DeviceId, Arc<ControllerData>)>,
     /// Device → FIFO of mode indices whose `UpdateMode` Ack has not
     /// been seen yet. On the Ack the cached descriptor's `active_mode`
