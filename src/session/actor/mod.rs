@@ -942,21 +942,21 @@ impl Actor {
                 return LoopOutcome::Exit;
             }
 
-            // Unreachable by construction — the guard above already
-            // took the write-only commands. Listed explicitly so the
-            // match stays exhaustive: a new variant must then be
-            // classified here or in `handle_write_command`, never
-            // absorbed by a catch-all that would only surface as a
-            // runtime panic in the actor task (where a panic skips the
-            // terminal announcement and leaves event subscribers
-            // hanging).
+            // Exhaustiveness scaffolding: the guard above already
+            // routed every write-only command, so these arms are dead
+            // on every consistent edit. They are listed (and route to
+            // the *same* handler, never `unreachable!`) so a new
+            // variant fails the compile until it is classified here or
+            // in `is_write_only` — and so a future edit that desyncs
+            // the two handles the command correctly instead of
+            // panicking the actor task: a panic unwinds past `run()`'s
+            // terminal announcement, and event subscribers would hang
+            // forever on a session that is already gone.
             Command::SetLeds { .. }
             | Command::SetZoneLeds { .. }
             | Command::SetSingleLed { .. }
             | Command::SendControl { .. }
-            | Command::Rescan { .. } => {
-                unreachable!("is_write_only guard already routed this command")
-            }
+            | Command::Rescan { .. } => self.handle_write_command(cmd),
         }
         LoopOutcome::Continue
     }
