@@ -199,6 +199,12 @@ that sends commands via mpsc and receives replies via oneshot.
   `RecvError::Lagged` instead). Because the actor applies event
   *semantics* to the snapshot before broadcasting, a missed notification
   never means a missed state change.
+- **Terminal event.** When the session actor exits — graceful `close()`,
+  all handles dropped, failed first connect, or a fatal fault with
+  `auto_reconnect` disabled — its last event is `Event::SessionClosed`.
+  `next_event()` returns it as `Ok` (later calls report a closed
+  channel), so a waiter never hangs on a dead session just because the
+  caller still holds a `Client` handle.
 - **Shutdown is bounded.** `close()` bounds the write half-close with a short
   deadline so a wedged socket cannot hang cleanup.
 

@@ -5,10 +5,24 @@
 //! - **Connecting** — TCP connect + handshake + `RequestControllerCount`.
 //!   A failed *first* connect exits the actor (the handle side observes
 //!   `dead` and reports the failure — no orphan retry loops); later
-//!   failures retry with exponential backoff when `auto_reconnect`.
+//!   failures retry with exponential backoff when `auto_reconnect`, and
+//!   the backoff wait keeps watching the command channel: if every
+//!   `Client` handle drops while the actor retries, it exits instead of
+//!   outliving its handles.
 //! - **Steady state** — one `tokio::select!` over:
 //!   - commands from `Client` handles (mpsc),
 //!   - incoming frames (read half, via the persistent [`Framer`]).
+//!
+//! A session fault reconnects only when `auto_reconnect` is set — the
+//! same gate as a failed (re)connect, so an explicit "no auto-reconnect"
+//! config means the actor exits on the first fault instead of silently
+//! reconnecting.
+//!
+//! On **every** exit path the actor sends [`Event::SessionClosed`] to
+//! the broadcast stream before marking itself dead: the sender lives in
+//! [`SessionShared`] (an `Arc` every handle holds), so without a
+//! terminal event a `next_event()` waiter would hang forever after the
+//! actor dies while its handle is still alive.
 //!
 //! The socket halves and the framer live in the actor struct for the whole
 //! loop: nothing is taken out and restored, so a reconnect or fault can
@@ -103,6 +117,9 @@ pub struct SessionShared {
     /// snapshot lagged behind.
     pub snapshot: arc_swap::ArcSwap<Snapshot>,
     /// Best-effort event notifications (semantics already applied by the actor).
+    /// The actor sends [`Event::SessionClosed`] as its last event on
+    /// every exit path, so stream consumers can observe session death
+    /// even while a `Client` handle keeps this sender alive.
     pub events: broadcast::Sender<Event>,
     /// Persistent subscription backing `Client::next_event`: created at
     /// spawn so the stream starts from the first event of the session,
@@ -226,7 +243,6 @@ pub fn spawn(
     tokio::spawn(async move {
         let mut actor = Actor::new(cfg, shared2, first_tx);
         actor.run(cmd_rx).await;
-        actor.shared.dead.store(true, Ordering::SeqCst);
     });
     (shared, cmd_tx, first_rx)
 }
@@ -260,6 +276,18 @@ impl Actor {
         }
     }
 
+    /// Run the actor until it decides to exit, then announce the death.
+    ///
+    /// [`Event::SessionClosed`] goes out **before** `dead` is set: a
+    /// consumer woken by the event can still observe a consistent view,
+    /// and anyone polling `dead` only ever sees it set after the
+    /// notification was attempted.
+    async fn run(&mut self, cmd_rx: mpsc::Receiver<Command>) {
+        self.run_loop(cmd_rx).await;
+        let _ = self.shared.events.send(Event::SessionClosed);
+        self.shared.dead.store(true, Ordering::SeqCst);
+    }
+
     /// Main loop.
     ///
     /// Shape: the socket halves and the framer live in
@@ -267,7 +295,7 @@ impl Actor {
     /// reconnect or a fault can never be overwritten by stale locals. The
     /// `select!` yields an owned [`Tick`] because the frame future borrows
     /// `self`; all state mutation happens after it resolves.
-    async fn run(&mut self, mut cmd_rx: mpsc::Receiver<Command>) {
+    async fn run_loop(&mut self, mut cmd_rx: mpsc::Receiver<Command>) {
         loop {
             // ── Phase 1: ensure a live session ────────────────────────────
             if self.read.is_none() || self.write.is_none() {
@@ -302,7 +330,31 @@ impl Actor {
                         if !self.cfg.auto_reconnect {
                             return;
                         }
-                        tokio::time::sleep(self.backoff).await;
+                        // Wait out the backoff while still watching the
+                        // command channel: if every `Client` handle
+                        // drops during the wait, there is nobody left
+                        // to serve — retrying a dead server forever
+                        // would violate "the session never outlives its
+                        // handles". Commands that arrive meanwhile are
+                        // served normally (they fail honestly: there is
+                        // no socket yet).
+                        let backoff = tokio::time::sleep(self.backoff);
+                        tokio::pin!(backoff);
+                        loop {
+                            tokio::select! {
+                                _ = &mut backoff => break,
+                                cmd = cmd_rx.recv() => match cmd {
+                                    None => return,
+                                    Some(cmd) => {
+                                        if let LoopOutcome::Exit =
+                                            self.handle_command(cmd).await
+                                        {
+                                            return;
+                                        }
+                                    }
+                                },
+                            }
+                        }
                         self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
                         continue;
                     }
@@ -351,7 +403,15 @@ impl Actor {
                     // here).
                     self.drain_outbound().await;
                 }
-                LoopOutcome::Reconnect => {}
+                LoopOutcome::Reconnect => {
+                    // A fault drops the session; reconnecting is the
+                    // actor's decision and obeys the same `auto_reconnect`
+                    // gate as a failed connect — an explicit "no
+                    // auto-reconnect" config must not silently reconnect.
+                    if !self.cfg.auto_reconnect {
+                        return;
+                    }
+                }
             }
         }
     }

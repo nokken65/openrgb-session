@@ -146,6 +146,12 @@ impl Client {
     /// an I/O error — the caller's view may be incomplete and should
     /// re-sync. For independent views of the stream use
     /// [`Client::subscribe`].
+    ///
+    /// When the session actor exits, the last event is
+    /// [`Event::SessionClosed`] (returned as `Ok`); subsequent calls
+    /// resolve with a channel-closed error. A waiter therefore never
+    /// hangs forever on a dead session just because this `Client`
+    /// handle is still alive.
     pub async fn next_event(&self) -> Result<Event, Error> {
         // The guard is held across the await on purpose: this is the
         // single consumer of the persistent stream. Dropping the future

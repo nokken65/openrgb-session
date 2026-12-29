@@ -253,6 +253,24 @@ pub enum Event {
         /// How many events were dropped since the last `Lagged` marker.
         count: u64,
     },
+
+    /// The session actor exited — no further events will ever be sent.
+    ///
+    /// Emitted as the **last** event on every exit path: graceful
+    /// [`close`](crate::session::Client::close), all `Client` handles
+    /// dropped, a failed first connect, or a fatal session fault with
+    /// `auto_reconnect` disabled.
+    ///
+    /// Without it, a consumer waiting on
+    /// [`next_event`](crate::session::Client::next_event) (or a raw
+    /// [`subscribe`](crate::session::Client::subscribe) channel) would
+    /// hang forever after the actor dies: the broadcast sender is kept
+    /// alive by every `Client` handle, so the channel never reports
+    /// `Closed` while the caller still holds one. Receiving this event
+    /// means the session is over — drop the handle and, if you want the
+    /// server back, start a new session with
+    /// [`connect_with`](crate::session::Client::connect_with).
+    SessionClosed,
 }
 
 impl Event {

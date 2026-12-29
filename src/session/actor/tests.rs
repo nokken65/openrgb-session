@@ -390,6 +390,82 @@ mod mock {
         server.shutdown().await;
     }
 
+    /// The actor announces its own exit with a terminal
+    /// [`Event::SessionClosed`]: the broadcast sender lives in
+    /// `SessionShared` (an `Arc` every handle holds), so without it a
+    /// `next_event()` waiter would hang forever on a dead session.
+    #[tokio::test]
+    async fn actor_exit_emits_terminal_session_closed_event() {
+        let server = MockServer::start().await.unwrap();
+        let (shared, cmd_tx, _first) = spawn(cfg_for(&server));
+        wait_generation(&shared, 1).await;
+
+        let mut rx = shared.events.subscribe();
+        let (tx, reply) = oneshot::channel();
+        cmd_tx.send(Command::Close { reply: tx }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), reply)
+            .await
+            .expect("close hung")
+            .unwrap()
+            .unwrap();
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("no terminal event after close")
+            .expect("event channel closed before SessionClosed");
+        assert_eq!(ev, Event::SessionClosed);
+        wait_dead(&shared).await;
+        server.shutdown().await;
+    }
+
+    /// Regression: a session fault reconnects only with `auto_reconnect`
+    /// — the same gate as a failed connect. With it disabled the actor
+    /// must exit on the first fault instead of silently reconnecting.
+    #[tokio::test]
+    async fn fault_without_auto_reconnect_exits_actor() {
+        let server = MockServer::start().await.unwrap();
+        let cfg = SessionConfig {
+            auto_reconnect: false,
+            ..cfg_for(&server)
+        };
+        let (shared, _cmd_tx, _first) = spawn(cfg);
+        wait_generation(&shared, 1).await;
+
+        let mut rx = shared.events.subscribe();
+        // Drop the server's write half → the actor's read sees EOF.
+        server.disconnect().await;
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("actor neither exited nor announced SessionClosed")
+            .expect("event channel closed before SessionClosed");
+        assert_eq!(ev, Event::SessionClosed);
+        wait_dead(&shared).await;
+        server.shutdown().await;
+    }
+
+    /// Regression: the reconnect backoff watches the command channel.
+    /// With a dead server the actor retries with exponential backoff;
+    /// dropping every handle *during* the backoff must stop it — an
+    /// orphan retry loop would outlive all handles forever.
+    #[tokio::test]
+    async fn dropping_handles_during_reconnect_backoff_exits_actor() {
+        let server = MockServer::start().await.unwrap();
+        let (shared, cmd_tx, _first) = spawn(cfg_for(&server));
+        wait_generation(&shared, 1).await;
+
+        // Kill the server entirely: the connection drops (fault) and
+        // the port closes (every reconnect attempt is refused), so the
+        // actor settles into the backoff loop.
+        server.shutdown().await;
+        // Let the fault + first failed reconnect land inside the
+        // backoff sleep before dropping the handles.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        drop(cmd_tx);
+
+        wait_dead(&shared).await;
+    }
+
     /// Regression: a cache-mutating packet marks the descriptor
     /// Stale, and the next layout-dependent write is refused with
     /// LayoutUnavailable until the descriptor is re-fetched

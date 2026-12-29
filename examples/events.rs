@@ -38,13 +38,18 @@ async fn main() -> Result<(), Error> {
 
     let mut rx = client.subscribe();
     loop {
-        // A single-branch `select!` is just an `await` — the only
-        // exit is the channel closing (all Client handles dropped).
-        let event = match rx.recv().await {
-            Ok(ev) => ev,
+        match rx.recv().await {
+            // The actor announced its own exit: stop instead of
+            // waiting on a dead session.
+            Ok(Event::SessionClosed) => {
+                println!("[event] session closed — exiting");
+                break;
+            }
+            Ok(ev) => handle(&client, ev).await?,
+            // Channel closed without a terminal event (e.g. the actor
+            // task panicked): same meaning — nothing more will arrive.
             Err(_) => break,
-        };
-        handle(&client, event).await?;
+        }
     }
 
     Ok(())
