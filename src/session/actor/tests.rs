@@ -795,6 +795,53 @@ mod mock {
         assert_eq!(actor.freshness[&DeviceId(1)], Freshness::Stale);
     }
 
+    /// An error Ack for a cache-mutating packet evicts the optimistic
+    /// cache entry: the geometry the server just rejected is no longer
+    /// trusted, so later layout-dependent writes must not validate
+    /// against it. An error Ack for a packet that does *not* mutate
+    /// the cache leaves the entry alone.
+    #[test]
+    fn error_ack_evicts_cache_mutating_entry_only() {
+        let mut actor = test_actor();
+        actor.ids = vec![DeviceId(1)];
+        actor.cache_controller_data(
+            DeviceId(1),
+            Arc::new(ControllerData::mock_simple("KB", 2)),
+            vec![],
+        );
+        assert!(actor.cache.contains_key(&DeviceId(1)));
+        assert!(actor.fingerprints.contains_key(&DeviceId(1)));
+
+        // ConfigureDevice mutates the cache; a rejection invalidates it.
+        let changed = actor.apply_event(&Event::Ack {
+            device_id: DeviceId(1),
+            acked_packet_id: PacketId::ConfigureDevice.as_raw(),
+            status: crate::events::AckStatus::ErrorInvalidData,
+        });
+        assert!(changed, "eviction must publish a change");
+        assert!(!actor.cache.contains_key(&DeviceId(1)));
+        assert!(!actor.fingerprints.contains_key(&DeviceId(1)));
+        assert!(!actor.colors.contains_key(&DeviceId(1)));
+        assert_eq!(actor.freshness[&DeviceId(1)], Freshness::Stale);
+
+        // Re-cache, then an error Ack for UpdateLeds (not cache-mutating):
+        // the entry must survive — the server rejected the *colors*, not
+        // the geometry.
+        actor.cache_controller_data(
+            DeviceId(1),
+            Arc::new(ControllerData::mock_simple("KB", 2)),
+            vec![],
+        );
+        let changed = actor.apply_event(&Event::Ack {
+            device_id: DeviceId(1),
+            acked_packet_id: PacketId::UpdateLeds.as_raw(),
+            status: crate::events::AckStatus::ErrorGeneric,
+        });
+        assert!(!changed);
+        assert!(actor.cache.contains_key(&DeviceId(1)));
+        assert_eq!(actor.freshness[&DeviceId(1)], Freshness::Confirmed);
+    }
+
     /// A real TCP pair with a tiny send buffer: the peer accepts and
     /// never reads, so any write beyond the buffer parks and the write
     /// deadline fires. (std's buffer setter is unstable — socket2 does
