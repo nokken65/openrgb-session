@@ -28,9 +28,17 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: cargo test (all features)
-        run: cargo test --target ${{ matrix.target }} --all-features --all-targets -- --skip live
+        run: |
+          cargo test --target ${{ matrix.target }} --all-features --lib --tests --examples -- --skip live
+          # Benches use criterion (harness = false): `cargo test --all-targets`
+          # would execute them with libtest-style arguments (`--skip live`),
+          # which criterion's argument parser rejects. Compile-check them
+          # separately instead of running.
+          cargo bench --target ${{ matrix.target }} --all-features --no-run
       - name: cargo test (no default features)
-        run: cargo test --target ${{ matrix.target }} --no-default-features --all-targets -- --skip live
+        run: |
+          cargo test --target ${{ matrix.target }} --no-default-features --lib --tests --examples -- --skip live
+          cargo bench --target ${{ matrix.target }} --no-default-features --no-run
       - name: cargo test (doc)
         run: RUSTDOCFLAGS="-D warnings" cargo test --all-features --doc
 
