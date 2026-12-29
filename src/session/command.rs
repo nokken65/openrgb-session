@@ -3,6 +3,9 @@
 //!
 //! The actor is the single writer of session state and processes one
 //! command at a time; *within* a command, descriptor fetches pipeline.
+//! The one exception: while waiting for a reply, write-only commands
+//! ([`Command::is_write_only`]) are still served — see the actor
+//! module docs.
 
 use std::sync::Arc;
 
@@ -114,4 +117,21 @@ pub enum Command {
         /// Resolves when the actor has exited.
         reply: oneshot::Sender<Result<(), Error>>,
     },
+}
+
+impl Command {
+    /// Whether the command only queues a frame (or fails validation)
+    /// without ever waiting for a wire reply.
+    ///
+    /// Such commands are safe to serve *while* the actor waits for a
+    /// pending reply — that is what keeps an LED animation flowing
+    /// during a slow request instead of stalling behind it. Everything
+    /// else waits for a reply (or reconnects/closes) and is deferred
+    /// until the pending one finishes.
+    pub(super) fn is_write_only(&self) -> bool {
+        matches!(
+            self,
+            Command::SetLeds { .. } | Command::SendControl { .. } | Command::Rescan { .. }
+        )
+    }
 }

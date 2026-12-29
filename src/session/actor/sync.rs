@@ -6,8 +6,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+use tokio::sync::mpsc;
+
 use crate::fingerprint::{DeviceChanges, DeviceFailure, DeviceFingerprint};
 use crate::protocol::{ControllerList, DeviceId, PacketId};
+use crate::session::command::Command;
 use crate::session::errors::{Error, SessionFault};
 use crate::session::snapshot::Freshness;
 
@@ -24,6 +27,7 @@ impl Actor {
     /// was — instead of a generic "session shutdown".
     pub(super) async fn fetch_missing_descriptors(
         &mut self,
+        cmd_rx: &mut mpsc::Receiver<Command>,
     ) -> Result<Vec<(DeviceId, Error)>, Error> {
         let ids = self.ids.clone();
         // One pipelined batch instead of N sequential round trips.
@@ -35,7 +39,7 @@ impl Actor {
         if missing.is_empty() {
             return Ok(Vec::new());
         }
-        match self.fetch_controller_data_batch(&missing).await {
+        match self.fetch_controller_data_batch(&missing, cmd_rx).await {
             // A *session* fault (timeout/EoF) drops the socket —
             // propagate the original error so the caller retries the
             // whole connect/refresh knowing *why*. Per-device problems
@@ -53,7 +57,10 @@ impl Actor {
     }
 
     /// Refresh the device list (set-compare; clear cache on change).
-    pub(super) async fn refresh_ids_internal(&mut self) -> Result<(), Error> {
+    pub(super) async fn refresh_ids_internal(
+        &mut self,
+        cmd_rx: &mut mpsc::Receiver<Command>,
+    ) -> Result<(), Error> {
         if self.read.is_none() || self.write.is_none() {
             return Err(Error::Session(SessionFault::Shutdown));
         }
@@ -62,7 +69,7 @@ impl Actor {
         // version was already negotiated in the handshake); the server
         // ignores whatever follows the header.
         let reply = self
-            .request_on_wire(PacketId::RequestControllerCount, DeviceId(0), &[])
+            .request_on_wire(PacketId::RequestControllerCount, DeviceId(0), &[], cmd_rx)
             .await?;
         let list = ControllerList::parse(&reply).map_err(Error::Protocol)?;
         let mut new_ids: Vec<DeviceId> = Vec::with_capacity(list.device_ids.len());
@@ -108,13 +115,16 @@ impl Actor {
     /// `fp → id` map: colliding fingerprints (identical serials from bad
     /// firmware) can no longer produce phantom `added`/`id_changed`
     /// entries or duplicate `unchanged` rows.
-    pub(super) async fn resync_internal(&mut self) -> Result<DeviceChanges, Error> {
+    pub(super) async fn resync_internal(
+        &mut self,
+        cmd_rx: &mut mpsc::Receiver<Command>,
+    ) -> Result<DeviceChanges, Error> {
         let before_ids = self.ids.clone();
         let before_cache = self.cache.clone();
         let before_colors = self.colors.clone();
         let before_freshness = self.freshness.clone();
 
-        let failed = match self.resync_fetch_all().await {
+        let failed = match self.resync_fetch_all(cmd_rx).await {
             Err(e) => {
                 log::warn!("resync failed, rolling back to the previous state: {e}");
                 self.ids = before_ids;
@@ -207,12 +217,15 @@ impl Actor {
     /// a device that still has a cached descriptor the entry is kept
     /// and marked stale, so a single bad device cannot drag the rest
     /// of the list down with it.
-    pub(super) async fn resync_fetch_all(&mut self) -> Result<Vec<(DeviceId, Error)>, Error> {
-        self.refresh_ids_internal().await?;
+    pub(super) async fn resync_fetch_all(
+        &mut self,
+        cmd_rx: &mut mpsc::Receiver<Command>,
+    ) -> Result<Vec<(DeviceId, Error)>, Error> {
+        self.refresh_ids_internal(cmd_rx).await?;
         let ids = self.ids.clone();
         // Pipeline the descriptor fetches — ~1×RTT for the whole
         // batch instead of N sequential round trips.
-        let failed = self.fetch_controller_data_batch(&ids).await?;
+        let failed = self.fetch_controller_data_batch(&ids, cmd_rx).await?;
         for (id, e) in &failed {
             log::warn!("resync: descriptor fetch failed for {id:?}: {e}");
             if self.cache.contains_key(id) {

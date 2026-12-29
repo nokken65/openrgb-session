@@ -10,11 +10,12 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::events::{parse_event, AckStatus};
 use crate::protocol::packets::ControllerData;
 use crate::protocol::{ByteReader, ByteWriter, DeviceId, Header, PacketId};
+use crate::session::command::Command;
 use crate::session::errors::{CloneFault, Error, SessionFault};
 use crate::session::framing;
 use crate::session::handshake;
@@ -26,13 +27,14 @@ impl Actor {
     pub(super) async fn fetch_controller_data(
         &mut self,
         device: DeviceId,
+        cmd_rx: &mut mpsc::Receiver<Command>,
     ) -> Result<Arc<ControllerData>, Error> {
         let mut w = ByteWriter::new();
         w.write_u32(handshake::PROTOCOL_VERSION);
         let payload = w.into_bytes();
 
         let reply = self
-            .request_on_wire(PacketId::RequestControllerData, device, &payload)
+            .request_on_wire(PacketId::RequestControllerData, device, &payload, cmd_rx)
             .await?;
         let mut r = ByteReader::new(&reply);
         let (data, colors) = ControllerData::parse(&mut r)?;
@@ -72,6 +74,7 @@ impl Actor {
     pub(super) async fn fetch_controller_data_batch(
         &mut self,
         ids: &[DeviceId],
+        cmd_rx: &mut mpsc::Receiver<Command>,
     ) -> Result<Vec<(DeviceId, Error)>, Error> {
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -117,11 +120,13 @@ impl Actor {
                 Frame(Result<(Header, Vec<u8>), Error>),
                 Timeout,
                 TotalTimeout,
+                Cmd(Option<Command>),
             }
             let tick = tokio::select! {
                 frame = self.next_frame() => BatchTick::Frame(frame),
                 _ = &mut idle => BatchTick::Timeout,
                 _ = &mut total => BatchTick::TotalTimeout,
+                cmd = cmd_rx.recv() => BatchTick::Cmd(cmd),
             };
             match tick {
                 BatchTick::TotalTimeout => {
@@ -129,6 +134,12 @@ impl Actor {
                     let clone = e.clone_err();
                     self.on_fault(e);
                     return Err(clone);
+                }
+                // A command arrived mid-batch: write-only ones are
+                // served (and drained) right away, the rest is deferred
+                // until the batch finishes.
+                BatchTick::Cmd(cmd) => {
+                    self.serve_command_while_waiting(cmd).await?;
                 }
                 BatchTick::Frame(Ok((header, body))) => {
                     self.shared
@@ -303,6 +314,12 @@ impl Actor {
     /// dropped (the server may have received the request, and a late reply
     /// would be indistinguishable from one to a future request).
     ///
+    /// The wait is *responsive*: the select also polls `cmd_rx`, so
+    /// write-only commands (LED frames, control packets, rescan) are
+    /// applied and drained while the reply is pending — an animation
+    /// loop does not stall behind a slow request. Request-type commands
+    /// are deferred (see [`serve_command_while_waiting`]).
+    ///
     /// The socket halves are borrowed from `self` per iteration (never
     /// taken), and frame reads go through the persistent
     /// framer, so a timeout drop loses no stream bytes.
@@ -311,6 +328,7 @@ impl Actor {
         packet: PacketId,
         device: DeviceId,
         payload: &[u8],
+        cmd_rx: &mut mpsc::Receiver<Command>,
     ) -> Result<Vec<u8>, Error> {
         self.send_request_frame(packet, device, payload).await?;
 
@@ -322,12 +340,17 @@ impl Actor {
             enum ReqTick {
                 Frame(Result<(Header, Vec<u8>), Error>),
                 Timeout,
+                Cmd(Option<Command>),
             }
             let tick = tokio::select! {
                 frame = self.next_frame() => ReqTick::Frame(frame),
                 _ = &mut deadline => ReqTick::Timeout,
+                cmd = cmd_rx.recv() => ReqTick::Cmd(cmd),
             };
             match tick {
+                ReqTick::Cmd(cmd) => {
+                    self.serve_command_while_waiting(cmd).await?;
+                }
                 ReqTick::Frame(Ok((header, body))) => {
                     self.shared
                         .stats
@@ -418,6 +441,37 @@ impl Actor {
                 }
             }
         }
+    }
+
+    /// Serve a command received while a reply is being awaited.
+    ///
+    /// Write-only commands are applied right away and the outbound queue
+    /// is drained *now*, so their frames reach the wire without waiting
+    /// for the reply deadline — a silent server must not stall the
+    /// animation loop. Everything else is deferred until the wait ends
+    /// (serialized commands are the invariant that keeps reply matching
+    /// unambiguous). `None` — every handle dropped — ends the wait.
+    async fn serve_command_while_waiting(&mut self, cmd: Option<Command>) -> Result<(), Error> {
+        let Some(cmd) = cmd else {
+            // All handles dropped: the actor is on its way out (the main
+            // loop's next select sees the closed channel and runs the
+            // graceful close). Fail the wait instead of parking on a
+            // channel that will never deliver again.
+            return Err(Error::Session(SessionFault::Shutdown));
+        };
+        if !cmd.is_write_only() {
+            self.deferred.push_back(cmd);
+            return Ok(());
+        }
+        self.handle_write_command(cmd);
+        self.drain_outbound().await;
+        if self.read.is_none() || self.write.is_none() {
+            // The drain faulted (write deadline / IO error) and dropped
+            // the socket; the specific fault is recorded in the fault
+            // stats and already delivered to the queued replies.
+            return Err(Error::Session(SessionFault::Shutdown));
+        }
+        Ok(())
     }
 
     /// Route one inbound frame: event semantics + broadcast.

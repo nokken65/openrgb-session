@@ -23,6 +23,14 @@ fn test_actor() -> Actor {
     Actor::new(SessionConfig::default(), test_shared(), ftx)
 }
 
+/// An *open* command channel for tests that call methods polling
+/// `cmd_rx` while waiting (request waits, connect/sync). The sender is
+/// returned so the caller keeps it alive — bind it as `_cmd_tx`;
+/// dropping it would close the channel and end those waits early.
+fn open_cmd_rx() -> (mpsc::Sender<Command>, mpsc::Receiver<Command>) {
+    mpsc::channel(1)
+}
+
 /// Golden-wire regression: the actor-spliced
 /// `UpdateLeds` frame must be the wire payload (u32 data_size, u16
 /// num_colors, [r,g,b,0]*n — produced at the inlet by
@@ -209,14 +217,18 @@ async fn partial_frame_survives_command_handling() {
 
     // A concurrent command is processed between drop and resume.
     let (tx, _rx) = oneshot::channel();
+    let (_cmd_tx, mut cmd_rx) = open_cmd_rx();
     let outcome = actor
-        .handle_command(Command::SendControl {
-            packet: PacketId::RequestRescanDevices,
-            device: DeviceId(1),
-            payload: vec![7],
-            target: None,
-            reply: tx,
-        })
+        .handle_command(
+            Command::SendControl {
+                packet: PacketId::RequestRescanDevices,
+                device: DeviceId(1),
+                payload: vec![7],
+                target: None,
+                reply: tx,
+            },
+            &mut cmd_rx,
+        )
         .await;
     assert!(matches!(outcome, LoopOutcome::Continue));
     assert_eq!(actor.control_queue.len(), 1);
@@ -623,29 +635,37 @@ mod mock {
         // SetHidden changes server-side state; the cached entry is
         // suspect from now on (published Stale for the handle side).
         let (tx, _rx) = oneshot::channel();
+        let (_cmd_tx, mut cmd_rx) = open_cmd_rx();
         actor
-            .handle_command(Command::SendControl {
-                packet: PacketId::SetHidden,
-                device: DeviceId(1),
-                payload: vec![0],
-                target: None,
-                reply: tx,
-            })
+            .handle_command(
+                Command::SendControl {
+                    packet: PacketId::SetHidden,
+                    device: DeviceId(1),
+                    payload: vec![0],
+                    target: None,
+                    reply: tx,
+                },
+                &mut cmd_rx,
+            )
             .await;
         assert_eq!(actor.freshness[&DeviceId(1)], Freshness::Stale);
 
         // A geometry-dependent write is refused until re-fetch.
         let (tx, mut rx) = oneshot::channel();
+        let (_cmd_tx, mut cmd_rx) = open_cmd_rx();
         actor
-            .handle_command(Command::SetLeds {
-                device: DeviceId(1),
-                payload: vec![
-                    0x0E, 0x00, 0x00, 0x00, // data_size 14
-                    0x02, 0x00, // 2 colors
-                    0x01, 0x02, 0x03, 0x00, 0x01, 0x02, 0x03, 0x00,
-                ],
-                reply: tx,
-            })
+            .handle_command(
+                Command::SetLeds {
+                    device: DeviceId(1),
+                    payload: vec![
+                        0x0E, 0x00, 0x00, 0x00, // data_size 14
+                        0x02, 0x00, // 2 colors
+                        0x01, 0x02, 0x03, 0x00, 0x01, 0x02, 0x03, 0x00,
+                    ],
+                    reply: tx,
+                },
+                &mut cmd_rx,
+            )
             .await;
         assert!(matches!(
             rx.try_recv(),
@@ -664,15 +684,18 @@ mod mock {
         );
         let (tx, mut rx) = oneshot::channel();
         actor
-            .handle_command(Command::SetLeds {
-                device: DeviceId(1),
-                payload: vec![
-                    0x0E, 0x00, 0x00, 0x00, // data_size 14
-                    0x02, 0x00, // 2 colors
-                    0x01, 0x02, 0x03, 0x00, 0x01, 0x02, 0x03, 0x00,
-                ],
-                reply: tx,
-            })
+            .handle_command(
+                Command::SetLeds {
+                    device: DeviceId(1),
+                    payload: vec![
+                        0x0E, 0x00, 0x00, 0x00, // data_size 14
+                        0x02, 0x00, // 2 colors
+                        0x01, 0x02, 0x03, 0x00, 0x01, 0x02, 0x03, 0x00,
+                    ],
+                    reply: tx,
+                },
+                &mut cmd_rx,
+            )
             .await;
         assert!(
             matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
@@ -833,9 +856,15 @@ mod mock {
         // on the reply wait instead.
         let payload = vec![0u8; 256 * 1024];
 
+        let (_cmd_tx, mut cmd_rx) = open_cmd_rx();
         let outcome = tokio::time::timeout(
             Duration::from_secs(2),
-            actor.request_on_wire(PacketId::RequestControllerData, DeviceId(1), &payload),
+            actor.request_on_wire(
+                PacketId::RequestControllerData,
+                DeviceId(1),
+                &payload,
+                &mut cmd_rx,
+            ),
         )
         .await
         .expect("request parked forever on a wedged socket")
@@ -845,6 +874,114 @@ mod mock {
             "expected WriteTimeout, got {outcome:?}"
         );
         assert!(actor.write.is_none(), "fault must drop the socket");
+    }
+
+    /// Regression: a write-only command arriving *while a reply is
+    /// being awaited* is served immediately — its frame reaches the
+    /// wire and the caller's reply resolves — instead of stalling
+    /// behind the request deadline. This is what keeps an LED
+    /// animation flowing during a slow request: the old actor only
+    /// polled the command channel between commands, so a silent
+    /// server froze every queued write for the full request timeout.
+    #[tokio::test]
+    async fn write_command_served_during_request_wait() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (mut peer, _accepted) = listener.accept().await.unwrap();
+        let (read, write) = stream.into_split();
+
+        let mut actor = test_actor();
+        actor.ids = vec![DeviceId(1)];
+        actor.cache_controller_data(
+            DeviceId(1),
+            Arc::new(ControllerData::mock_simple("KB", 2)),
+            vec![],
+        );
+        // Short enough that the request definitely times out before
+        // the test ends, long enough for the command round below.
+        actor.cfg.request_timeout = Duration::from_millis(400);
+        actor.read = Some(read);
+        actor.write = Some(write);
+
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<Command>(4);
+        let (led_tx, mut led_rx) = oneshot::channel();
+
+        // The peer never replies, so the wait can only end by
+        // timeout — everything below must happen inside the wait.
+        let req = actor.request_on_wire(
+            PacketId::RequestControllerData,
+            DeviceId(1),
+            &[0x03, 0x00, 0x00, 0x00], // protocol version
+            &mut cmd_rx,
+        );
+        tokio::pin!(req);
+
+        // Send an LED frame 50 ms into the wait.
+        let send = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // UpdateLeds payload: u32 data_size, u16 count, colors.
+            let payload: Vec<u8> = vec![
+                0x0E, 0x00, 0x00, 0x00, // data_size = 14
+                0x02, 0x00, // 2 colors
+                0x01, 0x02, 0x03, 0x00, 0x01, 0x02, 0x03, 0x00,
+            ];
+            cmd_tx
+                .send(Command::SetLeds {
+                    device: DeviceId(1),
+                    payload,
+                    reply: led_tx,
+                })
+                .await
+                .unwrap();
+        };
+        tokio::pin!(send);
+
+        // Collect whatever the peer receives while the wait runs;
+        // stop as soon as the UPDATELEDS packet id shows up (or the
+        // session dies and the peer sees EOF).
+        let mut received = Vec::new();
+        let collect = async {
+            let mut chunk = [0u8; 512];
+            loop {
+                let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_millis(50), peer.read(&mut chunk)).await
+                else {
+                    continue;
+                };
+                if n == 0 {
+                    break; // EOF: the timed-out request dropped the socket
+                }
+                received.extend_from_slice(&chunk[..n]);
+                if received.windows(4).any(|w| w == [0x1A, 0x04, 0x00, 0x00]) {
+                    break; // UpdateLeds (1050) header seen
+                }
+            }
+        };
+
+        let req_outcome = tokio::join!(req, send, collect).0;
+
+        assert!(
+            matches!(
+                req_outcome,
+                Err(Error::Session(SessionFault::RequestTimeout(_)))
+            ),
+            "silent peer must time out the request, got {req_outcome:?}"
+        );
+        assert!(
+            received.windows(4).any(|w| w == [0x1A, 0x04, 0x00, 0x00]),
+            "the LED frame never reached the wire during the wait: {received:?}"
+        );
+        // Its caller's reply resolved: the drain ran inside the wait,
+        // not after it (the socket is gone by now — nothing else
+        // could have flushed the frame).
+        assert!(
+            matches!(led_rx.try_recv(), Ok(Ok(()))),
+            "the LED caller's reply must resolve during the wait"
+        );
     }
 
     /// Regression: latest-wins LED coalescing resolves the evicted
@@ -867,22 +1004,29 @@ mod mock {
             0x01, 0x02, 0x03, 0x00, 0x01, 0x02, 0x03, 0x00,
         ];
         let (tx1, mut rx1) = oneshot::channel();
+        let (_cmd_tx, mut cmd_rx) = open_cmd_rx();
         actor
-            .handle_command(Command::SetLeds {
-                device: DeviceId(1),
-                payload: payload.clone(),
-                reply: tx1,
-            })
+            .handle_command(
+                Command::SetLeds {
+                    device: DeviceId(1),
+                    payload: payload.clone(),
+                    reply: tx1,
+                },
+                &mut cmd_rx,
+            )
             .await;
         // Second write for the same device before any drain: the first
         // frame is superseded (latest-wins).
         let (tx2, mut rx2) = oneshot::channel();
         actor
-            .handle_command(Command::SetLeds {
-                device: DeviceId(1),
-                payload,
-                reply: tx2,
-            })
+            .handle_command(
+                Command::SetLeds {
+                    device: DeviceId(1),
+                    payload,
+                    reply: tx2,
+                },
+                &mut cmd_rx,
+            )
             .await;
 
         assert!(

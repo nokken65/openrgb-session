@@ -36,8 +36,16 @@
 //!
 //! Requests are handled *inline* inside command processing (the actor is
 //! the only writer, so there is no re-entrancy: while a command runs, no
-//! other command starts). Commands are therefore serialized — but *within*
-//! a command, descriptor fetches pipeline:
+//! other command starts). Commands are therefore serialized — but the
+//! reply wait itself is *responsive*: the select loops inside
+//! [`Actor::request_on_wire`] / [`Actor::fetch_controller_data_batch`]
+//! keep polling the command channel, so write-only commands (LED frames,
+//! control packets, rescan) are applied and drained while a request is in
+//! flight — an animation loop does not stall behind a slow request.
+//! Request-type commands that arrive during the wait are deferred (in
+//! arrival order) and processed once it ends, which keeps the
+//! one-request-at-a-time invariant that makes reply matching
+//! unambiguous. *Within* a command, descriptor fetches pipeline:
 //! [`Actor::fetch_controller_data_batch`] puts every request on the wire
 //! before awaiting the first reply. Reply matching stays unambiguous
 //! because each in-flight request within a batch is unique by
@@ -200,6 +208,11 @@ struct Actor {
     led_frames: HashMap<DeviceId, LedFrame>,
     /// FIFO control frames awaiting serialization.
     control_queue: VecDeque<PendingFrame>,
+    /// Commands that arrived while a reply was being awaited and must
+    /// wait for it to finish (request-type commands; write-only ones are
+    /// served during the wait instead). Drained in arrival order by
+    /// [`Actor::serve_commands`] before the loop's next select.
+    deferred: VecDeque<Command>,
 
     ids: Vec<DeviceId>,
     /// Device descriptors — a `BTreeMap` mirroring
@@ -331,6 +344,7 @@ impl Actor {
             out_replies: Vec::new(),
             led_frames: HashMap::new(),
             control_queue: VecDeque::new(),
+            deferred: VecDeque::new(),
             ids: Vec::new(),
             cache: BTreeMap::new(),
             colors: BTreeMap::new(),
@@ -368,7 +382,7 @@ impl Actor {
             // ── Phase 1: ensure a live session ────────────────────────────
             if self.read.is_none() || self.write.is_none() {
                 let is_first = self.generation == 0;
-                match self.connect_and_sync().await {
+                match self.connect_and_sync(&mut cmd_rx).await {
                     Ok(()) => {
                         if is_first {
                             // Tell connect_with the session is really up.
@@ -412,7 +426,7 @@ impl Actor {
                 frame = self.next_frame() => Tick::Frame(frame),
             };
             let outcome = match tick {
-                Tick::Cmd(Some(cmd)) => self.handle_command(cmd).await,
+                Tick::Cmd(Some(cmd)) => self.serve_commands(cmd, &mut cmd_rx).await,
                 // All senders dropped: bounded flush, then exit.
                 Tick::Cmd(None) => {
                     self.graceful_close().await;
@@ -511,7 +525,7 @@ impl Actor {
                 cmd = cmd_rx.recv() => match cmd {
                     None => return false,
                     Some(cmd) => {
-                        if let LoopOutcome::Exit = self.handle_command(cmd).await {
+                        if let LoopOutcome::Exit = self.serve_commands(cmd, cmd_rx).await {
                             return false;
                         }
                     }
@@ -574,7 +588,14 @@ impl Actor {
     /// `request_timeout` idle) and every write including the drains on
     /// this path (`write_timeout` per write, `drain_timeout` total) —
     /// so the whole connect is bounded by the sum of those.
-    async fn connect_and_sync(&mut self) -> Result<(), Error> {
+    ///
+    /// `cmd_rx` is threaded into the request waits so commands keep
+    /// being served (write-only ones immediately, the rest deferred)
+    /// while the connect's descriptor phases run.
+    async fn connect_and_sync(
+        &mut self,
+        cmd_rx: &mut mpsc::Receiver<Command>,
+    ) -> Result<(), Error> {
         // A fresh stream cannot carry replies to the previous generation's
         // requests — drop any stray-Ack attribution marks so they can
         // never misresolve a wait on this connection.
@@ -662,7 +683,7 @@ impl Actor {
             }
         }
 
-        self.refresh_ids_internal().await?;
+        self.refresh_ids_internal(cmd_rx).await?;
 
         // Download every missing descriptor before the session is
         // usable. Without this the cache is empty right after connect and
@@ -671,7 +692,7 @@ impl Actor {
         // LED counts from the snapshot. A per-device fetch failure is
         // not fatal: the device falls back to lazy fetching
         // (`ensure_descriptor`); only a session fault aborts the connect.
-        let failed = self.fetch_missing_descriptors().await?;
+        let failed = self.fetch_missing_descriptors(cmd_rx).await?;
         for (id, e) in &failed {
             log::warn!("connect: descriptor fetch failed for {id:?}: {e}");
         }
@@ -725,12 +746,116 @@ impl Actor {
         }
     }
 
+    /// Handle one command, then every command deferred behind it.
+    ///
+    /// An inline request keeps serving write-only commands while it
+    /// waits and parks the rest in `deferred`; this loop drains that
+    /// queue in arrival order, so the main loop's next select always
+    /// starts with an empty deferred queue.
+    async fn serve_commands(
+        &mut self,
+        cmd: Command,
+        cmd_rx: &mut mpsc::Receiver<Command>,
+    ) -> LoopOutcome {
+        let mut outcome = self.handle_command(cmd, cmd_rx).await;
+        while !matches!(outcome, LoopOutcome::Exit) {
+            match self.deferred.pop_front() {
+                Some(cmd) => outcome = self.handle_command(cmd, cmd_rx).await,
+                None => break,
+            }
+        }
+        outcome
+    }
+
     /// Handle one command from a `Client` handle.
     ///
     /// Mutates `self` in place — the socket halves are never taken out, so
     /// a [`Command::Reconnect`] or an internal fault cannot be overwritten
-    /// by stale locals.
-    async fn handle_command(&mut self, cmd: Command) -> LoopOutcome {
+    /// by stale locals. `cmd_rx` is threaded into the request waits: a
+    /// command that arrives while a reply is pending is either served
+    /// right away (write-only) or deferred for [`serve_commands`].
+    async fn handle_command(
+        &mut self,
+        cmd: Command,
+        cmd_rx: &mut mpsc::Receiver<Command>,
+    ) -> LoopOutcome {
+        match cmd {
+            c
+            @ (Command::SetLeds { .. } | Command::SendControl { .. } | Command::Rescan { .. }) => {
+                self.handle_write_command(c);
+            }
+
+            Command::Request {
+                packet,
+                device,
+                payload,
+                reply,
+            } => {
+                let result = self.request_on_wire(packet, device, &payload, cmd_rx).await;
+                let _ = reply.send(result);
+            }
+
+            Command::ControllerData { device, reply } => {
+                let result = self.fetch_controller_data(device, cmd_rx).await;
+                let _ = reply.send(result);
+            }
+
+            Command::ControllerDataBatch { devices, reply } => {
+                let result = self.fetch_controller_data_batch(&devices, cmd_rx).await;
+                let _ = reply.send(result);
+            }
+
+            Command::RefreshDeviceIds { reply } => {
+                // The refresh backfills descriptors, but per-device
+                // failures are part of the report, not an error: the
+                // session stays healthy and lazy fetching covers the
+                // rest. Only a session fault fails the command.
+                let r = match self.refresh_ids_internal(cmd_rx).await {
+                    Ok(()) => self
+                        .fetch_missing_descriptors(cmd_rx)
+                        .await
+                        .map(|failed| RefreshReport { failed }),
+                    Err(e) => Err(e),
+                };
+                self.publish_snapshot();
+                let _ = reply.send(r);
+            }
+
+            Command::Resync { reply } => {
+                let r = self.resync_internal(cmd_rx).await;
+                self.publish_snapshot();
+                let _ = reply.send(r);
+            }
+
+            Command::Reconnect { reply } => {
+                // A planned reconnect is not a shutdown: queued work
+                // fails as Reconnecting and the shutdown counter stays
+                // untouched.
+                self.on_fault(Error::Session(SessionFault::Reconnecting));
+                self.cache.clear();
+                self.colors.clear();
+                self.freshness.clear();
+                self.ids.clear();
+                let r = self.connect_and_sync(cmd_rx).await;
+                let _ = reply.send(r);
+            }
+
+            Command::Close { reply } => {
+                // Bounded flush, then actually exit (the old code
+                // answered Ok and kept the session alive forever).
+                self.graceful_close().await;
+                let _ = reply.send(Ok(()));
+                return LoopOutcome::Exit;
+            }
+        }
+        LoopOutcome::Continue
+    }
+
+    /// Serve a write-only command: validate, queue the frame(s), never
+    /// wait for a wire reply — safe to call while another request is in
+    /// flight (the actor's reply waits use this to keep LED animations
+    /// flowing behind a slow server).
+    fn handle_write_command(&mut self, cmd: Command) {
         match cmd {
             Command::SetLeds {
                 device,
@@ -749,12 +874,12 @@ impl Actor {
                             got: payload.len(),
                         },
                     )));
-                    return LoopOutcome::Continue;
+                    return;
                 };
                 let count = u16::from_le_bytes([count_bytes[0], count_bytes[1]]) as usize;
                 if let Err(e) = self.validate_write(device, Target::AllLeds, Some(count)) {
                     let _ = reply.send(Err(e));
-                    return LoopOutcome::Continue;
+                    return;
                 }
                 // The frame is queued but not yet confirmed — the
                 // cached colors are about to diverge from the server
@@ -789,7 +914,7 @@ impl Actor {
                 if let Some((t, count)) = target {
                     if let Err(e) = self.validate_write(device, t, count) {
                         let _ = reply.send(Err(e));
-                        return LoopOutcome::Continue;
+                        return;
                     }
                 }
                 // Reject oversized payloads before they hit the queue
@@ -799,7 +924,7 @@ impl Actor {
                     Ok(s) => s,
                     Err(e) => {
                         let _ = reply.send(Err(e));
-                        return LoopOutcome::Continue;
+                        return;
                     }
                 };
                 let header = Header::new(packet, device, size);
@@ -836,48 +961,6 @@ impl Actor {
                 }
             }
 
-            Command::Request {
-                packet,
-                device,
-                payload,
-                reply,
-            } => {
-                let result = self.request_on_wire(packet, device, &payload).await;
-                let _ = reply.send(result);
-            }
-
-            Command::ControllerData { device, reply } => {
-                let result = self.fetch_controller_data(device).await;
-                let _ = reply.send(result);
-            }
-
-            Command::ControllerDataBatch { devices, reply } => {
-                let result = self.fetch_controller_data_batch(&devices).await;
-                let _ = reply.send(result);
-            }
-
-            Command::RefreshDeviceIds { reply } => {
-                // The refresh backfills descriptors, but per-device
-                // failures are part of the report, not an error: the
-                // session stays healthy and lazy fetching covers the
-                // rest. Only a session fault fails the command.
-                let r = match self.refresh_ids_internal().await {
-                    Ok(()) => self
-                        .fetch_missing_descriptors()
-                        .await
-                        .map(|failed| RefreshReport { failed }),
-                    Err(e) => Err(e),
-                };
-                self.publish_snapshot();
-                let _ = reply.send(r);
-            }
-
-            Command::Resync { reply } => {
-                let r = self.resync_internal().await;
-                self.publish_snapshot();
-                let _ = reply.send(r);
-            }
-
             Command::Rescan { reply } => {
                 // Fire-and-forget: queue the packet; the server's detection
                 // events arrive through the normal event path.
@@ -887,28 +970,10 @@ impl Actor {
                 self.control_queue.push_back(PendingFrame { bytes, reply });
             }
 
-            Command::Reconnect { reply } => {
-                // A planned reconnect is not a shutdown: queued work
-                // fails as Reconnecting and the shutdown counter stays
-                // untouched.
-                self.on_fault(Error::Session(SessionFault::Reconnecting));
-                self.cache.clear();
-                self.colors.clear();
-                self.freshness.clear();
-                self.ids.clear();
-                let r = self.connect_and_sync().await;
-                let _ = reply.send(r);
-            }
-
-            Command::Close { reply } => {
-                // Bounded flush, then actually exit (the old code
-                // answered Ok and kept the session alive forever).
-                self.graceful_close().await;
-                let _ = reply.send(Ok(()));
-                return LoopOutcome::Exit;
-            }
+            // The caller filters with `Command::is_write_only`; anything
+            // else waits for a reply and must not land here.
+            _ => unreachable!("handle_write_command got a non-write-only command"),
         }
-        LoopOutcome::Continue
     }
 
     /// Validate a write against the device list and the cached geometry.
