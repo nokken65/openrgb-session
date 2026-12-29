@@ -20,12 +20,17 @@ impl Actor {
     /// `colors` exactly when a descriptor is cached, so every call
     /// that inserts a descriptor must supply the colors that came off
     /// the wire with it.
+    ///
+    /// Caching a descriptor retires its fingerprint from `retired`:
+    /// the device is live under a known ID again, so the fingerprint-
+    /// keyed store no longer needs to remember it.
     pub(super) fn cache_controller_data(
         &mut self,
         device: DeviceId,
         data: Arc<ControllerData>,
         colors: Vec<Color>,
     ) {
+        self.retired.remove(&data.fingerprint());
         self.cache.insert(device, data);
         self.colors.insert(device, Arc::from(colors));
         self.freshness.insert(device, Freshness::Confirmed);

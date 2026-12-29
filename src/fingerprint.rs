@@ -176,6 +176,11 @@ pub struct DeviceChanges {
     pub added: Vec<DeviceFingerprint>,
 
     /// Fingerprints of devices that disappeared.
+    ///
+    /// A fingerprint whose descriptor fetch failed in this resync is
+    /// *not* reported here even when it is missing from the current
+    /// cache: the device may still be present under a new ID. See
+    /// [`failed`](Self::failed) for how such devices are reported.
     pub removed: Vec<DeviceFingerprint>,
 
     /// Fingerprints of devices whose `DeviceId` changed (same physical
@@ -202,14 +207,18 @@ pub struct DeviceChanges {
     /// as usual; a device that was never cached successfully simply does
     /// not appear in the diff.
     ///
-    /// Edge case: if the same resync also saw the ID *set* change, the
-    /// cache was cleared for all devices — a failed device then keeps
-    /// nothing and its previous fingerprint (if any) lands in
-    /// [`removed`](Self::removed) even though the device is still
-    /// physically present. Treat a fingerprint in `removed` that also
-    /// has an entry here with suspicion. A session-level problem (ID
-    /// refresh failure, timeout, socket death) aborts the resync
-    /// instead and lands in the `Err` of
+    /// A failed device's fingerprint is never reported in
+    /// [`removed`](Self::removed) while the failure stands, even when
+    /// the ID set changed and the cache had to be rebuilt: the session
+    /// remembers the descriptor by fingerprint across ID changes, so
+    /// the device reappears in a later resync — as
+    /// [`id_changed`](Self::id_changed) or
+    /// [`unchanged`](Self::unchanged) once its fetch succeeds, or in
+    /// [`removed`](Self::removed) once a resync with no per-device
+    /// failures confirms no device was fetched for it.
+    ///
+    /// A session-level problem (ID refresh failure, timeout, socket
+    /// death) aborts the resync instead and lands in the `Err` of
     /// [`resync`](crate::session::Client::resync).
     pub failed: Vec<DeviceFailure>,
 }

@@ -105,6 +105,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::events::Event;
+use crate::fingerprint::DeviceFingerprint;
 use crate::protocol::packets::ControllerData;
 use crate::protocol::{ByteReader, ByteWriter, Color, DeviceId, Header, PacketId, MAX_PACKET_SIZE};
 use crate::session::command::Command;
@@ -233,6 +234,27 @@ struct Actor {
     /// cached).
     colors: BTreeMap<DeviceId, Arc<[Color]>>,
     freshness: HashMap<DeviceId, Freshness>,
+    /// Descriptors of device IDs the server no longer lists, retained
+    /// by fingerprint (plus the last ID they were seen under, for
+    /// `id_changed` reporting in the resync diff).
+    ///
+    /// When the ID *set* changes, IDs may have been reassigned to
+    /// different devices, so the ID-keyed view (`cache`/`colors`/
+    /// `freshness`) is rebuilt from scratch — but the descriptors
+    /// themselves are not destroyed: a device whose re-fetch fails
+    /// stays known here, so a resync keeps it out of `removed` and a
+    /// later resync reports it correctly — as `id_changed` or
+    /// `unchanged` once its fetch succeeds — instead of losing it.
+    /// An entry leaves this map when its fingerprint is cached under
+    /// any ID (see `cache_controller_data`) or when a resync with
+    /// zero per-device failures sees no fetch for it (the device is
+    /// genuinely gone — see `resync_fetch_all`).
+    ///
+    /// Keyed by fingerprint, not ID: the fingerprint is the part that
+    /// survives reassignment. Colliding fingerprints (identical
+    /// serials from bad firmware) collapse to one entry — the resync
+    /// diff already treats collisions at set level.
+    retired: HashMap<DeviceFingerprint, (DeviceId, Arc<ControllerData>)>,
     /// Device → FIFO of mode indices whose `UpdateMode` Ack has not
     /// been seen yet. On the Ack the cached descriptor's `active_mode`
     /// is patched (local echo), so the snapshot stops reporting the old
@@ -326,6 +348,7 @@ impl Actor {
             cache: BTreeMap::new(),
             colors: BTreeMap::new(),
             freshness: HashMap::new(),
+            retired: HashMap::new(),
             pending_mode: HashMap::new(),
             server_flags: 0,
             generation: 0,
@@ -637,6 +660,9 @@ impl Actor {
         self.write = Some(write);
 
         // Per-ID state is invalidated: a new session may reassign IDs.
+        // `retired` (fingerprint-keyed) survives on purpose — the
+        // descriptors describe physical devices, which a reconnect
+        // does not invalidate.
         self.cache.clear();
         self.colors.clear();
         self.pending_mode.clear();

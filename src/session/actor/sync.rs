@@ -56,7 +56,8 @@ impl Actor {
         }
     }
 
-    /// Refresh the device list (set-compare; clear cache on change).
+    /// Refresh the device list (set-compare; on change the ID-keyed
+    /// view is rebuilt, descriptors are retained by fingerprint).
     pub(super) async fn refresh_ids_internal(
         &mut self,
         cmd_rx: &mut mpsc::Receiver<Command>,
@@ -85,7 +86,18 @@ impl Actor {
         let changed = old_set != new_set;
         self.ids = new_ids;
         if changed {
-            self.cache.clear();
+            // The ID set changed: IDs may have been reassigned to
+            // different devices, so the ID-keyed view (cache/colors/
+            // freshness) is meaningless and the fetch that follows
+            // rebuilds it. The descriptors themselves are *not*
+            // destroyed: they move to `retired`, keyed by fingerprint
+            // — the part of the identity that survives reassignment.
+            // A device whose re-fetch fails stays known there, so a
+            // resync reports it as failed instead of removed (see
+            // `resync_internal`).
+            for (id, data) in std::mem::take(&mut self.cache) {
+                self.retired.insert(data.fingerprint(), (id, data));
+            }
             self.colors.clear();
             self.freshness.clear();
         }
@@ -101,15 +113,17 @@ impl Actor {
     /// device that still had a cached descriptor keeps that entry,
     /// marked stale so the next layout-dependent op re-fetches it. One
     /// bad device (a mangled name, a lying plugin) can therefore no
-    /// longer block resync for the entire session. Exception: if the
-    /// refresh above saw the ID *set* change it clears the cache, so a
-    /// failed device keeps nothing and its old fingerprint (if any)
-    /// lands in `removed` — see the `failed` field docs.
+    /// longer block resync for the entire session. A device whose
+    /// fetch fails *and* whose ID just changed keeps nothing in the
+    /// cache, but its fingerprint survives in `retired` and is kept
+    /// out of [`DeviceChanges::removed`](crate::DeviceChanges::removed)
+    /// — the diff only reports a fingerprint as removed when its
+    /// absence can be confirmed (see below).
     ///
     /// **Session-level problems still abort**: an ID-refresh failure or
     /// a batch/session fault (timeout, socket death) restores the
-    /// previous state (ids, cache, freshness) and returns the error —
-    /// a half-refreshed ID list would diff wrong.
+    /// previous state (ids, cache, freshness, retired) and returns the
+    /// error — a half-refreshed ID list would diff wrong.
     ///
     /// The diff is built over fingerprint *sets*, not a collapsed
     /// `fp → id` map: colliding fingerprints (identical serials from bad
@@ -123,6 +137,7 @@ impl Actor {
         let before_cache = self.cache.clone();
         let before_colors = self.colors.clone();
         let before_freshness = self.freshness.clone();
+        let before_retired = self.retired.clone();
 
         let failed = match self.resync_fetch_all(cmd_rx).await {
             Err(e) => {
@@ -131,16 +146,26 @@ impl Actor {
                 self.cache = before_cache;
                 self.colors = before_colors;
                 self.freshness = before_freshness;
+                self.retired = before_retired;
                 return Err(e);
             }
             Ok(failed) => failed,
         };
 
         // Fingerprint → ids, built from the caches themselves (the cache
-        // is the truth). Sorted for determinism.
+        // is the truth). Sorted for determinism. Fingerprints known but
+        // not currently cached — devices a previous resync could not
+        // fetch, retained in `retired` — seed the "before" side, so a
+        // device that failed one resync and succeeds the next is
+        // reported as id_changed/unchanged instead of added. (The two
+        // stores never hold the same fingerprint: caching a descriptor
+        // retires it from `retired`.)
         let mut before_map: HashMap<DeviceFingerprint, Vec<DeviceId>> = HashMap::new();
         for (id, data) in &before_cache {
             before_map.entry(data.fingerprint()).or_default().push(*id);
+        }
+        for (fp, (id, _)) in &before_retired {
+            before_map.entry(fp.clone()).or_default().push(*id);
         }
         let mut after_map: HashMap<DeviceFingerprint, Vec<DeviceId>> = HashMap::new();
         for (id, data) in &self.cache {
@@ -159,8 +184,25 @@ impl Actor {
         let mut added: Vec<DeviceFingerprint> =
             after_set.difference(&before_set).cloned().collect();
         added.sort();
-        let mut removed: Vec<DeviceFingerprint> =
-            before_set.difference(&after_set).cloned().collect();
+
+        // A fingerprint missing from the current cache is reported as
+        // removed only when its absence can be confirmed. With
+        // per-device failures in this round, a missing fingerprint may
+        // belong to a device that is still present under an ID whose
+        // descriptor fetch failed — those stay in `retired` and are
+        // reported by a later resync: a clean pass either re-fetches
+        // them (id_changed/unchanged) or, seeing no fetch for them at
+        // all, confirms they are gone (removed).
+        let unconfirmed: HashSet<DeviceFingerprint> = if failed.is_empty() {
+            HashSet::new()
+        } else {
+            self.retired.keys().cloned().collect()
+        };
+        let mut removed: Vec<DeviceFingerprint> = before_set
+            .difference(&after_set)
+            .filter(|fp| !unconfirmed.contains(fp))
+            .cloned()
+            .collect();
         removed.sort();
 
         let mut id_changed: Vec<(DeviceFingerprint, DeviceId, DeviceId)> = Vec::new();
@@ -217,6 +259,12 @@ impl Actor {
     /// a device that still has a cached descriptor the entry is kept
     /// and marked stale, so a single bad device cannot drag the rest
     /// of the list down with it.
+    ///
+    /// A clean pass (no per-device failures) also drops every
+    /// remaining retired descriptor: every listed device was fetched
+    /// (and caching a descriptor retires its fingerprint from
+    /// `retired`), so anything left there belongs to a device that
+    /// is genuinely gone.
     pub(super) async fn resync_fetch_all(
         &mut self,
         cmd_rx: &mut mpsc::Receiver<Command>,
@@ -233,6 +281,14 @@ impl Actor {
                 // before the next layout-dependent op.
                 self.freshness.insert(*id, Freshness::Stale);
             }
+        }
+        if failed.is_empty() {
+            // Clean pass: every present device's fingerprint is cached
+            // now, and `retired` never holds a cached fingerprint — so
+            // whatever is left there is gone for good. (With failures
+            // the pass is not clean: a retired fingerprint may be a
+            // device whose fetch just failed, so it stays.)
+            self.retired.clear();
         }
         Ok(failed)
     }

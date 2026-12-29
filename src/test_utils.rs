@@ -800,6 +800,126 @@ mod tests {
         server.shutdown().await;
     }
 
+    /// Regression: a physically alive device whose descriptor fetch
+    /// fails right after the server reassigned its ID must not land in
+    /// `removed` — the fingerprint is remembered across the ID change
+    /// and the device reappears in the next resync as the `id_changed`
+    /// entry it is.
+    #[tokio::test]
+    async fn resync_failed_device_out_of_removed() {
+        let server = MockServer::start().await.unwrap();
+        server
+            .state()
+            .add_device(
+                DeviceId(1),
+                ControllerData::mock_with_serial("KB", 3, "SN-1"),
+            )
+            .await;
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+
+        // Server reassigns the ID (like after a rescan) and refuses the
+        // descriptor fetch under the new ID.
+        server
+            .state()
+            .set_devices(vec![(
+                DeviceId(42),
+                ControllerData::mock_with_serial("KB", 3, "SN-1"),
+            )])
+            .await;
+        server.state().withhold_descriptor(DeviceId(42)).await;
+
+        let changes = client.resync().await.unwrap();
+        assert!(
+            changes.removed.is_empty(),
+            "a failed device must not land in removed, got {:?}",
+            changes.removed
+        );
+        assert!(changes.added.is_empty());
+        assert!(changes.id_changed.is_empty());
+        assert!(changes.unchanged.is_empty());
+        assert_eq!(changes.failed.len(), 1);
+        assert_eq!(changes.failed[0].device, DeviceId(42));
+
+        // The fetch succeeds next time: the device reappears under its
+        // old fingerprint, reported as the ID change it is.
+        server.state().release_descriptor(DeviceId(42)).await;
+        let changes = client.resync().await.unwrap();
+        assert_eq!(changes.id_changed.len(), 1);
+        let (fp, old_id, new_id) = &changes.id_changed[0];
+        assert_eq!(fp.as_str(), "v1:serial:SN-1");
+        assert_eq!(*old_id, DeviceId(1));
+        assert_eq!(*new_id, DeviceId(42));
+        assert!(changes.removed.is_empty());
+
+        server.shutdown().await;
+    }
+
+    /// A genuinely gone device is reported one resync late when an
+    /// unrelated fetch failed in the same round: the failure makes its
+    /// absence unconfirmable, and a later clean pass confirms it.
+    #[tokio::test]
+    async fn resync_gone_device_waits_for_clean_pass() {
+        let server = MockServer::start().await.unwrap();
+        server
+            .state()
+            .set_devices(vec![
+                (
+                    DeviceId(1),
+                    ControllerData::mock_with_serial("KB", 3, "SN-1"),
+                ),
+                (
+                    DeviceId(2),
+                    ControllerData::mock_with_serial("MS", 2, "SN-2"),
+                ),
+            ])
+            .await;
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+
+        // KB (id 1) is unplugged; a new device (id 3) shows up but its
+        // descriptor fetch fails.
+        server
+            .state()
+            .set_devices(vec![
+                (
+                    DeviceId(2),
+                    ControllerData::mock_with_serial("MS", 2, "SN-2"),
+                ),
+                (
+                    DeviceId(3),
+                    ControllerData::mock_with_serial("NEW", 1, "SN-3"),
+                ),
+            ])
+            .await;
+        server.state().withhold_descriptor(DeviceId(3)).await;
+
+        let changes = client.resync().await.unwrap();
+        // The gone KB fingerprint cannot be confirmed while device 3
+        // is failing — it is not reported as removed yet.
+        assert!(changes.removed.is_empty(), "got {:?}", changes.removed);
+        assert_eq!(changes.failed.len(), 1);
+        assert_eq!(changes.failed[0].device, DeviceId(3));
+
+        // Device 3 goes away too; the next (clean) resync confirms it
+        // and reports KB.
+        server.state().release_descriptor(DeviceId(3)).await;
+        server
+            .state()
+            .set_devices(vec![(
+                DeviceId(2),
+                ControllerData::mock_with_serial("MS", 2, "SN-2"),
+            )])
+            .await;
+        let changes = client.resync().await.unwrap();
+        assert_eq!(changes.removed.len(), 1);
+        assert_eq!(changes.removed[0].as_str(), "v1:serial:SN-1");
+        assert!(changes.failed.is_empty());
+        assert!(changes.added.is_empty());
+        assert!(changes.id_changed.is_empty());
+        assert_eq!(changes.unchanged.len(), 1);
+
+        server.shutdown().await;
+    }
+
     #[tokio::test]
     async fn protocol_version_rejection() {
         let server = MockServer::start().await.unwrap();
