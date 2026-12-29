@@ -798,11 +798,23 @@ impl Actor {
 
             Command::ControllerData { device, reply } => {
                 let result = self.fetch_controller_data(device, cmd_rx).await;
+                // Reply boundary: the snapshot must reflect the cached
+                // descriptor by the time the caller observes the reply.
+                // The fetch only fails without caching anything (fault,
+                // unparseable reply), so a failed fetch needs no swap.
+                if result.is_ok() {
+                    self.publish_snapshot();
+                }
                 let _ = reply.send(result);
             }
 
             Command::ControllerDataBatch { devices, reply } => {
                 let result = self.fetch_controller_data_batch(&devices, cmd_rx).await;
+                // Reply boundary, same as `ControllerData`: one swap for
+                // the whole batch instead of one per cached descriptor.
+                if result.is_ok() {
+                    self.publish_snapshot();
+                }
                 let _ = reply.send(result);
             }
 

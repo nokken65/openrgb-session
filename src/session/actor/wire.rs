@@ -53,6 +53,11 @@ const ENVELOPE_DISARMED: Duration = Duration::from_secs(24 * 3600);
 
 impl Actor {
     /// Fetch a controller descriptor from the wire and cache it.
+    ///
+    /// Does not publish the snapshot: publication happens at the point
+    /// where the result becomes visible to the user — the command
+    /// handler publishes right before the reply (see the publication
+    /// policy on `publish_snapshot`).
     pub(super) async fn fetch_controller_data(
         &mut self,
         device: DeviceId,
@@ -72,7 +77,6 @@ impl Actor {
         }
         let arc = Arc::new(data);
         self.cache_controller_data(device, Arc::clone(&arc), colors);
-        self.publish_snapshot();
         Ok(arc)
     }
 
@@ -107,6 +111,11 @@ impl Actor {
     /// Acks (bounded by [`ACK_ENVELOPE`]) so the stream is clean for the
     /// next request of the same kind — the same reply-envelope policy
     /// as [`request_on_wire`].
+    ///
+    /// Does not publish the snapshot: caching N descriptors inside the
+    /// batch must not swap the snapshot N times — the caller publishes
+    /// once, at the point where the batch result becomes visible to the
+    /// user (command reply / end of connect).
     pub(super) async fn fetch_controller_data_batch(
         &mut self,
         ids: &[DeviceId],
@@ -329,7 +338,6 @@ impl Actor {
             }
         }
 
-        self.publish_snapshot();
         Ok(failed)
     }
 

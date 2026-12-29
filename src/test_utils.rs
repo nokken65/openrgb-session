@@ -1703,6 +1703,56 @@ mod tests {
         server.shutdown().await;
     }
 
+    /// The descriptor fetches publish at the reply boundary: once
+    /// `controller_data` (single) or the batch behind a search return,
+    /// the snapshot already reflects what got cached. The fetch helpers
+    /// only mutate state — a batch of N descriptors must not swap the
+    /// snapshot N times — so the publish lives in the command handlers.
+    #[tokio::test]
+    async fn descriptor_fetches_publish_at_reply_boundary() {
+        let server = MockServer::start().await.unwrap();
+        server
+            .state()
+            .add_device(DeviceId(1), ControllerData::mock_simple("KB", 2))
+            .await;
+        server
+            .state()
+            .add_device(DeviceId(2), ControllerData::mock_simple("MS", 2))
+            .await;
+        // Both fetches are refused during connect: the session comes up
+        // with an empty cache, so the commands below have work to do.
+        server.state().withhold_descriptor(DeviceId(1)).await;
+        server.state().withhold_descriptor(DeviceId(2)).await;
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+        let snap = client.snapshot().await;
+        assert!(snap.controllers.is_empty());
+        drop(snap);
+
+        server.state().release_descriptor(DeviceId(1)).await;
+        let data = client.controller_data(DeviceId(1)).await.unwrap();
+        assert_eq!(data.leds.len(), 2);
+        let snap = client.snapshot().await;
+        assert!(
+            snap.controllers.contains_key(&DeviceId(1)),
+            "the single-fetch reply must see the cached descriptor"
+        );
+        drop(snap);
+
+        // The search syncs the cache first (a batch under the hood):
+        // device 2 is the only one missing, and the search result may
+        // trust the snapshot right after.
+        server.state().release_descriptor(DeviceId(2)).await;
+        let found = client.find_by_name("MS").await.unwrap();
+        assert_eq!(found, Some(DeviceId(2)));
+        let snap = client.snapshot().await;
+        assert!(
+            snap.controllers.contains_key(&DeviceId(2)),
+            "the batch reply must see the cached descriptors"
+        );
+
+        server.shutdown().await;
+    }
+
     /// Regression: the handshake sends exactly the configured client
     /// flags — MockServer captures them from `SetClientFlags`. The
     /// default config carries [`client_flag::DEFAULT`](crate::consts::client_flag::DEFAULT).

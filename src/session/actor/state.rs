@@ -173,6 +173,30 @@ impl Actor {
     /// failed spins, leaving the snapshot behind; a store cannot. And
     /// unlike the `RwLock` it replaced, there is no poison to ignore: a
     /// panicked reader can never wedge the publisher.
+    ///
+    /// # Publication policy
+    ///
+    /// Publish where state becomes visible to users, never inside a
+    /// burst of mutations:
+    ///
+    /// - **Reply boundary** — a command that changes state publishes
+    ///   right before its reply, so a caller never observes a stale
+    ///   snapshot after awaiting the command. Internal helpers
+    ///   (descriptor fetch, batch fetch, ID refresh, resync) only
+    ///   mutate; their command handler publishes once for the whole
+    ///   operation.
+    /// - **Event boundary** — a state-changing event publishes before
+    ///   it is broadcast (the consistency contract in
+    ///   [`crate::events`]: the snapshot must already reflect an
+    ///   event's semantics when the event is observed).
+    /// - **Connect** — a (re)connect publishes once at the end, so
+    ///   the whole session state (IDs, cache, colors, freshness)
+    ///   swaps atomically instead of trickling out half-built.
+    ///
+    /// Everything else (write-only commands that only queue frames,
+    /// events that change no state) does not publish: there is no
+    /// state change to make visible, and a swap would only cost the
+    /// map clones.
     pub(super) fn publish_snapshot(&self) {
         let snap = Snapshot {
             ids: self.ids.clone().into_boxed_slice().into(),
