@@ -815,7 +815,12 @@ mod mock {
             reply: tx,
         });
 
-        actor.drain_outbound().await;
+        // The drain surfaces the *real* fault to its caller, not a
+        // generic shutdown — the caller's request fails with the cause.
+        match actor.drain_outbound().await {
+            Err(Error::Session(SessionFault::WriteTimeout(_))) => {}
+            other => panic!("expected a WriteTimeout fault from the drain, got {other:?}"),
+        }
 
         assert!(actor.read.is_none(), "fault must drop the socket");
         assert!(actor.write.is_none());

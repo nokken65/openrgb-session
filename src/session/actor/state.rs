@@ -95,16 +95,34 @@ impl Actor {
                 device_id,
                 acked_packet_id,
                 status,
-            } if *status == AckStatus::Ok
-                && PacketId::from_raw(*acked_packet_id) == Some(PacketId::UpdateMode) =>
-            {
-                // Local echo of a mode switch *we* requested: patch the
-                // cached `active_mode` so the snapshot doesn't keep
-                // reporting the old mode when the server never pushes a
-                // descriptor update of its own.
-                let Some(mode_idx) = self.pending_mode.remove(device_id) else {
-                    return false; // not ours (or already patched) — nothing to do
+            } if PacketId::from_raw(*acked_packet_id) == Some(PacketId::UpdateMode) => {
+                // Local echo of a mode switch *we* requested: an OK
+                // Ack patches the cached `active_mode` so the snapshot
+                // doesn't keep reporting the old mode when the server
+                // never pushes a descriptor update of its own.
+                //
+                // The head is popped for *any* status: the server
+                // answers in request order, so the head is the request
+                // this Ack confirms. A rejected switch has nothing to
+                // patch, but its entry must be consumed — a mark left
+                // behind would be consumed by the *next* request's Ack.
+                let mode_idx = match self.pending_mode.get_mut(device_id) {
+                    Some(queue) => queue.pop_front(),
+                    None => return false, // not ours — nothing to do
                 };
+                let Some(mode_idx) = mode_idx else {
+                    return false; // already consumed — nothing to do
+                };
+                if self
+                    .pending_mode
+                    .get(device_id)
+                    .is_some_and(|q| q.is_empty())
+                {
+                    self.pending_mode.remove(device_id);
+                }
+                if *status != AckStatus::Ok {
+                    return false; // rejected switch — nothing to patch
+                }
                 let Some(entry) = self.cache.get_mut(device_id) else {
                     return false; // descriptor not cached — nothing to patch
                 };

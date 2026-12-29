@@ -233,11 +233,22 @@ struct Actor {
     /// cached).
     colors: BTreeMap<DeviceId, Arc<[Color]>>,
     freshness: HashMap<DeviceId, Freshness>,
-    /// Device → mode index of an `UpdateMode` whose Ok-Ack has not been
-    /// seen yet. On the Ack the cached descriptor's `active_mode` is
-    /// patched (local echo), so the snapshot stops reporting the old
+    /// Device → FIFO of mode indices whose `UpdateMode` Ack has not
+    /// been seen yet. On the Ack the cached descriptor's `active_mode`
+    /// is patched (local echo), so the snapshot stops reporting the old
     /// mode even if the server never pushes a descriptor update.
-    pending_mode: HashMap<DeviceId, i32>,
+    ///
+    /// A queue, not a single index: back-to-back `set_mode` calls are
+    /// distinct in-flight requests, and the outbound queue is FIFO —
+    /// the server answers in request order, so each Ack corresponds to
+    /// the head of its device's queue. A single slot would let the
+    /// second call's index overwrite the first's, and the first Ack
+    /// would patch the cache with the wrong (second) index.
+    ///
+    /// Any Ack outcome pops the head: an OK Ack patches `active_mode`,
+    /// a rejection just discards the entry — a rejected switch must not
+    /// leave a mark that the *next* request's Ack consumes.
+    pending_mode: HashMap<DeviceId, VecDeque<i32>>,
     server_flags: u32,
     generation: u64,
 
@@ -358,8 +369,10 @@ impl Actor {
                         // Flush frames queued during connect (the
                         // replayed handshake pushes may have queued
                         // auto-ACKs — they must not wait for the next
-                        // select! tick).
-                        self.drain_outbound().await;
+                        // select! tick). A flush failure has already
+                        // faulted the session (socket dropped); the
+                        // loop's post-iteration check reconnects.
+                        let _ = self.drain_outbound().await;
                     }
                     Err(e) => {
                         if is_first {
@@ -424,8 +437,9 @@ impl Actor {
                 LoopOutcome::Continue => {
                     // Flush pending writes after every iteration (commands
                     // may have queued frames; a fired write deadline resumes
-                    // here).
-                    self.drain_outbound().await;
+                    // here). A drain fault has already failed the session;
+                    // the check below turns it into a reconnect.
+                    let _ = self.drain_outbound().await;
                     // A command that faulted the session (write deadline,
                     // IO error) would otherwise reconnect at once in
                     // phase 1 — give it the same backoff treatment as the
@@ -893,13 +907,15 @@ impl Actor {
                 bytes.extend_from_slice(&header.serialize());
                 bytes.extend_from_slice(&payload);
                 self.control_queue.push_back(PendingFrame { bytes, reply });
-                // Remember the requested mode so the Ok-Ack can patch
+                // Remember the requested mode so the Ack can patch
                 // the cached `active_mode` (a silent server that never
                 // pushes a descriptor update would otherwise leave the
-                // snapshot reporting the old mode forever).
+                // snapshot reporting the old mode forever). Queued,
+                // not stored: back-to-back switches are distinct
+                // in-flight requests answered in FIFO order.
                 if packet == PacketId::UpdateMode {
                     if let Some((Target::Mode(idx), _)) = target {
-                        self.pending_mode.insert(device, idx);
+                        self.pending_mode.entry(device).or_default().push_back(idx);
                     }
                 }
                 // Cache-mutating packets (resize/configure/…) change

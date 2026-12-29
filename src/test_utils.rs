@@ -937,6 +937,89 @@ mod tests {
         server.shutdown().await;
     }
 
+    /// Regression: the pending mode marks are a per-device FIFO,
+    /// consumed by *any* Ack outcome. A single slot per device let the
+    /// second of two back-to-back `set_mode` calls overwrite the
+    /// first's index — the first Ack then patched the cache with the
+    /// wrong (second) mode. And a rejection used to leave its mark
+    /// behind (UpdateMode is not cache-mutating, so the non-OK branch
+    /// never saw it), for the next request's Ack to consume.
+    ///
+    /// Scenario: `set_mode(0)` and `set_mode(1)` go back to back; the
+    /// server confirms the first (OK Ack) and rejects the second
+    /// (error Ack). The cached `active_mode` must end up 0 — the mode
+    /// the server actually accepted.
+    #[tokio::test]
+    async fn mode_switch_ack_fifo_not_overwritten_by_rejection() {
+        let server = MockServer::start().await.unwrap();
+        let mut data = ControllerData::mock_simple("KB", 2);
+        // Start on a different mode so the patch is observable, and
+        // give the device a second mode so both switches validate.
+        data.active_mode = 7;
+        let mut second = data.modes[0].clone();
+        second.name = "Rainbow".to_string();
+        data.modes.push(second);
+        server.state().add_device(DeviceId(1), data).await;
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+
+        let local = ControllerData::mock_simple("KB", 2);
+        let mut local_modes = local.modes.clone();
+        let mut second = local_modes[0].clone();
+        second.name = "Rainbow".to_string();
+        local_modes.push(second);
+        client
+            .set_mode(DeviceId(1), 0, &local_modes[0])
+            .await
+            .unwrap();
+        client
+            .set_mode(DeviceId(1), 1, &local_modes[1])
+            .await
+            .unwrap();
+
+        // The first switch is confirmed, the second is rejected.
+        server
+            .emit_ack(DeviceId(1), PacketId::UpdateMode.as_raw(), 0)
+            .await
+            .unwrap();
+        server
+            .emit_ack(DeviceId(1), PacketId::UpdateMode.as_raw(), 1)
+            .await
+            .unwrap();
+
+        let mut patched = false;
+        for _ in 0..400 {
+            if client
+                .cached_controller(DeviceId(1))
+                .await
+                .unwrap()
+                .active_mode
+                != 7
+            {
+                patched = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            patched,
+            "UpdateMode Ack did not patch the cached active_mode"
+        );
+        // Let the rejection's Ack be processed, then check it did not
+        // clobber the patch with the rejected index.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            client
+                .cached_controller(DeviceId(1))
+                .await
+                .unwrap()
+                .active_mode,
+            0,
+            "the rejected switch clobbered the cached active_mode"
+        );
+
+        server.shutdown().await;
+    }
+
     #[tokio::test]
     async fn mode_op_fetches_missing_descriptor() {
         let server = MockServer::start().await.unwrap();

@@ -27,30 +27,35 @@ impl Actor {
     /// be un-sent and silently retrying them would duplicate side effects
     /// (FLASH ops). The fault fails every queued reply and the actor
     /// reconnects.
-    pub(super) async fn drain_outbound(&mut self) {
+    ///
+    /// Returns the fault that ended the drain, so callers surface the
+    /// *real* cause (write timeout, IO error, socket death) instead of
+    /// a generic shutdown.
+    pub(super) async fn drain_outbound(&mut self) -> Result<(), Error> {
         let started = std::time::Instant::now();
         loop {
             // Serialize pending work into out_buf when exhausted.
             if self.out_off >= self.out_buf.len() && !self.serialize_pending() {
-                return; // nothing to send
+                return Ok(()); // nothing to send
             }
 
             let spent = started.elapsed();
             if spent >= self.cfg.drain_timeout {
                 // Same reasoning as a fired per-write deadline: partial
                 // delivery cannot be ruled out, so the session faults.
-                self.on_fault(Error::Session(SessionFault::WriteTimeout(
-                    self.cfg.drain_timeout,
-                )));
-                return;
+                let e = Error::Session(SessionFault::WriteTimeout(self.cfg.drain_timeout));
+                let clone = e.clone_err();
+                self.on_fault(e);
+                return Err(clone);
             }
             let write_budget = self.cfg.write_timeout.min(self.cfg.drain_timeout - spent);
 
             let write = match self.write.as_mut() {
                 Some(w) => w,
                 None => {
-                    self.fail_outbound(Error::Session(SessionFault::Shutdown));
-                    return;
+                    let e = Error::Session(SessionFault::Shutdown);
+                    self.fail_outbound(e.clone_err());
+                    return Err(e);
                 }
             };
 
@@ -60,10 +65,12 @@ impl Actor {
             match result {
                 Ok(Ok(0)) => {
                     // Kernel accepted nothing — treat as WriteZero fault.
-                    self.on_fault(Error::Session(SessionFault::WriteIo(
-                        std::io::Error::other("write zeroed while sending"),
+                    let e = Error::Session(SessionFault::WriteIo(std::io::Error::other(
+                        "write zeroed while sending",
                     )));
-                    return;
+                    let clone = e.clone_err();
+                    self.on_fault(e);
+                    return Err(clone);
                 }
                 Ok(Ok(n)) => {
                     self.out_off += n;
@@ -81,8 +88,10 @@ impl Actor {
                     // Partial write: loop and continue with the remainder.
                 }
                 Ok(Err(e)) => {
-                    self.on_fault(Error::Session(SessionFault::WriteIo(e)));
-                    return;
+                    let e = Error::Session(SessionFault::WriteIo(e));
+                    let clone = e.clone_err();
+                    self.on_fault(e);
+                    return Err(clone);
                 }
                 Err(_) => {
                     // Write deadline fired — the kernel may have taken
@@ -95,10 +104,10 @@ impl Actor {
                     // duplicate FLASH-mutating operations. The counter
                     // lives in `faults.write_timeout` — on_fault counts
                     // it (one counter per fault variant).
-                    self.on_fault(Error::Session(SessionFault::WriteTimeout(
-                        self.cfg.write_timeout,
-                    )));
-                    return;
+                    let e = Error::Session(SessionFault::WriteTimeout(self.cfg.write_timeout));
+                    let clone = e.clone_err();
+                    self.on_fault(e);
+                    return Err(clone);
                 }
             }
         }

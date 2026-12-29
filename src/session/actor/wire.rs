@@ -133,9 +133,10 @@ impl Actor {
                 &payload,
             )?);
         }
-        self.drain_outbound().await;
-        // A failed write faulted the session (the fault is recorded in
-        // the stats); surface the specific error to the caller.
+        self.drain_outbound().await?;
+        // A failed write faulted the session; the drain surfaces the
+        // specific fault (the queued replies got it too, via
+        // `fail_outbound`).
         for rx in writes {
             match rx.await {
                 Ok(Ok(())) => {}
@@ -344,7 +345,9 @@ impl Actor {
         payload: &[u8],
     ) -> Result<(), Error> {
         let rx = self.enqueue_request_frame(packet, device, payload)?;
-        self.drain_outbound().await;
+        // The drain surfaces the specific fault (write timeout, IO
+        // error) — not a generic shutdown.
+        self.drain_outbound().await?;
         rx.await
             .map_err(|_| Error::Session(SessionFault::Shutdown))?
     }
@@ -550,8 +553,8 @@ impl Actor {
     /// inline write). It joins the outbound queue and is flushed
     /// through the bounded drain instead — `write_timeout`-bounded,
     /// partial writes resume, a failure faults the session. Returns
-    /// `Err` when the flush faulted the session and dropped the
-    /// socket; the specific fault is recorded in the fault stats.
+    /// the drain's fault when the flush faulted the session and
+    /// dropped the socket, so the caller sees the real cause.
     async fn route_and_flush(&mut self, header: Header, body: Vec<u8>) -> Result<(), Error> {
         if let Some(ack) = self.handle_frame(header, body) {
             let (tx, _rx) = oneshot::channel();
@@ -559,10 +562,7 @@ impl Actor {
                 bytes: ack,
                 reply: tx,
             });
-            self.drain_outbound().await;
-            if self.write.is_none() {
-                return Err(Error::Session(SessionFault::Shutdown));
-            }
+            self.drain_outbound().await?;
         }
         Ok(())
     }
@@ -588,13 +588,9 @@ impl Actor {
             return Ok(());
         }
         self.handle_write_command(cmd);
-        self.drain_outbound().await;
-        if self.read.is_none() || self.write.is_none() {
-            // The drain faulted (write deadline / IO error) and dropped
-            // the socket; the specific fault is recorded in the fault
-            // stats and already delivered to the queued replies.
-            return Err(Error::Session(SessionFault::Shutdown));
-        }
+        // The drain surfaces the specific fault (write timeout, IO
+        // error) instead of a generic shutdown.
+        self.drain_outbound().await?;
         Ok(())
     }
 
