@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::fingerprint::{DeviceChanges, DeviceFingerprint};
+use crate::fingerprint::{DeviceChanges, DeviceFailure, DeviceFingerprint};
 use crate::protocol::{ControllerList, DeviceId, PacketId};
 use crate::session::errors::{Error, SessionFault};
 use crate::session::snapshot::Freshness;
@@ -18,9 +18,10 @@ impl Actor {
     ///
     /// Returns the per-device failures (device stays uncached; the lazy
     /// fetching on the handle side covers them) instead of swallowing
-    /// them — a *session* fault (timeout/EoF/socket death) is returned
-    /// as [`SessionFault::Shutdown`] so the caller retries the whole
-    /// connect/refresh.
+    /// them. A *session* fault (timeout/EoF/socket death) is returned
+    /// **with its original error** so the caller (and ultimately the
+    /// user) sees the real cause — EOF, a request timeout, whatever it
+    /// was — instead of a generic "session shutdown".
     pub(super) async fn fetch_missing_descriptors(
         &mut self,
     ) -> Result<Vec<(DeviceId, Error)>, Error> {
@@ -36,13 +37,13 @@ impl Actor {
         }
         match self.fetch_controller_data_batch(&missing).await {
             // A *session* fault (timeout/EoF) drops the socket —
-            // surface Shutdown so the caller retries the whole
-            // connect/refresh. Per-device problems (unparseable
-            // reply, rejection) are reported, not fatal: one bad
-            // device must not fail the refresh.
+            // propagate the original error so the caller retries the
+            // whole connect/refresh knowing *why*. Per-device problems
+            // (unparseable reply, rejection) are reported, not fatal:
+            // one bad device must not fail the refresh.
             Err(e) => {
                 if self.read.is_none() || self.write.is_none() {
-                    return Err(Error::Session(SessionFault::Shutdown));
+                    return Err(e);
                 }
                 log::warn!("descriptor batch fetch: {e}");
                 Ok(Vec::new())
@@ -78,7 +79,6 @@ impl Actor {
         self.ids = new_ids;
         if changed {
             self.cache.clear();
-            self.fingerprints.clear();
             self.freshness.clear();
         }
         Ok(())
@@ -100,8 +100,8 @@ impl Actor {
     ///
     /// **Session-level problems still abort**: an ID-refresh failure or
     /// a batch/session fault (timeout, socket death) restores the
-    /// previous state (ids, cache, fingerprints, freshness) and returns
-    /// the error — a half-refreshed ID list would diff wrong.
+    /// previous state (ids, cache, freshness) and returns the error —
+    /// a half-refreshed ID list would diff wrong.
     ///
     /// The diff is built over fingerprint *sets*, not a collapsed
     /// `fp → id` map: colliding fingerprints (identical serials from bad
@@ -110,7 +110,6 @@ impl Actor {
     pub(super) async fn resync_internal(&mut self) -> Result<DeviceChanges, Error> {
         let before_ids = self.ids.clone();
         let before_cache = self.cache.clone();
-        let before_fps = self.fingerprints.clone();
         let before_freshness = self.freshness.clone();
 
         let failed = match self.resync_fetch_all().await {
@@ -118,16 +117,14 @@ impl Actor {
                 log::warn!("resync failed, rolling back to the previous state: {e}");
                 self.ids = before_ids;
                 self.cache = before_cache;
-                self.fingerprints = before_fps;
                 self.freshness = before_freshness;
                 return Err(e);
             }
             Ok(failed) => failed,
         };
 
-        // Fingerprint → ids, built from the caches themselves (the
-        // `fingerprints` index can carry entries for devices that are
-        // gone; the cache is the truth). Sorted for determinism.
+        // Fingerprint → ids, built from the caches themselves (the cache
+        // is the truth). Sorted for determinism.
         let mut before_map: HashMap<DeviceFingerprint, Vec<DeviceId>> = HashMap::new();
         for (id, data) in &before_cache {
             before_map.entry(data.fingerprint()).or_default().push(*id);
@@ -189,7 +186,13 @@ impl Actor {
             removed,
             id_changed,
             unchanged,
-            failed,
+            failed: failed
+                .into_iter()
+                .map(|(device, e)| DeviceFailure {
+                    device,
+                    message: e.to_string(),
+                })
+                .collect(),
         })
     }
 

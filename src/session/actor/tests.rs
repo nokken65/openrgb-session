@@ -1697,11 +1697,13 @@ mod mock {
             .await
             .expect("a per-device failure must not fail the resync");
         assert_eq!(changes.failed.len(), 1, "one bad device: {changes:?}");
-        assert_eq!(changes.failed[0].0, DeviceId(2));
+        assert_eq!(changes.failed[0].device, DeviceId(2));
+        // The failure carries a human-readable cause (the error's
+        // Display), not just a bare device id.
         assert!(
-            matches!(changes.failed[0].1, Error::Protocol(_)),
-            "expected a protocol error, got {:?}",
-            changes.failed[0].1
+            !changes.failed[0].message.is_empty(),
+            "failure has no message: {:?}",
+            changes.failed[0]
         );
 
         // The healthy device took the new descriptor; the broken one

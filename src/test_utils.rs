@@ -835,6 +835,60 @@ mod tests {
     /// first, so a device present in the list but missing from the
     /// cache (a tolerated fetch failure during connect) was reported
     /// as nonexistent.
+    /// A confirmed `UpdateMode` patches the cached `active_mode` even
+    /// when the server never pushes a descriptor update of its own:
+    /// the Ok-Ack is a local echo of a mode switch we requested.
+    #[tokio::test]
+    async fn update_mode_ack_patches_active_mode() {
+        let server = MockServer::start().await.unwrap();
+        let mut data = ControllerData::mock_simple("KB", 2);
+        // Start on a different mode so the patch is observable.
+        data.active_mode = 7;
+        server.state().add_device(DeviceId(1), data).await;
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+        assert_eq!(
+            client
+                .cached_controller(DeviceId(1))
+                .await
+                .unwrap()
+                .active_mode,
+            7
+        );
+
+        let local = ControllerData::mock_simple("KB", 2);
+        client
+            .set_mode(DeviceId(1), 0, &local.modes[0])
+            .await
+            .unwrap();
+        // MockServer answers fire-and-forget writes with silence; the
+        // real server confirms with an OK Ack — inject it.
+        server
+            .emit_ack(DeviceId(1), PacketId::UpdateMode.as_raw(), 0)
+            .await
+            .unwrap();
+
+        let mut patched = false;
+        for _ in 0..400 {
+            if client
+                .cached_controller(DeviceId(1))
+                .await
+                .unwrap()
+                .active_mode
+                == 0
+            {
+                patched = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            patched,
+            "UpdateMode Ok-Ack did not patch the cached active_mode"
+        );
+
+        server.shutdown().await;
+    }
+
     #[tokio::test]
     async fn mode_op_fetches_missing_descriptor() {
         let server = MockServer::start().await.unwrap();

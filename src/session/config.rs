@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use crate::consts::client_flag;
+use crate::protocol::MAX_PACKET_SIZE;
 use crate::session::addr::Addr;
 
 /// Default event broadcast capacity.
@@ -79,6 +80,14 @@ pub struct SessionConfig {
     pub drain_timeout: Duration,
     /// Broadcast capacity for event notifications.
     pub event_capacity: usize,
+    /// Largest incoming frame the client will accept, in bytes. A frame
+    /// whose header claims more fails the session *before* its payload
+    /// buffer is allocated, so a bogus (or hostile) header cannot make
+    /// the client allocate arbitrary memory. Defaults to the protocol's
+    /// wire limit ([`MAX_PACKET_SIZE`](crate::protocol::MAX_PACKET_SIZE));
+    /// lower it to tighten the memory bound, raise it never — values
+    /// above the wire limit are clamped down to it.
+    pub max_frame_size: u32,
     /// Command-channel capacity. The channel is bounded: a
     /// slow or busy actor applies backpressure to senders instead of
     /// accumulating commands without limit. LED frames still coalesce
@@ -154,6 +163,14 @@ impl SessionConfig {
         self
     }
 
+    /// Set the largest accepted incoming frame (see
+    /// [`max_frame_size`](Self::max_frame_size)). Values above the
+    /// protocol's wire limit are effectively treated as that limit.
+    pub fn with_max_frame_size(mut self, max: u32) -> Self {
+        self.max_frame_size = max;
+        self
+    }
+
     /// Set the command-channel capacity.
     pub fn with_command_capacity(mut self, capacity: usize) -> Self {
         self.command_capacity = capacity;
@@ -180,6 +197,7 @@ impl Default for SessionConfig {
             write_timeout: Duration::from_secs(5),
             drain_timeout: Duration::from_secs(30),
             event_capacity: DEFAULT_EVENT_CAPACITY,
+            max_frame_size: MAX_PACKET_SIZE,
             command_capacity: DEFAULT_COMMAND_CAPACITY,
             auto_reconnect: true,
         }

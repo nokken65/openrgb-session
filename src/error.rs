@@ -116,19 +116,6 @@ pub enum ProtocolError {
         actual: usize,
     },
 
-    /// Required controller capability flag isn't set.
-    #[error("feature not supported by this controller: {0}")]
-    FeatureNotSupported(&'static str),
-
-    /// A zone index is out of range for the controller.
-    #[error("zone index {idx} out of range (controller has {count} zones)")]
-    ZoneIndexOutOfRange {
-        /// Requested zone index.
-        idx: usize,
-        /// Number of zones the controller actually has.
-        count: usize,
-    },
-
     /// A request expected a data response, but the server answered with an
     /// OK Ack and no payload — the data never arrived.
     #[error("server acknowledged the request with OK but sent no data")]

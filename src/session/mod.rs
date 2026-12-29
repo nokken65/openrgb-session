@@ -6,7 +6,7 @@
 //!   ┌──────────────┐   mpsc<Command>   ┌─────────────────────────────────┐
 //!   │ Client(Arc)  │ ────────────────► │ Session actor (one task)        │
 //!   │ Clone / &self│ ◄──────────────── │  • OwnedReadHalf/WriteHalf      │
-//!   └──────────────┘   oneshot replies │  • cache / ids / fingerprints   │
+//!   └──────────────┘   oneshot replies │  • cache / ids                  │
 //!          │                           │  • freshness / Outbound writer  │
 //!          │ snapshot (Arc clone)      │  • single writer of state       │
 //!          ▼                           └─────────────────────────────────┘

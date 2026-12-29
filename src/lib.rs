@@ -31,7 +31,7 @@ pub mod fingerprint;
 pub use consts::DeviceType;
 pub use error::ProtocolError;
 pub use events::{signal_reason, AckStatus, Event, SignalUpdatePayload};
-pub use fingerprint::{DeviceChanges, DeviceFingerprint};
+pub use fingerprint::{DeviceChanges, DeviceFailure, DeviceFingerprint};
 pub use protocol::{
     Color, ColorMode, ControllerData, ControllerList, DeviceId, Header, LedData, MatrixMap,
     ModeData, PacketId, PluginIndex, SaveMode, UpdateLeds, UpdateMode, UpdateSingleLed,

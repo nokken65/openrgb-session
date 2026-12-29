@@ -97,9 +97,8 @@ use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::events::Event;
-use crate::fingerprint::DeviceFingerprint;
 use crate::protocol::packets::ControllerData;
-use crate::protocol::{ByteReader, ByteWriter, DeviceId, Header, PacketId};
+use crate::protocol::{ByteReader, ByteWriter, DeviceId, Header, PacketId, MAX_PACKET_SIZE};
 use crate::session::command::Command;
 use crate::session::config::SessionConfig;
 use crate::session::errors::{CloneFault, Error, Op, SessionFault, ValidationError};
@@ -211,12 +210,17 @@ struct Actor {
     ids: Vec<DeviceId>,
     /// Device descriptors — a `BTreeMap` mirroring
     /// [`Snapshot::controllers`](crate::Snapshot) so the published
-    /// snapshot iterates in `DeviceId` order.
+    /// snapshot iterates in `DeviceId` order. The cache *is* the source
+    /// of truth for identity: the resync diff computes fingerprints
+    /// from it on demand, so there is no separate fingerprint index
+    /// that could drift out of sync with it.
     cache: BTreeMap<DeviceId, Arc<ControllerData>>,
-    /// Fingerprint → IDs. Collisions (identical serials from bad firmware)
-    /// keep both entries — dropping one would silently lose a device.
-    fingerprints: HashMap<DeviceFingerprint, Vec<DeviceId>>,
     freshness: HashMap<DeviceId, Freshness>,
+    /// Device → mode index of an `UpdateMode` whose Ok-Ack has not been
+    /// seen yet. On the Ack the cached descriptor's `active_mode` is
+    /// patched (local echo), so the snapshot stops reporting the old
+    /// mode even if the server never pushes a descriptor update.
+    pending_mode: HashMap<DeviceId, i32>,
     server_flags: u32,
     generation: u64,
 
@@ -306,13 +310,16 @@ impl Actor {
         shared: Arc<SessionShared>,
         first_connect: oneshot::Sender<Result<(), Error>>,
     ) -> Self {
+        // Above the wire limit there is nothing legitimate to gain:
+        // clamp instead of silently accepting the larger allocation.
+        let max_frame = cfg.max_frame_size.min(MAX_PACKET_SIZE);
         Self {
             cfg,
             shared,
             first_connect: Some(first_connect),
             read: None,
             write: None,
-            framer: Framer::new(),
+            framer: Framer::new(max_frame),
             out_buf: Vec::new(),
             out_off: 0,
             out_replies: Vec::new(),
@@ -320,8 +327,8 @@ impl Actor {
             control_queue: VecDeque::new(),
             ids: Vec::new(),
             cache: BTreeMap::new(),
-            fingerprints: HashMap::new(),
             freshness: HashMap::new(),
+            pending_mode: HashMap::new(),
             server_flags: 0,
             generation: 0,
             outstanding_data_acks: HashSet::new(),
@@ -627,8 +634,8 @@ impl Actor {
         self.write = Some(write);
 
         // Per-ID state is invalidated: a new session may reassign IDs.
-        // Fingerprints survive so `resync` can diff before/after.
         self.cache.clear();
+        self.pending_mode.clear();
         self.freshness.clear();
         self.reset_outbound();
 
@@ -792,6 +799,15 @@ impl Actor {
                 bytes.extend_from_slice(&header.serialize());
                 bytes.extend_from_slice(&payload);
                 self.control_queue.push_back(PendingFrame { bytes, reply });
+                // Remember the requested mode so the Ok-Ack can patch
+                // the cached `active_mode` (a silent server that never
+                // pushes a descriptor update would otherwise leave the
+                // snapshot reporting the old mode forever).
+                if packet == PacketId::UpdateMode {
+                    if let Some((Target::Mode(idx), _)) = target {
+                        self.pending_mode.insert(device, idx);
+                    }
+                }
                 // Cache-mutating packets (resize/configure/…) change
                 // the server-side structure; mark the descriptor Stale
                 // before the write lands. A stock OpenRGB server then
@@ -801,7 +817,12 @@ impl Actor {
                 // next layout-dependent call re-fetches and
                 // self-heals. Either way a wrong-sized packet is never
                 // sent on the strength of a possibly-wrong cache.
-                if packet.mutates_cache() {
+                //
+                // `SetCustomMode` doesn't change geometry, but it
+                // *replaces the mode list* server-side — the cached
+                // modes (and `active_mode`) no longer describe reality,
+                // so the descriptor earns the same Stale treatment.
+                if packet.mutates_cache() || packet == PacketId::SetCustomMode {
                     self.freshness.insert(device, Freshness::Stale);
                     self.publish_snapshot();
                 }

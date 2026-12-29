@@ -158,8 +158,8 @@ fn print_changes(changes: &DeviceChanges) {
     }
     if !changes.failed.is_empty() {
         println!("  ! failed ({}):", changes.failed.len());
-        for (id, e) in &changes.failed {
-            println!("    {id:?}: {e}");
+        for f in &changes.failed {
+            println!("    {:?}: {}", f.device, f.message);
         }
     }
     if !changes.unchanged.is_empty() {

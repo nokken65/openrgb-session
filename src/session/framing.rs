@@ -44,17 +44,23 @@ pub(crate) struct Framer {
     parsed: Option<Header>,
     payload: Vec<u8>,
     payload_filled: usize,
+    /// Incoming frames bigger than this fault the session *before* the
+    /// payload buffer is allocated — an untrusted header must not be
+    /// able to make the client allocate arbitrary memory.
+    max_frame_size: u32,
 }
 
 impl Framer {
-    /// A fresh (empty) framer.
-    pub(crate) fn new() -> Self {
+    /// A fresh (empty) framer accepting incoming frames up to
+    /// `max_frame_size` bytes.
+    pub(crate) fn new(max_frame_size: u32) -> Self {
         Self {
             header: [0u8; HEADER_SIZE],
             header_filled: 0,
             parsed: None,
             payload: Vec::new(),
             payload_filled: 0,
+            max_frame_size,
         }
     }
 
@@ -96,10 +102,10 @@ impl Framer {
                     })
                 })?;
                 let size = header.packet_size as usize;
-                if size > MAX_PACKET_SIZE as usize {
+                if size > self.max_frame_size as usize {
                     return Err(Error::Session(SessionFault::OversizedFrame {
                         size: header.packet_size,
-                        max: MAX_PACKET_SIZE,
+                        max: self.max_frame_size,
                     }));
                 }
                 self.payload = vec![0u8; size];
@@ -120,18 +126,21 @@ impl Framer {
                 continue;
             }
 
-            let header = self.parsed.expect("payload complete implies header parsed");
+            // A completed payload implies the header-parse branch ran
+            // (the payload buffer only exists after it), so `parsed` is
+            // always Some here — but degrade into a fault rather than
+            // panic if that ever stops holding.
+            let Some(header) = self.parsed.take() else {
+                self.reset();
+                return Err(Error::Session(SessionFault::MalformedHeader {
+                    reason: "frame completed without a parsed header".into(),
+                }));
+            };
             // Take *before* reset — reset clears the buffer.
             let payload = std::mem::take(&mut self.payload);
             self.reset();
             return Ok((header, payload));
         }
-    }
-}
-
-impl Default for Framer {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -143,7 +152,9 @@ impl Default for Framer {
 pub(crate) async fn read_frame<R: AsyncRead + Unpin>(
     read: &mut R,
 ) -> Result<(Header, Vec<u8>), Error> {
-    let mut framer = Framer::new();
+    // Handshake frames obey the wire limit; the session's configured
+    // incoming cap applies from the first steady-state frame on.
+    let mut framer = Framer::new(MAX_PACKET_SIZE);
     framer.next_frame(read).await
 }
 
@@ -195,7 +206,7 @@ mod tests {
     #[tokio::test]
     async fn partial_frame_survives_drop() {
         let (mut a, mut b) = tokio::io::duplex(64);
-        let mut framer = Framer::new();
+        let mut framer = Framer::new(MAX_PACKET_SIZE);
 
         let full = frame_bytes(PacketId::GetSettings, 1, &[0xAA, 0xBB, 0xCC, 0xDD]);
         // Header + half the payload; the rest arrives only after the
@@ -220,7 +231,7 @@ mod tests {
     #[tokio::test]
     async fn two_frames_in_one_read() {
         let (mut a, mut b) = tokio::io::duplex(256);
-        let mut framer = Framer::new();
+        let mut framer = Framer::new(MAX_PACKET_SIZE);
 
         let f1 = frame_bytes(PacketId::RequestControllerCount, 0, &[1, 2, 3]);
         let f2 = frame_bytes(PacketId::Ack, 2, &[]);
@@ -239,7 +250,7 @@ mod tests {
     #[tokio::test]
     async fn eof_mid_frame() {
         let (mut a, mut b) = tokio::io::duplex(64);
-        let mut framer = Framer::new();
+        let mut framer = Framer::new(MAX_PACKET_SIZE);
         b.write_all(&[0x4F, 0x52]).await.unwrap(); // "OR" then close
         drop(b);
         let e = framer.next_frame(&mut a).await.unwrap_err();

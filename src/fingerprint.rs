@@ -169,7 +169,7 @@ fn escape_fp(s: &str) -> String {
 /// Result of [`crate::session::Client::resync`]: what changed
 /// between the old and new device list, keyed by fingerprint.
 #[non_exhaustive]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DeviceChanges {
     /// Fingerprints of devices that appeared since the last resync.
@@ -211,8 +211,23 @@ pub struct DeviceChanges {
     /// refresh failure, timeout, socket death) aborts the resync
     /// instead and lands in the `Err` of
     /// [`resync`](crate::session::Client::resync).
-    #[cfg_attr(feature = "serde", serde(skip))]
-    pub failed: Vec<(DeviceId, crate::session::Error)>,
+    pub failed: Vec<DeviceFailure>,
+}
+
+/// One device that failed its descriptor fetch during a resync —
+/// the device half of [`DeviceChanges::failed`].
+///
+/// The error is carried as a plain display string: the internal error
+/// taxonomy is rich and still evolving, and a resync report needs "what
+/// went wrong" for logs/UI, not programmatic branching on it.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DeviceFailure {
+    /// The device the fetch failed for.
+    pub device: DeviceId,
+    /// Human-readable cause (the error's `Display`).
+    pub message: String,
 }
 
 impl DeviceChanges {
@@ -350,10 +365,10 @@ mod tests {
         assert!(!c.is_empty());
 
         let c = DeviceChanges {
-            failed: vec![(
-                crate::protocol::DeviceId(7),
-                crate::session::Error::Session(crate::session::SessionFault::Eof),
-            )],
+            failed: vec![DeviceFailure {
+                device: crate::protocol::DeviceId(7),
+                message: "eof".into(),
+            }],
             ..Default::default()
         };
         assert!(

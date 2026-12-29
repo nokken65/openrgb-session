@@ -14,20 +14,8 @@ use crate::session::snapshot::{Freshness, Snapshot};
 use super::Actor;
 
 impl Actor {
-    /// Cache one controller descriptor, keeping the fingerprint index in sync.
+    /// Cache one controller descriptor.
     pub(super) fn cache_controller_data(&mut self, device: DeviceId, data: Arc<ControllerData>) {
-        let fp = data.fingerprint();
-        if let Some(old_ids) = self.fingerprints.get(&fp) {
-            for old in old_ids.clone() {
-                if old != device && !self.ids.contains(&old) {
-                    self.cache.remove(&old);
-                }
-            }
-        }
-        let entry = self.fingerprints.entry(fp).or_default();
-        if !entry.contains(&device) {
-            entry.push(device);
-        }
         self.cache.insert(device, data);
         self.freshness.insert(device, Freshness::Confirmed);
     }
@@ -90,6 +78,26 @@ impl Actor {
                         false
                     }
                 }
+            }
+            Event::Ack {
+                device_id,
+                acked_packet_id,
+                status,
+            } if *status == AckStatus::Ok
+                && PacketId::from_raw(*acked_packet_id) == Some(PacketId::UpdateMode) =>
+            {
+                // Local echo of a mode switch *we* requested: patch the
+                // cached `active_mode` so the snapshot doesn't keep
+                // reporting the old mode when the server never pushes a
+                // descriptor update of its own.
+                let Some(mode_idx) = self.pending_mode.remove(device_id) else {
+                    return false; // not ours (or already patched) — nothing to do
+                };
+                let Some(entry) = self.cache.get_mut(device_id) else {
+                    return false; // descriptor not cached — nothing to patch
+                };
+                Arc::make_mut(entry).active_mode = mode_idx;
+                true
             }
             Event::Ack {
                 device_id,
