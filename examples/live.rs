@@ -47,7 +47,9 @@ async fn main() -> Result<(), Error> {
         );
         println!("  zones:       {}", data.zones.len());
         println!("  leds:        {}", data.leds.len());
-        println!("  colors:      {}", data.colors.len());
+        if let Some(colors) = client.snapshot().await.colors(id) {
+            println!("  colors:      {}", colors.len());
+        }
         controllers.push((id, data.leds.len()));
     }
 

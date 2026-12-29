@@ -181,7 +181,6 @@ fn controller_data_roundtrip() {
             display_name: "".into(),
         }],
         leds: vec![LedData { name: "L1".into() }, LedData { name: "L2".into() }],
-        colors: vec![Color::RED, Color::GREEN],
         led_display_names: vec![],
         flags: 0,
         display_name: "My Keyboard".into(),

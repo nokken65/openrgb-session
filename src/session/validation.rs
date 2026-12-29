@@ -271,7 +271,7 @@ fn get_zone(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{Color, ColorMode, LedData, ModeData, ZoneData, ZoneType};
+    use crate::protocol::{ColorMode, LedData, ModeData, ZoneData, ZoneType};
 
     /// 10 LEDs, 1 mode ("Static"), 1 linear zone spanning all 10 LEDs.
     fn mock_controller() -> ControllerData {
@@ -317,7 +317,6 @@ mod tests {
                     name: format!("LED {i}"),
                 })
                 .collect(),
-            colors: vec![Color::new(0, 0, 0); 10],
             led_display_names: vec![],
             flags: 0,
             display_name: String::new(),

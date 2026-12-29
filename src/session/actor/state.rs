@@ -8,15 +8,26 @@ use std::sync::Arc;
 
 use crate::events::{AckStatus, Event};
 use crate::protocol::packets::ControllerData;
-use crate::protocol::{ByteReader, DeviceId, PacketId};
+use crate::protocol::{ByteReader, Color, DeviceId, PacketId};
 use crate::session::snapshot::{Freshness, Snapshot};
 
 use super::Actor;
 
 impl Actor {
-    /// Cache one controller descriptor.
-    pub(super) fn cache_controller_data(&mut self, device: DeviceId, data: Arc<ControllerData>) {
+    /// Cache one controller descriptor together with its LED colors.
+    ///
+    /// The two maps are updated as one unit: an entry exists in
+    /// `colors` exactly when a descriptor is cached, so every call
+    /// that inserts a descriptor must supply the colors that came off
+    /// the wire with it.
+    pub(super) fn cache_controller_data(
+        &mut self,
+        device: DeviceId,
+        data: Arc<ControllerData>,
+        colors: Vec<Color>,
+    ) {
         self.cache.insert(device, data);
+        self.colors.insert(device, Arc::from(colors));
         self.freshness.insert(device, Freshness::Confirmed);
     }
 
@@ -34,19 +45,20 @@ impl Actor {
             } if *reason == crate::events::signal_reason::UPDATELEDS => {
                 // The server pushes the new LED colors — both for our
                 // own writes and for other clients'. Apply them to the
-                // cached descriptor (the old code returned here and left
-                // `colors` frozen forever) and confirm a pending LED
+                // color map and confirm a pending LED
                 // write. Geometry is *not* blessed: a Stale descriptor
-                // (e.g. after a resize) stays Stale — the payload carries
-                // colors only.
+                // (e.g. after a resize) stays Stale — the payload
+                // carries colors only. The descriptor itself is never
+                // touched, so this hot path is one map insert instead
+                // of a deep copy of the whole descriptor.
                 let Some(colors) = event.signal_update_colors() else {
                     log::warn!("unparseable UPDATELEDS payload for {device_id:?}");
                     return false;
                 };
-                let Some(entry) = self.cache.get_mut(device_id) else {
+                if !self.cache.contains_key(device_id) {
                     return false; // device not cached — nothing to apply to
-                };
-                Arc::make_mut(entry).colors = colors;
+                }
+                self.colors.insert(*device_id, Arc::from(colors));
                 if self.freshness.get(device_id) == Some(&Freshness::PendingWrite) {
                     self.freshness.insert(*device_id, Freshness::Confirmed);
                 }
@@ -63,14 +75,14 @@ impl Actor {
                 }
                 let mut r = ByteReader::new(payload);
                 match ControllerData::parse_body(&mut r) {
-                    Ok(data) => {
+                    Ok((data, colors)) => {
                         if r.remaining() > 0 {
                             log::warn!(
                                 "SignalUpdate payload for {device_id:?} has {} trailing bytes",
                                 r.remaining()
                             );
                         }
-                        self.cache_controller_data(*device_id, Arc::new(data));
+                        self.cache_controller_data(*device_id, Arc::new(data), colors);
                         true
                     }
                     Err(e) => {
@@ -109,6 +121,7 @@ impl Actor {
                         "server rejected cache-mutating packet {acked_packet_id:#x} for {device_id:?}: {status:?}; dropping optimistic cache entry"
                     );
                     self.cache.remove(device_id);
+                    self.colors.remove(device_id);
                     self.freshness.insert(*device_id, Freshness::Stale);
                     return true;
                 }
@@ -141,6 +154,7 @@ impl Actor {
         let snap = Snapshot {
             ids: self.ids.clone().into_boxed_slice().into(),
             controllers: self.cache.clone(),
+            colors: self.colors.clone(),
             freshness: self.freshness.clone(),
             server_flags: self.server_flags,
             generation: self.generation,

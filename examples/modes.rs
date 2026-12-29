@@ -82,9 +82,11 @@ async fn main() -> Result<(), Error> {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
 
-        if !data.leds.is_empty() && data.colors.len() == data.leds.len() {
-            println!("  set_leds(original colors)...");
-            client.set_leds(*id, &data.colors).await?;
+        if let Some(orig) = snap.colors(*id) {
+            if !data.leds.is_empty() && orig.len() == data.leds.len() {
+                println!("  set_leds(original colors)...");
+                client.set_leds(*id, &orig).await?;
+            }
         }
 
         if let Some((idx, mode)) = per_led {

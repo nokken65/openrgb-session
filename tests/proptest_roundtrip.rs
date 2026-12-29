@@ -174,7 +174,7 @@ fn arb_led() -> impl Strategy<Value = LedData> {
     arb_short_string().prop_map(|name| LedData { name })
 }
 
-fn arb_controller() -> impl Strategy<Value = ControllerData> {
+fn arb_controller() -> impl Strategy<Value = (ControllerData, Vec<Color>)> {
     (
         (
             -1i32..30,
@@ -204,23 +204,27 @@ fn arb_controller() -> impl Strategy<Value = ControllerData> {
                 (device_type, name, vendor, description, version),
                 (serial, location, active_mode, modes, zones, leds),
                 (colors, led_display_names, flags, display_name, configuration),
-            )| ControllerData {
-                device_type,
-                name,
-                vendor,
-                description,
-                version,
-                serial,
-                location,
-                active_mode,
-                modes,
-                zones,
-                leds,
-                colors,
-                led_display_names,
-                flags,
-                display_name,
-                configuration,
+            )| {
+                (
+                    ControllerData {
+                        device_type,
+                        name,
+                        vendor,
+                        description,
+                        version,
+                        serial,
+                        location,
+                        active_mode,
+                        modes,
+                        zones,
+                        leds,
+                        led_display_names,
+                        flags,
+                        display_name,
+                        configuration,
+                    },
+                    colors,
+                )
             },
         )
 }
@@ -229,15 +233,16 @@ fn arb_controller() -> impl Strategy<Value = ControllerData> {
 
 proptest! {
     #[test]
-    fn controller_data_roundtrip(data in arb_controller()) {
+    fn controller_data_roundtrip((data, colors) in arb_controller()) {
         let mut w = ByteWriter::new();
-        data.serialize(&mut w).unwrap();
+        data.serialize(&colors, &mut w).unwrap();
         let bytes = w.into_bytes();
 
         let mut r = ByteReader::new(&bytes);
-        let parsed = ControllerData::parse(&mut r).unwrap();
+        let (parsed, parsed_colors) = ControllerData::parse(&mut r).unwrap();
         prop_assert!(r.is_empty(), "trailing bytes after parse");
         prop_assert_eq!(data, parsed);
+        prop_assert_eq!(colors, parsed_colors);
     }
 
     #[test]

@@ -320,10 +320,10 @@ impl Client {
     /// an actor stuck in a long inline request will not reach the Close
     /// command until that request finishes, and shutdown must not hang
     /// forever because of it. A returned `Ok` means the session is gone —
-    /// no lying, no leaked task. On expiry this returns
-    /// [`Error::Session(SessionFault::Shutdown)`] — the actor may still
-    /// be winding down; it exits on its own once the channel closes or
-    /// the stuck request resolves.
+    /// no lying, no leaked task. On expiry this returns an
+    /// [`Error::Session`] wrapping [`SessionFault::Shutdown`] — the actor
+    /// may still be winding down; it exits on its own once the channel
+    /// closes or the stuck request resolves.
     pub async fn close(self) -> Result<(), Error> {
         let deadline = tokio::time::Instant::now() + self.cfg.close_timeout;
         let (tx, rx) = oneshot::channel();

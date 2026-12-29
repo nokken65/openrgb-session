@@ -89,9 +89,11 @@ async fn main() -> Result<(), Error> {
             println!("set_leds after reconnect OK ({} LEDs)", data.leds.len());
 
             // Restore original colors.
-            if data.colors.len() == data.leds.len() {
-                client.set_leds(id, &data.colors).await?;
-                println!("restored original colors");
+            if let Some(orig) = snap.colors(id) {
+                if orig.len() == data.leds.len() {
+                    client.set_leds(id, &orig).await?;
+                    println!("restored original colors");
+                }
             }
         } else {
             println!("controller {id:?} has no LEDs — set_leds skipped");

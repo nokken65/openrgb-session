@@ -613,7 +613,11 @@ mod mock {
     async fn cache_mutating_write_marks_stale_and_gates_next_write() {
         let mut actor = test_actor();
         actor.ids = vec![DeviceId(1)];
-        actor.cache_controller_data(DeviceId(1), Arc::new(ControllerData::mock_simple("KB", 2)));
+        actor.cache_controller_data(
+            DeviceId(1),
+            Arc::new(ControllerData::mock_simple("KB", 2)),
+            vec![],
+        );
         assert_eq!(actor.freshness[&DeviceId(1)], Freshness::Confirmed);
 
         // SetHidden changes server-side state; the cached entry is
@@ -653,7 +657,11 @@ mod mock {
         // Re-fetch the descriptor (Confirmed) → the write goes
         // through and is marked PendingWrite until the UPDATELEDS
         // echo arrives.
-        actor.cache_controller_data(DeviceId(1), Arc::new(ControllerData::mock_simple("KB", 2)));
+        actor.cache_controller_data(
+            DeviceId(1),
+            Arc::new(ControllerData::mock_simple("KB", 2)),
+            vec![],
+        );
         let (tx, mut rx) = oneshot::channel();
         actor
             .handle_command(Command::SetLeds {
@@ -675,8 +683,8 @@ mod mock {
     }
 
     /// Regression: an UPDATELEDS SignalUpdate applies the new colors
-    /// to the cached descriptor and confirms a pending LED write — the
-    /// old code returned here early and left `colors` frozen forever.
+    /// to the color map and confirms a pending LED write, without
+    /// touching the (immutable) descriptor.
     #[test]
     fn updateleds_signal_update_applies_colors_and_confirms() {
         let mut actor = test_actor();
@@ -700,10 +708,9 @@ mod mock {
         };
         actor.apply_event(&event);
 
-        let cached = Arc::clone(&actor.cache[&DeviceId(1)]);
         assert_eq!(
-            cached.colors,
-            vec![
+            &*actor.colors[&DeviceId(1)],
+            &[
                 crate::protocol::Color::new(1, 2, 3),
                 crate::protocol::Color::new(4, 5, 6),
             ]
@@ -736,7 +743,7 @@ mod mock {
         };
         actor.apply_event(&event);
 
-        assert_eq!(actor.cache[&DeviceId(1)].colors.len(), 1);
+        assert_eq!(actor.colors[&DeviceId(1)].len(), 1);
         assert_eq!(actor.freshness[&DeviceId(1)], Freshness::Stale);
     }
 
@@ -847,7 +854,11 @@ mod mock {
     async fn coalesced_led_write_resolves_evicted_caller() {
         let mut actor = test_actor();
         actor.ids = vec![DeviceId(1)];
-        actor.cache_controller_data(DeviceId(1), Arc::new(ControllerData::mock_simple("KB", 2)));
+        actor.cache_controller_data(
+            DeviceId(1),
+            Arc::new(ControllerData::mock_simple("KB", 2)),
+            vec![],
+        );
 
         // UpdateLeds payload: u32 data_size, u16 count, two colors.
         let payload: Vec<u8> = vec![
@@ -1086,7 +1097,7 @@ mod mock {
             // Answer with a minimal descriptor.
             let data = ControllerData::mock_simple("Bench", 0);
             let mut w = ByteWriter::new();
-            data.serialize(&mut w).unwrap();
+            data.serialize(&[], &mut w).unwrap();
             let payload = w.into_bytes();
             let h = Header::new(
                 PacketId::RequestControllerData,
@@ -1333,7 +1344,7 @@ mod mock {
             async fn reply_descriptor(stream: &mut tokio::net::TcpStream, dev: DeviceId) {
                 let data = ControllerData::mock_simple(&format!("Dev{}", dev.raw()), 0);
                 let mut w = ByteWriter::new();
-                data.serialize(&mut w).unwrap();
+                data.serialize(&[], &mut w).unwrap();
                 let payload = w.into_bytes();
                 let h = Header::new(PacketId::RequestControllerData, dev, payload.len() as u32);
                 stream.write_all(&h.serialize()).await.unwrap();
@@ -1530,7 +1541,7 @@ mod mock {
                         for dev in batch.drain(..) {
                             let data = ControllerData::mock_simple(&format!("Dev{}", dev.raw()), 0);
                             let mut w = ByteWriter::new();
-                            data.serialize(&mut w).unwrap();
+                            data.serialize(&[], &mut w).unwrap();
                             let payload = w.into_bytes();
                             let h = Header::new(
                                 PacketId::RequestControllerData,
@@ -1658,7 +1669,7 @@ mod mock {
                                 // Lies about its size: unparseable.
                                 w.write_u32(0xFFFF_FFFF);
                             } else {
-                                data.serialize(&mut w).unwrap();
+                                data.serialize(&[], &mut w).unwrap();
                             }
                             let payload = w.into_bytes();
                             let h = Header::new(

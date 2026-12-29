@@ -63,7 +63,11 @@ async fn connect() -> Client {
 /// descriptor — `refresh_device_ids` reports per-device failures
 /// instead of erroring, so the assert below is what turns a partial
 /// backfill into a loud test failure.
-async fn synced_devices(client: &Client) -> Vec<(DeviceId, Arc<ControllerData>)> {
+///
+/// The colors come from the same snapshot as the descriptors: they
+/// are live state kept in a separate map, and the tests need the
+/// *pre-test* colors to restore afterwards.
+async fn synced_devices(client: &Client) -> Vec<(DeviceId, Arc<ControllerData>, Arc<[Color]>)> {
     let report = client
         .refresh_device_ids()
         .await
@@ -74,19 +78,22 @@ async fn synced_devices(client: &Client) -> Vec<(DeviceId, Arc<ControllerData>)>
         report.failed
     );
     let snap = client.snapshot().await;
-    let devices: Vec<(DeviceId, Arc<ControllerData>)> = snap
+    let devices: Vec<(DeviceId, Arc<ControllerData>, Arc<[Color]>)> = snap
         .ids
         .iter()
-        .filter_map(|id| snap.controller(*id).map(|d| (*id, d)))
+        .filter_map(|id| {
+            snap.controller(*id)
+                .map(|d| (*id, d, snap.colors(*id).unwrap_or_default()))
+        })
         .collect();
     devices
 }
 
 /// Restore a controller to its pre-test colors and active mode (best-effort).
-async fn restore(client: &Client, id: DeviceId, data: &ControllerData) {
+async fn restore(client: &Client, id: DeviceId, data: &ControllerData, colors: &[Color]) {
     // Colors: only if we know the exact array length.
-    if data.colors.len() == data.leds.len() && !data.leds.is_empty() {
-        let _ = client.set_leds(id, &data.colors).await;
+    if colors.len() == data.leds.len() && !data.leds.is_empty() {
+        let _ = client.set_leds(id, colors).await;
     }
     // Active mode: only if index is valid.
     if data.active_mode >= 0 && (data.active_mode as usize) < data.modes.len() {
@@ -168,10 +175,10 @@ enum Readback {
     NoEcho,
 }
 
-/// Polls the cached descriptor until its colors match `expected` or
-/// `timeout` elapses. The server echoes LED writes via
-/// SignalUpdate(UPDATELEDS), which the actor applies to the cache — so
-/// this verifies the echo path end-to-end without extra wire traffic.
+/// Polls the cached colors until they match `expected` or `timeout`
+/// elapses. The server echoes LED writes via SignalUpdate(UPDATELEDS),
+/// which the actor applies to the color map — so this verifies the
+/// echo path end-to-end without extra wire traffic.
 async fn readback(
     client: &Client,
     id: DeviceId,
@@ -179,17 +186,19 @@ async fn readback(
     timeout: Duration,
 ) -> Readback {
     let before = client
-        .cached_controller(id)
+        .snapshot()
         .await
-        .map(|c| c.colors.clone())
+        .colors(id)
+        .map(|c| c.to_vec())
         .unwrap_or_default();
     let deadline = tokio::time::Instant::now() + timeout;
     let mut saw_change = false;
     loop {
         let colors = client
-            .cached_controller(id)
+            .snapshot()
             .await
-            .map(|c| c.colors.clone())
+            .colors(id)
+            .map(|c| c.to_vec())
             .unwrap_or_default();
         if colors == expected {
             return Readback::Matched;
@@ -258,7 +267,7 @@ async fn live_sync_controllers_and_find() {
         "cache size does not match device_ids()"
     );
 
-    if let Some((id, data)) = devices.first() {
+    if let Some((id, data, _colors)) = devices.first() {
         assert!(!data.name.is_empty(), "controller has empty name");
 
         let found = client.find_by_name(&data.name).await.unwrap();
@@ -297,7 +306,7 @@ async fn live_set_leds_and_restore() {
     let client = connect().await;
     let devices = synced_devices(&client).await;
 
-    let Some((id, data)) = devices.into_iter().find(|(_, d)| !d.leds.is_empty()) else {
+    let Some((id, data, colors)) = devices.into_iter().find(|(_, d, _)| !d.leds.is_empty()) else {
         println!("live: no controller with LEDs — skipped");
         return;
     };
@@ -323,7 +332,7 @@ async fn live_set_leds_and_restore() {
         Readback::NoEcho => println!("live: no LED echo within 2s — device may not echo colors"),
     }
 
-    restore(&client, id, &data).await;
+    restore(&client, id, &data, &colors).await;
     println!(
         "live: set_leds on {id:?} ({} LEDs) + restore OK",
         data.leds.len()
@@ -338,9 +347,9 @@ async fn live_set_zone_leds_and_single_led() {
     let devices = synced_devices(&client).await;
 
     // Zone update
-    if let Some((id, data)) = devices
+    if let Some((id, data, orig_colors)) = devices
         .iter()
-        .find(|(_, d)| d.zones.iter().any(|z| z.leds_count > 0))
+        .find(|(_, d, _)| d.zones.iter().any(|z| z.leds_count > 0))
     {
         let zone_idx = data.zones.iter().position(|z| z.leds_count > 0).unwrap() as i32;
         let count = data.zones[zone_idx as usize].leds_count as usize;
@@ -349,18 +358,18 @@ async fn live_set_zone_leds_and_single_led() {
         client.set_custom_mode(*id).await.unwrap();
         client.set_zone_leds(*id, zone_idx, &colors).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
-        restore(&client, *id, data).await;
+        restore(&client, *id, data, orig_colors).await;
         println!("live: set_zone_leds on {id:?} zone {zone_idx} ({count} LEDs) OK");
     } else {
         println!("live: no controller with non-empty zone — set_zone_leds skipped");
     }
 
     // Single LED update
-    if let Some((id, data)) = devices.into_iter().find(|(_, d)| !d.leds.is_empty()) {
+    if let Some((id, data, colors)) = devices.into_iter().find(|(_, d, _)| !d.leds.is_empty()) {
         client.set_custom_mode(id).await.unwrap();
         client.set_led(id, 0, Color::CYAN).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
-        restore(&client, id, &data).await;
+        restore(&client, id, &data, &colors).await;
         println!("live: set_led(0) on {id:?} OK");
     }
 }
@@ -372,7 +381,7 @@ async fn live_mode_roundtrip() {
     let client = connect().await;
     let devices = synced_devices(&client).await;
 
-    let Some((id, data)) = devices.into_iter().find(|(_, d)| d.modes.len() >= 2) else {
+    let Some((id, data, _colors)) = devices.into_iter().find(|(_, d, _)| d.modes.len() >= 2) else {
         println!("live: no controller with 2+ modes — skipped");
         return;
     };
@@ -718,7 +727,7 @@ async fn live_visual_colors() {
     ];
 
     let mut any = false;
-    for (id, data) in &devices {
+    for (id, data, colors) in &devices {
         if data.leds.is_empty() {
             continue;
         }
@@ -738,7 +747,7 @@ async fn live_visual_colors() {
             println!("  {name} for 3s — every LED should be solid {name}");
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
-        restore(&client, *id, data).await;
+        restore(&client, *id, data, colors).await;
         restore_zone_modes(&client, *id, data, &zone_snapshot).await;
     }
     if !any {
@@ -757,7 +766,7 @@ async fn live_visual_gradient() {
     let client = connect().await;
     let devices = synced_devices(&client).await;
 
-    for (id, data) in &devices {
+    for (id, data, colors) in &devices {
         let n = data.leds.len();
         if n < 8 {
             println!(
@@ -785,7 +794,7 @@ async fn live_visual_gradient() {
         println!("  pass 2/2 (10s): mirrored — colors must run to the opposite end.");
         tokio::time::sleep(Duration::from_secs(10)).await;
 
-        restore(&client, *id, data).await;
+        restore(&client, *id, data, colors).await;
         restore_zone_modes(&client, *id, data, &zone_snapshot).await;
     }
     println!("live_visual_gradient: done — did the gradient direction flip between passes?");
@@ -810,7 +819,7 @@ async fn live_visual_zones() {
     ];
 
     let mut any = false;
-    for (id, data) in &devices {
+    for (id, data, colors) in &devices {
         let zones: Vec<(usize, u32, &str)> = data
             .zones
             .iter()
@@ -835,7 +844,7 @@ async fn live_visual_zones() {
         }
         println!("  holding 10s — each zone one solid color, no bleed into neighbors");
         tokio::time::sleep(Duration::from_secs(10)).await;
-        restore(&client, *id, data).await;
+        restore(&client, *id, data, colors).await;
         restore_zone_modes(&client, *id, data, &zone_snapshot).await;
     }
     if !any {
@@ -852,7 +861,7 @@ async fn live_visual_modes() {
     let client = connect().await;
     let devices = synced_devices(&client).await;
 
-    for (id, data) in &devices {
+    for (id, data, colors) in &devices {
         if data.modes.len() < 2 {
             continue;
         }
@@ -867,7 +876,7 @@ async fn live_visual_modes() {
             println!("  mode[{i}] {:?} — watch for 6s", mode.name);
             tokio::time::sleep(Duration::from_secs(6)).await;
         }
-        restore(&client, *id, data).await;
+        restore(&client, *id, data, colors).await;
         restore_zone_modes(&client, *id, data, &zone_snapshot).await;
     }
     println!("live_visual_modes: done — did every mode actually run on the hardware?");
@@ -880,7 +889,7 @@ async fn live_visual_fps_stress() {
     let client = connect().await;
     let devices = synced_devices(&client).await;
 
-    let Some((id, data)) = devices.iter().max_by_key(|(_, d)| d.leds.len()) else {
+    let Some((id, data, colors)) = devices.iter().max_by_key(|(_, d, _)| d.leds.len()) else {
         println!("live: no devices — skipped");
         return;
     };
@@ -939,7 +948,7 @@ async fn live_visual_fps_stress() {
         }
     }
 
-    restore(&client, *id, data).await;
+    restore(&client, *id, data, colors).await;
     restore_zone_modes(&client, *id, data, &zone_snapshot).await;
     println!("live_visual_fps_stress: done — was the sweep smooth?");
 }

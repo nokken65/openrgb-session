@@ -98,7 +98,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::events::Event;
 use crate::protocol::packets::ControllerData;
-use crate::protocol::{ByteReader, ByteWriter, DeviceId, Header, PacketId, MAX_PACKET_SIZE};
+use crate::protocol::{ByteReader, ByteWriter, Color, DeviceId, Header, PacketId, MAX_PACKET_SIZE};
 use crate::session::command::Command;
 use crate::session::config::SessionConfig;
 use crate::session::errors::{CloneFault, Error, Op, SessionFault, ValidationError};
@@ -208,7 +208,17 @@ struct Actor {
     /// of truth for identity: the resync diff computes fingerprints
     /// from it on demand, so there is no separate fingerprint index
     /// that could drift out of sync with it.
+    ///
+    /// Descriptors are immutable here: live LED colors live in
+    /// [`colors`](Self::colors) so an UPDATELEDS echo swaps one `Arc`
+    /// instead of deep-copying a whole descriptor per frame.
     cache: BTreeMap<DeviceId, Arc<ControllerData>>,
+    /// Current LED colors per device — mirrors
+    /// [`Snapshot::colors`](crate::Snapshot). Updated on every
+    /// descriptor fetch and every UPDATELEDS echo; kept in lockstep
+    /// with `cache` (an entry exists exactly when a descriptor is
+    /// cached).
+    colors: BTreeMap<DeviceId, Arc<[Color]>>,
     freshness: HashMap<DeviceId, Freshness>,
     /// Device → mode index of an `UpdateMode` whose Ok-Ack has not been
     /// seen yet. On the Ack the cached descriptor's `active_mode` is
@@ -323,6 +333,7 @@ impl Actor {
             control_queue: VecDeque::new(),
             ids: Vec::new(),
             cache: BTreeMap::new(),
+            colors: BTreeMap::new(),
             freshness: HashMap::new(),
             pending_mode: HashMap::new(),
             server_flags: 0,
@@ -631,6 +642,7 @@ impl Actor {
 
         // Per-ID state is invalidated: a new session may reassign IDs.
         self.cache.clear();
+        self.colors.clear();
         self.pending_mode.clear();
         self.freshness.clear();
         self.reset_outbound();
@@ -881,6 +893,7 @@ impl Actor {
                 // untouched.
                 self.on_fault(Error::Session(SessionFault::Reconnecting));
                 self.cache.clear();
+                self.colors.clear();
                 self.freshness.clear();
                 self.ids.clear();
                 let r = self.connect_and_sync().await;

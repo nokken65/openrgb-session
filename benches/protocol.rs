@@ -59,7 +59,6 @@ fn sample_controller(led_count: usize) -> ControllerData {
                 name: format!("LED {i}"),
             })
             .collect(),
-        colors: vec![Color::new(10, 20, 30); led_count],
         led_display_names: vec![],
         flags: 0,
         display_name: String::new(),
@@ -69,8 +68,9 @@ fn sample_controller(led_count: usize) -> ControllerData {
 
 fn bench_parse_controller_data(c: &mut Criterion) {
     let data = sample_controller(300);
+    let colors = vec![Color::new(10, 20, 30); 300];
     let mut w = ByteWriter::new();
-    data.serialize(&mut w).unwrap();
+    data.serialize(&colors, &mut w).unwrap();
     let bytes = w.into_bytes();
 
     c.bench_function("parse/controller_data_300leds", |b| {

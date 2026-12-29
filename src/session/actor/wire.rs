@@ -35,12 +35,12 @@ impl Actor {
             .request_on_wire(PacketId::RequestControllerData, device, &payload)
             .await?;
         let mut r = ByteReader::new(&reply);
-        let data = ControllerData::parse(&mut r)?;
+        let (data, colors) = ControllerData::parse(&mut r)?;
         if !r.is_empty() {
             log::warn!("{} trailing bytes in ControllerData", r.remaining());
         }
         let arc = Arc::new(data);
-        self.cache_controller_data(device, Arc::clone(&arc));
+        self.cache_controller_data(device, Arc::clone(&arc), colors);
         self.publish_snapshot();
         Ok(arc)
     }
@@ -193,14 +193,18 @@ impl Actor {
                             .insert((PacketId::RequestControllerData.as_raw(), header.device_id));
                         let mut r = ByteReader::new(&body);
                         match ControllerData::parse(&mut r) {
-                            Ok(data) => {
+                            Ok((data, colors)) => {
                                 if !r.is_empty() {
                                     log::warn!(
                                         "{} trailing bytes in ControllerData",
                                         r.remaining()
                                     );
                                 }
-                                self.cache_controller_data(header.device_id, Arc::new(data));
+                                self.cache_controller_data(
+                                    header.device_id,
+                                    Arc::new(data),
+                                    colors,
+                                );
                             }
                             Err(e) => {
                                 log::warn!(

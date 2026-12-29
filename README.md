@@ -67,7 +67,7 @@ async fn main() -> Result<(), Error> {
 | **Plugins** | `plugin_list`, `plugin_specific` |
 | **Log manager** | `get_log_level`, `set_log_level`, `get_log_buffer`, `clear_log_buffer` |
 | **Device info** | `i2c_bus_info`, `hid_device_info`, `usb_device_info`, `serial_ports`, `usb_serial_ports`, `rescan_devices` |
-| **Events** | `subscribe`, `event_stream`, `Event::signal_update_colors`, `Event::signal_update_data` |
+| **Events** | `subscribe`, `event_stream`, `Event::signal_update_colors`, `Event::signal_update_payload` |
 | **Stats** | `stats()` → `StatsSnapshot` (counters for bytes, faults, reconnects, etc.) |
 | **Color utils** | `Color::from_hsv`, `lerp`, `gradient`, `scale`, `to_hex`, `from_hex`, `to_u32`, `from_u32`, named constants |
 | **Constants** | `device_type`, `mode_flag`, `controller_flag`, `zone_flag`, `segment_flag`, `client_flag`, `server_flag`, `signal_reason` |

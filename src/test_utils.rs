@@ -490,8 +490,13 @@ async fn handle_packet(
                 .find(|(id, _)| *id == header.device_id)?
                 .1
                 .clone();
+            // Colors are live state, not part of the descriptor: the
+            // mock reports all-black, the same colors `mock_simple`
+            // used to embed. Tests that care push colors through
+            // `emit_signal_update_colors` instead.
+            let colors = vec![Color::new(0, 0, 0); data.leds.len()];
             let mut w = ByteWriter::new();
-            data.serialize(&mut w).ok()?;
+            data.serialize(&colors, &mut w).ok()?;
             Some((
                 PacketId::RequestControllerData,
                 header.device_id,
@@ -514,7 +519,10 @@ impl ControllerData {
     ///   `v1:type:<name>|Mock|5`
     /// - one `Static` mode (per-LED, brightness 100/0..100)
     /// - one linear zone (if `led_count > 0`) with `led_count` LEDs
-    /// - `colors` initialized to black
+    ///
+    /// LED colors are not part of the descriptor — the mock server
+    /// reports all-black colors for it (see the note in the request
+    /// handler).
     ///
     /// # Panics
     ///
@@ -569,7 +577,6 @@ impl ControllerData {
                     name: format!("LED {i}"),
                 })
                 .collect(),
-            colors: vec![Color::new(0, 0, 0); led_count],
             led_display_names: vec![],
             flags: 0,
             display_name: String::new(),

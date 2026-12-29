@@ -12,6 +12,16 @@ use super::zone::ZoneData;
 /// Field order and types follow the "Device Data" table in the SDK docs.
 /// `data_size` is handled inside `parse`/`serialize` and is **not** stored
 /// as a field — it's auto-computed on serialize.
+///
+/// LED colors are **not** part of the descriptor: they are live state
+/// that changes on every animation frame, so the session keeps them in
+/// a separate per-device map (see
+/// [`Snapshot::colors`](crate::Snapshot::colors)) instead of embedding
+/// them here. [`parse`](Self::parse) / [`parse_body`](Self::parse_body)
+/// return the wire colors alongside the descriptor; [`serialize`](Self::serialize)
+/// takes them as a parameter. Keeping the descriptor immutable lets an
+/// UPDATELEDS echo swap the color map without deep-copying the whole
+/// descriptor on every frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ControllerData {
@@ -37,8 +47,6 @@ pub struct ControllerData {
     pub zones: Vec<ZoneData>,
     /// Individual LED descriptors.
     pub leds: Vec<LedData>,
-    /// Current color of every LED, in LED order.
-    pub colors: Vec<Color>,
     /// Per-LED display names (may be empty).
     pub led_display_names: Vec<String>,
     /// Controller flags — see [`controller_flag`](crate::consts::controller_flag).
@@ -52,13 +60,18 @@ pub struct ControllerData {
 impl ControllerData {
     /// Parse a `RequestControllerData` payload (includes leading `data_size`).
     ///
+    /// Returns the descriptor and the LED colors it carries — colors
+    /// are live state, not part of the descriptor (see the type docs),
+    /// but the wire format embeds them, so they leave `parse` as a
+    /// separate value.
+    ///
     /// The declared size is a hint, not a hard boundary: a server that
     /// pads the payload (or miscounts it) must not make a live device
     /// vanish from the cache. The body is parsed by its own field
     /// descriptions; leftover bytes are the caller's to warn about, and
     /// a *short* buffer fails on the first field that does not fit
     /// (`UnexpectedEof`) — the parse never reads past the buffer.
-    pub fn parse(r: &mut ByteReader<'_>) -> Result<Self, ProtocolError> {
+    pub fn parse(r: &mut ByteReader<'_>) -> Result<(Self, Vec<Color>), ProtocolError> {
         let data_size = r.read_u32()?;
         if data_size < 4 {
             // Structurally impossible: `data_size` counts itself, so
@@ -72,8 +85,8 @@ impl ControllerData {
     ///
     /// Used for `SignalUpdate` payloads, where the wire format is
     /// `data_size + reason + device_data` and the device_data starts after
-    /// reason.
-    pub fn parse_body(r: &mut ByteReader<'_>) -> Result<Self, ProtocolError> {
+    /// reason. Returns the descriptor and its LED colors (see [`parse`](Self::parse)).
+    pub fn parse_body(r: &mut ByteReader<'_>) -> Result<(Self, Vec<Color>), ProtocolError> {
         let device_type = r.read_i32()?;
         let name = r.read_string()?;
         let vendor = r.read_string()?;
@@ -116,28 +129,33 @@ impl ControllerData {
         let display_name = r.read_string()?;
         let configuration = r.read_string_u32()?;
 
-        Ok(Self {
-            device_type,
-            name,
-            vendor,
-            description,
-            version,
-            serial,
-            location,
-            active_mode,
-            modes,
-            zones,
-            leds,
+        Ok((
+            Self {
+                device_type,
+                name,
+                vendor,
+                description,
+                version,
+                serial,
+                location,
+                active_mode,
+                modes,
+                zones,
+                leds,
+                led_display_names,
+                flags,
+                display_name,
+                configuration,
+            },
             colors,
-            led_display_names,
-            flags,
-            display_name,
-            configuration,
-        })
+        ))
     }
 
     /// Serialize the full `RequestControllerData` payload (prepends `data_size`).
-    pub fn serialize(&self, w: &mut ByteWriter) -> Result<(), ProtocolError> {
+    ///
+    /// `colors` are the LED colors to embed in the wire format — they
+    /// are not part of `self` (see the type docs).
+    pub fn serialize(&self, colors: &[Color], w: &mut ByteWriter) -> Result<(), ProtocolError> {
         // Full payload: [data_size] + [device_data]; data_size includes
         // itself and is back-filled by the helper.
         w.write_data_size_prefixed(|w| {
@@ -165,8 +183,8 @@ impl ControllerData {
                 l.serialize(w)?;
             }
 
-            w.write_u16_count(self.colors.len())?;
-            w.write_colors(&self.colors);
+            w.write_u16_count(colors.len())?;
+            w.write_colors(colors);
 
             w.write_u16_count(self.led_display_names.len())?;
             for n in &self.led_display_names {
@@ -224,6 +242,7 @@ mod tests {
 
     #[test]
     fn roundtrip_minimal() {
+        let colors = vec![Color::new(255, 0, 0)];
         let data = ControllerData {
             device_type: 0,
             name: "Test".into(),
@@ -250,7 +269,6 @@ mod tests {
             leds: vec![LedData {
                 name: "LED1".into(),
             }],
-            colors: vec![Color::new(255, 0, 0)],
             led_display_names: vec![],
             flags: 0,
             display_name: "".into(),
@@ -258,13 +276,14 @@ mod tests {
         };
 
         let mut w = ByteWriter::new();
-        data.serialize(&mut w).unwrap();
+        data.serialize(&colors, &mut w).unwrap();
         let bytes = w.into_bytes();
 
         let mut r = ByteReader::new(&bytes);
-        let parsed = ControllerData::parse(&mut r).unwrap();
+        let (parsed, parsed_colors) = ControllerData::parse(&mut r).unwrap();
         assert!(r.is_empty(), "trailing {} bytes", r.remaining());
         assert_eq!(data, parsed);
+        assert_eq!(colors, parsed_colors);
     }
 
     #[test]
@@ -304,7 +323,6 @@ mod tests {
                 display_name: "".into(),
             }],
             leds: vec![],
-            colors: vec![],
             led_display_names: vec!["LED_A".into()],
             flags: 0x01,
             display_name: "My Keyboard".into(),
@@ -312,13 +330,14 @@ mod tests {
         };
 
         let mut w = ByteWriter::new();
-        data.serialize(&mut w).unwrap();
+        data.serialize(&[], &mut w).unwrap();
         let bytes = w.into_bytes();
 
         let mut r = ByteReader::new(&bytes);
-        let parsed = ControllerData::parse(&mut r).unwrap();
+        let (parsed, parsed_colors) = ControllerData::parse(&mut r).unwrap();
         assert!(r.is_empty());
         assert_eq!(data, parsed);
+        assert!(parsed_colors.is_empty());
     }
 
     /// Lenient-policy regression: an internal NUL in the name truncates
@@ -353,7 +372,7 @@ mod tests {
 
         // Truncated at the internal NUL — the parse succeeds.
         let mut r = ByteReader::new(&payload);
-        let parsed = ControllerData::parse(&mut r).unwrap();
+        let (parsed, _) = ControllerData::parse(&mut r).unwrap();
         assert_eq!(parsed.name, "a");
         assert!(r.is_empty());
 
@@ -361,7 +380,7 @@ mod tests {
         // (the frame callers log a warning).
         payload.extend_from_slice(&[0xDE, 0xAD, 0xBE]);
         let mut r = ByteReader::new(&payload);
-        let parsed = ControllerData::parse(&mut r).unwrap();
+        let (parsed, _) = ControllerData::parse(&mut r).unwrap();
         assert_eq!(parsed.name, "a");
         assert_eq!(r.remaining(), 3);
     }

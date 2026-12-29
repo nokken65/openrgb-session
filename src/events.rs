@@ -309,33 +309,6 @@ impl Event {
         Some(colors)
     }
 
-    /// If this is a `SignalUpdate` with reason != `UPDATELEDS`, parse the
-    /// payload as a full [`ControllerData`].
-    ///
-    /// Returns `None` if this is not a `SignalUpdate`, or if the payload is
-    /// color data (`UPDATELEDS` reason — use
-    /// [`signal_update_colors`](Self::signal_update_colors) for that).
-    ///
-    /// Per SDK doc, `UPDATELEDS` uses Color Description format; all other
-    /// reasons use Device Data format (bare `ControllerData`, without the
-    /// leading `data_size` field).
-    ///
-    /// Prefer [`signal_update_payload`](Self::signal_update_payload) unless
-    /// you specifically need the legacy `Option<Result<..>>` shape.
-    pub fn signal_update_data(&self) -> Option<Result<ControllerData, ProtocolError>> {
-        let Self::SignalUpdate {
-            reason, payload, ..
-        } = self
-        else {
-            return None;
-        };
-        if *reason == signal_reason::UPDATELEDS {
-            return None;
-        }
-        let mut r = ByteReader::new(payload);
-        Some(ControllerData::parse_body(&mut r))
-    }
-
     /// Interpret a `SignalUpdate` payload in one flat enum — no nested
     /// `Option<Result<..>>`.
     ///
@@ -349,7 +322,7 @@ impl Event {
     /// # fn handle(event: Event) {
     /// match event.signal_update_payload() {
     ///     Some(SignalUpdatePayload::Colors(colors)) => { /* new LED colors */ }
-    ///     Some(SignalUpdatePayload::Data(data)) => { /* new controller state */ }
+    ///     Some(SignalUpdatePayload::Data(data, colors)) => { /* new controller state */ }
     ///     Some(SignalUpdatePayload::ParseErr(err)) => eprintln!("bad payload: {err}"),
     ///     Some(_) => {} // future variant (enum is non_exhaustive)
     ///     None => {} // not a SignalUpdate
@@ -389,7 +362,7 @@ impl Event {
         } else {
             let mut r = ByteReader::new(payload);
             match ControllerData::parse_body(&mut r) {
-                Ok(data) => Some(SignalUpdatePayload::Data(data)),
+                Ok((data, colors)) => Some(SignalUpdatePayload::Data(data, colors)),
                 Err(e) => Some(SignalUpdatePayload::ParseErr(e)),
             }
         }
@@ -397,17 +370,15 @@ impl Event {
 }
 
 /// Flat result of [`Event::signal_update_payload`].
-///
-/// Replaces the awkward `Option<Result<ControllerData, ProtocolError>>`
-/// double-wrap of [`Event::signal_update_data`] with one obvious enum.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 #[allow(clippy::large_enum_variant)]
 pub enum SignalUpdatePayload {
     /// `UPDATELEDS` reason: the new LED colors.
     Colors(Vec<Color>),
-    /// Any other reason: the full updated controller descriptor.
-    Data(ControllerData),
+    /// Any other reason: the full updated controller descriptor and the
+    /// LED colors embedded in it.
+    Data(ControllerData, Vec<Color>),
     /// The payload could not be parsed.
     ParseErr(ProtocolError),
 }
@@ -690,19 +661,19 @@ mod tests {
                 display_name: "".into(),
             }],
             leds: vec![LedData { name: "L1".into() }],
-            colors: vec![Color::new(255, 0, 0)],
             led_display_names: vec![],
             flags: 0,
             display_name: "".into(),
             configuration: "".into(),
         };
+        let colors = vec![Color::new(255, 0, 0)];
 
         // Serialize body only (parse_body expects no data_size prefix)
         let mut body_writer = ByteWriter::new();
         // Use a trick: build via a temporary ControllerData::serialize and
         // strip the first 4 bytes
         let mut full_writer = ByteWriter::new();
-        data.serialize(&mut full_writer).unwrap();
+        data.serialize(&colors, &mut full_writer).unwrap();
         let full_bytes = full_writer.into_bytes();
         body_writer.write_bytes(&full_bytes[4..]); // skip data_size
         let body_bytes = body_writer.into_bytes();
@@ -722,8 +693,14 @@ mod tests {
         .unwrap()
         .unwrap();
 
-        let parsed = event.signal_update_data().unwrap().unwrap();
-        assert_eq!(parsed, data);
+        let parsed = event.signal_update_payload().unwrap();
+        match parsed {
+            SignalUpdatePayload::Data(parsed, parsed_colors) => {
+                assert_eq!(parsed, data);
+                assert_eq!(parsed_colors, colors);
+            }
+            other => panic!("expected Data, got {other:?}"),
+        }
     }
 
     #[test]

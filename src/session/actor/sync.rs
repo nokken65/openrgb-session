@@ -79,6 +79,7 @@ impl Actor {
         self.ids = new_ids;
         if changed {
             self.cache.clear();
+            self.colors.clear();
             self.freshness.clear();
         }
         Ok(())
@@ -110,6 +111,7 @@ impl Actor {
     pub(super) async fn resync_internal(&mut self) -> Result<DeviceChanges, Error> {
         let before_ids = self.ids.clone();
         let before_cache = self.cache.clone();
+        let before_colors = self.colors.clone();
         let before_freshness = self.freshness.clone();
 
         let failed = match self.resync_fetch_all().await {
@@ -117,6 +119,7 @@ impl Actor {
                 log::warn!("resync failed, rolling back to the previous state: {e}");
                 self.ids = before_ids;
                 self.cache = before_cache;
+                self.colors = before_colors;
                 self.freshness = before_freshness;
                 return Err(e);
             }

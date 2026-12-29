@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use crate::protocol::{ControllerData, DeviceId};
+use crate::protocol::{Color, ControllerData, DeviceId};
 
 /// Freshness status of a cached controller.
 ///
@@ -58,6 +58,9 @@ pub struct Snapshot {
     /// Controller data by device ID.
     ///
     /// Wrapped in `Arc` so cloning is O(1) even for large descriptors.
+    /// Descriptors are **immutable** — live LED colors live in
+    /// [`colors`](Self::colors), so an UPDATELEDS echo never has to
+    /// deep-copy a descriptor.
     ///
     /// A `BTreeMap`: iteration is in ascending [`DeviceId`]
     /// order regardless of insertion order, so snapshot scans, the
@@ -65,6 +68,17 @@ pub struct Snapshot {
     /// stable, reproducible result. On duplicate device names the
     /// name-based searches return the *lowest* `DeviceId`.
     pub controllers: BTreeMap<DeviceId, Arc<ControllerData>>,
+
+    /// Current LED colors per device, in LED order.
+    ///
+    /// The authoritative color state, kept separate from the (immutable)
+    /// descriptors so that a color-only update — the hot path at
+    /// animation rates — swaps one `Arc` instead of deep-copying whole
+    /// descriptors. A device with no entry has no known colors (fetch
+    /// failed, or the server has not reported any).
+    ///
+    /// `BTreeMap`, mirroring [`controllers`](Self::controllers).
+    pub colors: BTreeMap<DeviceId, Arc<[Color]>>,
 
     /// Freshness status per device.
     pub freshness: HashMap<DeviceId, Freshness>,
@@ -84,6 +98,7 @@ impl Snapshot {
         Self {
             ids: Arc::from([]),
             controllers: BTreeMap::new(),
+            colors: BTreeMap::new(),
             freshness: HashMap::new(),
             server_flags: 0,
             generation: 0,
@@ -93,6 +108,14 @@ impl Snapshot {
     /// Get controller data for a device, if present.
     pub fn controller(&self, id: DeviceId) -> Option<Arc<ControllerData>> {
         self.controllers.get(&id).cloned()
+    }
+
+    /// Get the current LED colors of a device, if known.
+    ///
+    /// `None` when the device has no colors entry (descriptor fetch
+    /// failed, or the server never reported colors for it).
+    pub fn colors(&self, id: DeviceId) -> Option<Arc<[Color]>> {
+        self.colors.get(&id).cloned()
     }
 
     /// Get freshness status for a device, if present.

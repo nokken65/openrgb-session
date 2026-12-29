@@ -261,7 +261,6 @@ mod tests {
             modes: vec![],
             zones: vec![],
             leds: vec![],
-            colors: vec![],
             led_display_names: vec![],
             flags: 0,
             display_name: String::new(),
