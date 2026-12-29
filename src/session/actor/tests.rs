@@ -1491,12 +1491,12 @@ mod mock {
         server.await.unwrap();
     }
 
-    /// Batch semantics: a per-device problem (unparseable reply)
-    /// surfaces as an error *after* the whole batch was collected, and
-    /// resync rolls the state back intact — the old entry
-    /// for the broken device survives.
+    /// Batch semantics: a per-device problem (unparseable reply) does
+    /// **not** fail the resync — it is reported in `changes.failed`,
+    /// the healthy device gets its new descriptor, and the broken one
+    /// keeps its previous entry (marked stale).
     #[tokio::test]
-    async fn resync_batch_device_error_rolls_back() {
+    async fn resync_batch_device_error_reports_without_rollback() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -1614,23 +1614,36 @@ mod mock {
             "Init2"
         );
 
-        let err = client
+        // Per-device failure: the resync commits, the failure is
+        // reported — it must not roll back or fail the whole resync.
+        let changes = client
             .resync()
             .await
-            .expect_err("garbage reply must fail the resync");
+            .expect("a per-device failure must not fail the resync");
+        assert_eq!(changes.failed.len(), 1, "one bad device: {changes:?}");
+        assert_eq!(changes.failed[0].0, DeviceId(2));
         assert!(
-            matches!(err, Error::Protocol(_)),
-            "expected a protocol error, got {err:?}"
+            matches!(changes.failed[0].1, Error::Protocol(_)),
+            "expected a protocol error, got {:?}",
+            changes.failed[0].1
         );
 
-        // Rollback: the pre-resync entry survives (the batch collected
-        // *all* replies, then resync restored the previous state).
+        // The healthy device took the new descriptor; the broken one
+        // keeps its previous entry, marked stale so the next
+        // layout-dependent op re-fetches it.
+        assert_eq!(
+            client.cached_controller(DeviceId(1)).await.unwrap().name,
+            "Res1"
+        );
         let cached = client.cached_controller(DeviceId(2)).await.unwrap();
-        assert_eq!(cached.name, "Init2", "rollback must restore the old entry");
+        assert_eq!(
+            cached.name, "Init2",
+            "the failed device keeps its old entry"
+        );
+        assert_eq!(client.freshness(DeviceId(2)).await, Some(Freshness::Stale));
 
         // The session stayed healthy (a per-device problem is not a
-        // fault) — a second resync round would work; just prove the
-        // handle is still usable.
+        // fault) — just prove the handle is still usable.
         let _ = client.snapshot().await;
 
         // The server task carries the round assertions; awaiting it

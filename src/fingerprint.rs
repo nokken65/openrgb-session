@@ -169,7 +169,7 @@ fn escape_fp(s: &str) -> String {
 /// Result of [`crate::session::Client::resync`]: what changed
 /// between the old and new device list, keyed by fingerprint.
 #[non_exhaustive]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DeviceChanges {
     /// Fingerprints of devices that appeared since the last resync.
@@ -194,6 +194,17 @@ pub struct DeviceChanges {
     /// changed also lands here: the device physically survived, but its
     /// identity mapping is ambiguous.
     pub unchanged: Vec<DeviceFingerprint>,
+
+    /// Devices whose descriptor could not be fetched or parsed in this
+    /// resync. Per-device problems do **not** fail the resync: a device
+    /// that still had a cached descriptor keeps it (marked stale, so the
+    /// next layout-dependent op re-fetches it) and shows up in the diff
+    /// as usual; a device that was never cached successfully simply does
+    /// not appear in the diff. A session-level problem (ID refresh
+    /// failure, timeout, socket death) aborts the resync instead and
+    /// lands in the `Err` of [`resync`](crate::session::Client::resync).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub failed: Vec<(DeviceId, crate::session::Error)>,
 }
 
 impl DeviceChanges {

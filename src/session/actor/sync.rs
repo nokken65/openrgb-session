@@ -1,5 +1,5 @@
 //! Device-list synchronization: ID refresh, missing-descriptor backfill
-//! and all-or-nothing resync with fingerprint diffing.
+//! and resync with fingerprint diffing.
 //!
 //! Inherent `Actor` methods in their own file — navigability only; no
 //! component split (see the design notes in the parent module).
@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use crate::fingerprint::{DeviceChanges, DeviceFingerprint};
 use crate::protocol::{ControllerList, DeviceId, PacketId};
 use crate::session::errors::{Error, SessionFault};
+use crate::session::snapshot::Freshness;
 
 use super::Actor;
 
@@ -85,12 +86,19 @@ impl Actor {
 
     /// Resync: refresh IDs + re-fetch all descriptors; diff by fingerprint.
     ///
-    /// **All-or-nothing** — if the refresh or any descriptor fetch
-    /// fails, the previous state (ids, cache, fingerprints, freshness) is
-    /// restored and the error is returned; a partially resynced session
-    /// is never committed (the old code logged fetch errors and skipped,
-    /// so a live device whose fetch failed landed in `removed` and the
-    /// cache kept a partial state).
+    /// **Partial commit on per-device problems** — a device whose
+    /// descriptor fails to fetch or parse no longer rolls back the whole
+    /// resync: the failure is reported in
+    /// [`DeviceChanges::failed`](crate::DeviceChanges::failed), and a
+    /// device that still had a cached descriptor keeps that entry,
+    /// marked stale so the next layout-dependent op re-fetches it. One
+    /// bad device (a mangled name, a lying plugin) can therefore no
+    /// longer block resync for the entire session.
+    ///
+    /// **Session-level problems still abort**: an ID-refresh failure or
+    /// a batch/session fault (timeout, socket death) restores the
+    /// previous state (ids, cache, fingerprints, freshness) and returns
+    /// the error — a half-refreshed ID list would diff wrong.
     ///
     /// The diff is built over fingerprint *sets*, not a collapsed
     /// `fp → id` map: colliding fingerprints (identical serials from bad
@@ -102,14 +110,17 @@ impl Actor {
         let before_fps = self.fingerprints.clone();
         let before_freshness = self.freshness.clone();
 
-        if let Err(e) = self.resync_fetch_all().await {
-            log::warn!("resync failed, rolling back to the previous state: {e}");
-            self.ids = before_ids;
-            self.cache = before_cache;
-            self.fingerprints = before_fps;
-            self.freshness = before_freshness;
-            return Err(e);
-        }
+        let failed = match self.resync_fetch_all().await {
+            Err(e) => {
+                log::warn!("resync failed, rolling back to the previous state: {e}");
+                self.ids = before_ids;
+                self.cache = before_cache;
+                self.fingerprints = before_fps;
+                self.freshness = before_freshness;
+                return Err(e);
+            }
+            Ok(failed) => failed,
+        };
 
         // Fingerprint → ids, built from the caches themselves (the
         // `fingerprints` index can carry entries for devices that are
@@ -175,26 +186,32 @@ impl Actor {
             removed,
             id_changed,
             unchanged,
+            failed,
         })
     }
 
-    /// Refresh IDs + fetch every descriptor; any per-device failure or
-    /// session fault aborts the whole resync (the caller rolls back).
-    pub(super) async fn resync_fetch_all(&mut self) -> Result<(), Error> {
+    /// Refresh IDs + fetch every descriptor.
+    ///
+    /// A *session*-level problem (ID refresh failure, batch timeout,
+    /// socket death) aborts with `Err` — the caller rolls back.
+    /// Per-device failures do **not** abort: they are returned, and for
+    /// a device that still has a cached descriptor the entry is kept
+    /// and marked stale, so a single bad device cannot drag the rest
+    /// of the list down with it.
+    pub(super) async fn resync_fetch_all(&mut self) -> Result<Vec<(DeviceId, Error)>, Error> {
         self.refresh_ids_internal().await?;
         let ids = self.ids.clone();
         // Pipeline the descriptor fetches — ~1×RTT for the whole
-        // batch instead of N sequential round trips. Any per-device
-        // problem or session fault aborts; resync_internal rolls the
-        // state back.
+        // batch instead of N sequential round trips.
         let failed = self.fetch_controller_data_batch(&ids).await?;
-        if let Some((id, e)) = failed.into_iter().next() {
-            // Any per-device problem aborts the resync — a half-resynced
-            // snapshot would diff wrong. Log the first failure with its
-            // device (the parse-path errors don't name it otherwise).
+        for (id, e) in &failed {
             log::warn!("resync: descriptor fetch failed for {id:?}: {e}");
-            return Err(e);
+            if self.cache.contains_key(id) {
+                // Keep the previous descriptor, but force a re-fetch
+                // before the next layout-dependent op.
+                self.freshness.insert(*id, Freshness::Stale);
+            }
         }
-        Ok(())
+        Ok(failed)
     }
 }

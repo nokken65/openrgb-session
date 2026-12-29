@@ -65,7 +65,8 @@ impl Actor {
     /// Per-device problems (unparseable reply, rejecting Ack) do not
     /// abort the batch: the device stays uncached and every failure is
     /// returned as `(device, error)` once all replies arrived — callers
-    /// decide (resync rolls back, refresh reports, searches tolerate).
+    /// decide (resync reports and keeps the old entry stale, refresh
+    /// reports, searches tolerate).
     /// Session faults (timeout, IO, socket death) fault the session and
     /// abort immediately with `Err`.
     pub(super) async fn fetch_controller_data_batch(

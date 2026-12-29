@@ -298,9 +298,15 @@ impl Client {
     /// [`Event::DeviceListUpdated`] / `DetectionComplete` and resyncing
     /// only when the set actually changed.
     ///
-    /// The resync is **all-or-nothing**: if the refresh or any descriptor
-    /// fetch fails, the previous state is restored intact and the error
-    /// is returned.
+    /// The resync is **partial-commit**: per-device problems (an
+    /// unparseable descriptor, a rejecting server) are reported in
+    /// [`DeviceChanges::failed`](crate::DeviceChanges::failed) without
+    /// failing the resync — the device keeps its previous descriptor
+    /// (marked stale, so the next layout-dependent op re-fetches it) if
+    /// it had one. Only a *session*-level problem (ID refresh failure,
+    /// timeout, socket death) restores the previous state intact and
+    /// returns the error. One bad device cannot block resync for the
+    /// whole session.
     pub async fn resync(&self) -> Result<DeviceChanges, Error> {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(Command::Resync { reply: tx }).await?;

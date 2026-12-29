@@ -51,17 +51,19 @@ pub struct ControllerData {
 
 impl ControllerData {
     /// Parse a `RequestControllerData` payload (includes leading `data_size`).
+    ///
+    /// The declared size is a hint, not a hard boundary: a server that
+    /// pads the payload (or miscounts it) must not make a live device
+    /// vanish from the cache. The body is parsed by its own field
+    /// descriptions; leftover bytes are the caller's to warn about, and
+    /// a *short* buffer fails on the first field that does not fit
+    /// (`UnexpectedEof`) — the parse never reads past the buffer.
     pub fn parse(r: &mut ByteReader<'_>) -> Result<Self, ProtocolError> {
         let data_size = r.read_u32()?;
         if data_size < 4 {
+            // Structurally impossible: `data_size` counts itself, so
+            // anything below 4 cannot describe a payload at all.
             return Err(ProtocolError::InvalidDataSize(data_size));
-        }
-        let expected_remaining = (data_size - 4) as usize;
-        if r.remaining() != expected_remaining {
-            return Err(ProtocolError::DataSizeMismatch {
-                declared: data_size,
-                actual: (r.remaining() + 4) as u32,
-            });
         }
         Self::parse_body(r)
     }
@@ -317,5 +319,50 @@ mod tests {
         let parsed = ControllerData::parse(&mut r).unwrap();
         assert!(r.is_empty());
         assert_eq!(data, parsed);
+    }
+
+    /// Lenient-policy regression: an internal NUL in the name truncates
+    /// it (the parse succeeds — the device stays in the cache), and
+    /// trailing bytes beyond the declared size are ignored by `parse`
+    /// (the callers warn about them). A noisy or buggy server must not
+    /// make live devices vanish.
+    #[test]
+    fn parse_tolerates_internal_nul_and_trailing_bytes() {
+        let mut w = ByteWriter::new();
+        w.write_data_size_prefixed(|w| {
+            w.write_i32(1); // device_type
+                            // name: u16 length 4 = "a\0b" + terminator
+            w.write_bytes(&[4, 0, b'a', 0, b'b', 0]);
+            for _ in 0..5 {
+                // vendor, description, version, serial, location: empty
+                w.write_bytes(&[1, 0, 0]);
+            }
+            w.write_u16(0); // num_modes
+            w.write_i32(-1); // active_mode
+            w.write_u16(0); // num_zones
+            w.write_u16(0); // num_leds
+            w.write_u16(0); // num_colors
+            w.write_u16(0); // num_led_display_names
+            w.write_u32(0); // flags
+            w.write_bytes(&[1, 0, 0]); // display_name (empty)
+            w.write_bytes(&[1, 0, 0, 0, 0]); // configuration (u32-prefixed, empty)
+            Ok(())
+        })
+        .unwrap();
+        let mut payload = w.into_bytes();
+
+        // Truncated at the internal NUL — the parse succeeds.
+        let mut r = ByteReader::new(&payload);
+        let parsed = ControllerData::parse(&mut r).unwrap();
+        assert_eq!(parsed.name, "a");
+        assert!(r.is_empty());
+
+        // Trailing bytes beyond the declared size: `parse` ignores them
+        // (the frame callers log a warning).
+        payload.extend_from_slice(&[0xDE, 0xAD, 0xBE]);
+        let mut r = ByteReader::new(&payload);
+        let parsed = ControllerData::parse(&mut r).unwrap();
+        assert_eq!(parsed.name, "a");
+        assert_eq!(r.remaining(), 3);
     }
 }

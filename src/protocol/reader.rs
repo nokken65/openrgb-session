@@ -79,6 +79,13 @@ impl<'a> ByteReader<'a> {
     /// driver bug) must not fail the whole `ControllerData` parse and
     /// make a device vanish from the cache. Invalid byte sequences decode
     /// to `U+FFFD`.
+    ///
+    /// An *internal* NUL byte truncates the string at its first
+    /// occurrence (with a warning): the wire format is C strings, so
+    /// bytes after an internal NUL are invisible to the server — the
+    /// prefix is the faithful reading. Parsed strings therefore never
+    /// contain a NUL, which also means they always pass the writer's
+    /// NUL rejection — no parse→serialize asymmetry.
     pub fn read_string(&mut self) -> Result<String, ProtocolError> {
         let len = self.read_u16()? as usize;
         let bytes = self.take(len)?;
@@ -88,16 +95,7 @@ impl<'a> ByteReader<'a> {
             Some(0) => &bytes[..bytes.len() - 1],
             _ => bytes,
         };
-        let s = String::from_utf8_lossy(bytes);
-        // Reject strings with INTERNAL NUL bytes. The wire format is
-        // null-terminated, so an embedded NUL would truncate the string
-        // server-side (or desync framing) when the value is sent back —
-        // writer.rs::write_string already rejects such strings, so
-        // accepting them here would create a parse→serialize asymmetry.
-        if s.contains('\0') {
-            return Err(ProtocolError::StringContainsNul);
-        }
-        Ok(s.into_owned())
+        Ok(sanitize_nul(bytes).into_owned())
     }
 
     /// Read `count` 4-byte `RGBColor` entries (`[r, g, b, 0]`).
@@ -131,7 +129,8 @@ impl<'a> ByteReader<'a> {
     }
 
     /// Read a `u32`-length-prefixed string (null-terminated, length includes
-    /// null). Decoding is lossy — see [`read_string`](Self::read_string).
+    /// null). Decoding is lossy and internal NULs truncate — see
+    /// [`read_string`](Self::read_string).
     pub fn read_string_u32(&mut self) -> Result<String, ProtocolError> {
         let len = self.read_u32()? as usize;
         let bytes = self.take(len)?;
@@ -139,12 +138,23 @@ impl<'a> ByteReader<'a> {
             Some(0) => &bytes[..bytes.len() - 1],
             _ => bytes,
         };
-        let s = String::from_utf8_lossy(bytes);
-        // Same internal-NUL policy as read_string.
-        if s.contains('\0') {
-            return Err(ProtocolError::StringContainsNul);
+        Ok(sanitize_nul(bytes).into_owned())
+    }
+}
+
+/// Lossy-decode a wire string, truncating at the first internal NUL
+/// (with a warning). The wire format is C strings: bytes after an
+/// internal NUL are invisible to the server, so the prefix before it is
+/// the faithful reading — dropping the whole parse (the old policy)
+/// would make one mangled device name take the device (and, through
+/// resync, the whole session) down instead.
+fn sanitize_nul(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    match bytes.iter().position(|b| *b == 0) {
+        Some(i) => {
+            log::warn!("protocol string contains an internal NUL; truncated at byte {i}");
+            String::from_utf8_lossy(&bytes[..i])
         }
-        Ok(s.into_owned())
+        None => String::from_utf8_lossy(bytes),
     }
 }
 
@@ -247,32 +257,27 @@ mod tests {
         assert_eq!(r.read_u32_color().unwrap(), Color::new(0x40, 0x80, 0xFF));
     }
 
-    /// Strings with INTERNAL NUL bytes must be
-    /// rejected at parse time (asymmetry: writer rejects them, so parsing
-    /// them would create data that can never be sent back).
+    /// Strings with INTERNAL NUL bytes are truncated at the first NUL
+    /// (the bytes after it are invisible to a C consumer anyway) instead
+    /// of failing the parse — one mangled device name must not take the
+    /// whole `ControllerData` down.
     #[test]
-    fn read_string_rejects_internal_nul() {
-        // "he\0llo" — internal NUL, length 6 includes terminator.
+    fn read_string_truncates_at_internal_nul() {
+        // "he\0llo" — internal NUL at byte 2.
         let mut data = vec![0x06, 0x00];
         data.extend_from_slice(b"he\0llo");
         data.push(0);
         let mut r = ByteReader::new(&data);
-        assert!(matches!(
-            r.read_string().unwrap_err(),
-            ProtocolError::StringContainsNul
-        ));
+        assert_eq!(r.read_string().unwrap(), "he");
     }
 
-    /// Same internal-NUL policy for the u32-prefixed variant.
+    /// Same truncation policy for the u32-prefixed variant.
     #[test]
-    fn read_string_u32_rejects_internal_nul() {
+    fn read_string_u32_truncates_at_internal_nul() {
         let mut data = vec![0x06, 0x00, 0x00, 0x00]; // u32 length = 6
         data.extend_from_slice(b"he\0llo");
         data.push(0);
         let mut r = ByteReader::new(&data);
-        assert!(matches!(
-            r.read_string_u32().unwrap_err(),
-            ProtocolError::StringContainsNul
-        ));
+        assert_eq!(r.read_string_u32().unwrap(), "he");
     }
 }
