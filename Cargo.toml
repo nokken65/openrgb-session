@@ -50,7 +50,7 @@ serde_json = "1"
 # raises its rust-version to 1.86, above our MSRV 1.81 (CI compiles all
 # targets, benches included). `async_tokio` backs the actor round-trip
 # bench's `to_async`.
-criterion = { version = "0.7", features = ["async_tokio"] }
+criterion = { version = "0.8", features = ["async_tokio"] }
 
 # Benches are compiled by CI (`--all-targets`) but only *run* manually
 # (`cargo bench`); harness = false hands control to criterion.
