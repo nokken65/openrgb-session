@@ -215,7 +215,7 @@ enum LedSlot {
 /// counter at serialization (≤ 256 KiB with the header), far below
 /// [`MAX_PACKET_SIZE`](crate::protocol::MAX_PACKET_SIZE).
 fn led_frame_bytes(packet: PacketId, device: DeviceId, payload: Vec<u8>) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(16 + payload.len());
+    let mut bytes = Vec::with_capacity(HEADER_SIZE + payload.len());
     bytes.extend_from_slice(&Header::new(packet, device, payload.len() as u32).serialize());
     bytes.extend_from_slice(&payload);
     bytes
@@ -1074,7 +1074,7 @@ impl Actor {
                     }
                 };
                 let header = Header::new(packet, device, size);
-                let mut bytes = Vec::with_capacity(16 + payload.len());
+                let mut bytes = Vec::with_capacity(HEADER_SIZE + payload.len());
                 bytes.extend_from_slice(&header.serialize());
                 bytes.extend_from_slice(&payload);
                 // Mode/config/admin frames are never superseded: every
@@ -1119,7 +1119,7 @@ impl Actor {
                 // Fire-and-forget: queue the packet; the server's detection
                 // events arrive through the normal event path.
                 let header = Header::new(PacketId::RequestRescanDevices, DeviceId(0), 0);
-                let mut bytes = Vec::with_capacity(16);
+                let mut bytes = Vec::with_capacity(HEADER_SIZE);
                 bytes.extend_from_slice(&header.serialize());
                 self.out_queue.push_back(PendingFrame {
                     bytes,
