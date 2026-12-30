@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/openrgb-session.svg)](https://crates.io/crates/openrgb-session)
 [![docs.rs](https://img.shields.io/docsrs/openrgb-session)](https://docs.rs/openrgb-session)
 [![CI](https://img.shields.io/github/actions/workflow/status/nokken65/openrgb-session/ci.yml?branch=master)](https://github.com/nokken65/openrgb-session/actions/workflows/ci.yml)
-![MSRV](https://img.shields.io/badge/MSRV-1.81-dea584?logo=rust)
+![MSRV](https://img.shields.io/badge/MSRV-1.88-dea584?logo=rust)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 Async Rust client for the [OpenRGB SDK](https://openrgb.org/), **protocol v6 only**.
@@ -30,10 +30,10 @@ Async Rust client for the [OpenRGB SDK](https://openrgb.org/), **protocol v6 onl
 
 - **OpenRGB >= 1.1** (protocol v6). Older servers are rejected at connect
   with `ProtocolError::UnsupportedProtocolVersion`.
-- **Rust >= 1.81** (pinned by `thiserror` 2). The committed lockfile
-  pins tokio 1.53.5 — tokio 1.54+ requires Rust 1.85, so if a fresh
-  `cargo update` breaks a build on an older toolchain, pin it back:
-  `cargo update -p tokio --precise 1.53.5`.
+- **Rust >= 1.88**. The current dependency tree sets the floor: tokio
+  1.54+ requires 1.85, criterion 0.8 requires 1.86. If a fresh
+  `cargo update` pulls a crate that raises the floor further, the MSRV
+  CI job will catch it.
 - CI also builds and tests on **i686 (32-bit)** — no `usize`-sized
   assumptions anywhere.
 

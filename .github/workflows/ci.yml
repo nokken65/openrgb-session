@@ -14,11 +14,11 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        rust: ["1.81", stable]
+        rust: ["1.88", stable]
         target: [x86_64-unknown-linux-gnu, i686-unknown-linux-gnu]
         exclude:
           # MSRV check on 32-bit is optional; focus on 64-bit for MSRV.
-          - rust: "1.81"
+          - rust: "1.88"
             target: i686-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v7
@@ -47,7 +47,7 @@ jobs:
       - name: downstream API check
         run: cargo test --target ${{ matrix.target }} -p downstream-check
       - name: lockfile in sync
-        if: matrix.rust == '1.81'
+        if: matrix.rust == '1.88'
         run: cargo check --locked --all-features --all-targets
 
   docs:

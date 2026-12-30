@@ -2,8 +2,9 @@
 name = "openrgb-session"
 version = "0.1.0"
 edition = "2021"
-# thiserror 2 requires Rust 1.81+, so the MSRV is pinned to that.
-rust-version = "1.81"
+# Set to the highest rust-version among current dependencies: tokio 1.54+
+# requires 1.85, criterion 0.8 requires 1.86, proptest 1.12 requires 1.88.
+rust-version = "1.88"
 description = "Async Rust client for the OpenRGB SDK, protocol v6 only"
 license = "Apache-2.0"
 repository = "https://github.com/nokken65/openrgb-session"
@@ -39,16 +40,9 @@ serde_json = { version = "1", optional = true }
 [dev-dependencies]
 # `signal` backs the Ctrl+C handling in the fingerprint_resync example.
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "signal"] }
-# Pinned to the 1.8 line: proptest 1.9+ raises its rust-version above our
-# MSRV (1.9 → 1.82, 1.11 → 1.85, 1.12 → 1.88), which breaks the MSRV 1.81
-# CI job. Bump together with the MSRV. (tokio itself is pinned in
-# Cargo.lock — 1.54+ requires rustc 1.85 — not here, to keep the library
-# constraint loose for downstream users.)
 proptest = "~1.12"
 serde_json = "1"
-# Protocol/actor benchmarks. Pinned to 0.7 — criterion 0.8
-# raises its rust-version to 1.86, above our MSRV 1.81 (CI compiles all
-# targets, benches included). `async_tokio` backs the actor round-trip
+# Protocol/actor benchmarks. `async_tokio` backs the actor round-trip
 # bench's `to_async`.
 criterion = { version = "0.8", features = ["async_tokio"] }
 

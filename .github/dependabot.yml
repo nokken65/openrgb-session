@@ -1,7 +1,7 @@
 version: 2
 updates:
   # Keep the dependency tree fresh; CI (MSRV job + cargo audit) gates
-  # whatever dependabot proposes, so bumps that break MSRV 1.81 or pull
+  # whatever dependabot proposes, so bumps that break MSRV 1.88 or pull
   # in a known advisory never land on master.
   - package-ecosystem: cargo
     directory: "/"
