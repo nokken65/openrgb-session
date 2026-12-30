@@ -11,7 +11,12 @@ pub const HEADER_SIZE: usize = 16;
 pub const MAGIC: [u8; 4] = *b"ORGB";
 
 /// Maximum payload size we'll accept.
-pub const MAX_PACKET_SIZE: u32 = 4 * 1024 * 1024;
+///
+/// Matches the OpenRGB SDK default (`OPENRGB_SDK_MAX_PACKET_SIZE`,
+/// 8 MiB): a stock server may send frames up to that size — e.g. a
+/// large log buffer or profile download — so a lower bound here would
+/// reject legitimate traffic.
+pub const MAX_PACKET_SIZE: u32 = 8 * 1024 * 1024;
 
 /// A parsed OpenRGB packet header.
 ///

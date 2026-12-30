@@ -1826,7 +1826,7 @@ mod mock {
 
     /// Regression: the handshake reads under the *configured* frame
     /// limit, not just the wire limit. A hostile server claiming a
-    /// 1 MiB payload (far below the 4 MiB wire limit, far above the
+    /// 1 MiB payload (far below the 8 MiB wire limit, far above the
     /// configured 4 KiB) must fail the connection before any payload
     /// buffer is allocated — previously the negotiation frames slipped
     /// past the configured bound.
