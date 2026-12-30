@@ -90,11 +90,19 @@ pub enum Target {
 ///
 /// # Checks performed
 ///
-/// - Device exists in cache
-/// - Layout is available (not stale)
-/// - Geometry matches (LED count, zone indices, mode indices)
-/// - Color count matches expected
+/// - A descriptor is supplied — `None` fails with
+///   [`ValidationError::NoSuchDevice`]; [`Target::CustomMode`] skips
+///   every check below and always passes
+/// - Geometry matches (LED count, zone indices, mode indices, zone
+///   size bounds)
+/// - Color count matches expected, when one is supplied
 /// - Save-mode capability (`CAN_SAVE` set, not `AUTO_SAVES`)
+///
+/// Device-list membership and layout freshness are *not* checked here:
+/// the session actor's write path gates those before calling this — a
+/// `Stale` descriptor is refused with
+/// [`ValidationError::LayoutUnavailable`] instead of being validated
+/// against a possibly wrong geometry.
 ///
 /// # Example
 ///
