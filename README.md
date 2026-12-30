@@ -347,9 +347,9 @@ cargo test --test live -- --ignored --nocapture   # requires live OpenRGB server
   arbitrary generated inputs.
 - **Live tests** (`tests/live.rs`, `#[ignore]`) cover the following against
   a real OpenRGB 1.1 server: connect, capabilities, search, LED updates,
-  mode roundtrip, profile save/download/delete, log level, device info
-  queries, reconnect, rescan + fingerprint stability, plus a set of
-  visual tests for human eyeball verification.
+  mode roundtrip, profile save/download/delete, settings roundtrip, log
+  level, device info queries, plugin list, reconnect, rescan + fingerprint
+  stability, plus a set of visual tests for human eyeball verification.
 
 ## License
 
