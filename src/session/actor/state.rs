@@ -200,7 +200,20 @@ impl Actor {
                     log::warn!(
                         "server rejected cache-mutating packet {acked_packet_id:#x} for {device_id:?}: {status:?}; dropping optimistic cache entry"
                     );
-                    self.cache.remove(device_id);
+                    // Preserve the descriptor in `retired`, keyed by
+                    // fingerprint — the same treatment an invalid-ID
+                    // eviction gets. The ID stays listed here, but if
+                    // the server later renumbers the device, the
+                    // fingerprint is the only thing that can still tie
+                    // the old ID to the new one: without it the resync
+                    // would report the device as `added` with no
+                    // matching `removed`/`id_changed`. Re-caching under
+                    // any ID retires the entry again (see
+                    // `cache_controller_data`), so this is
+                    // self-healing.
+                    if let Some(data) = self.cache.remove(device_id) {
+                        self.retired.insert(data.fingerprint(), (*device_id, data));
+                    }
                     self.fingerprints.remove(device_id);
                     self.colors.remove(device_id);
                     self.freshness.insert(*device_id, Freshness::Stale);

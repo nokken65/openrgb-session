@@ -958,6 +958,9 @@ mod mock {
 
         // ConfigureDevice mutates the cache; a rejection invalidates it
         // (but the ID itself stays valid — only the geometry is gone).
+        // The descriptor is preserved in `retired` under its fingerprint
+        // so a later renumbering still diffs as id_changed, not added.
+        let fp = actor.cache[&DeviceId(1)].fingerprint();
         let changed = actor.apply_event(&Event::Ack {
             device_id: DeviceId(1),
             acked_packet_id: PacketId::ConfigureDevice.as_raw(),
@@ -969,6 +972,11 @@ mod mock {
         assert!(!actor.colors.contains_key(&DeviceId(1)));
         assert_eq!(actor.freshness[&DeviceId(1)], Freshness::Stale);
         assert!(actor.ids.contains(&DeviceId(1)));
+        assert_eq!(
+            actor.retired.get(&fp).map(|(id, _)| *id),
+            Some(DeviceId(1)),
+            "evicted descriptor must be retired by fingerprint"
+        );
 
         // Re-cache, then an error Ack for UpdateLeds (not cache-mutating,
         // ID still valid): the entry must survive.
@@ -976,6 +984,10 @@ mod mock {
             DeviceId(1),
             Arc::new(ControllerData::mock_simple("KB", 2)),
             vec![],
+        );
+        assert!(
+            !actor.retired.contains_key(&fp),
+            "re-caching must retire the fingerprint again (self-healing)"
         );
         let changed = actor.apply_event(&Event::Ack {
             device_id: DeviceId(1),
