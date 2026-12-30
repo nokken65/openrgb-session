@@ -446,8 +446,8 @@ mod tests {
     /// sent to devices that don't support them.
     #[test]
     fn flag_bits_match_openrgb_sdk() {
-        // MODE_FLAG_* (SDK names: MANUAL_SAVE / AUTOMATIC_SAVE for
-        // bits 8/9; our names follow the audit vocabulary).
+        // MODE_FLAG_* (the SDK headers call bits 8/9 MANUAL_SAVE /
+        // AUTOMATIC_SAVE; the names here are CAN_SAVE / AUTO_SAVES).
         let mode_bits = [
             (mode_flag::HAS_SPEED, 0),
             (mode_flag::HAS_DIRECTION_LR, 1),
