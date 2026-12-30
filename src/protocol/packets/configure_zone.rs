@@ -78,11 +78,14 @@ pub fn serialize_add_segment(
     segment.serialize(&mut seg_w)?;
     let seg_bytes = seg_w.into_bytes();
 
-    let data_size = 4 + 4 + seg_bytes.len() as u32;
-    w.write_u32(data_size);
-    w.write_u32(zone_idx);
-    w.write_bytes(&seg_bytes);
-    Ok(())
+    // Back-filled data_size (4 for the size field + 4 for zone_idx +
+    // segment bytes); the scratch serialization above already failed
+    // before anything was written to `w`.
+    w.write_data_size_prefixed(|w| {
+        w.write_u32(zone_idx);
+        w.write_bytes(&seg_bytes);
+        Ok(())
+    })
 }
 
 /// Payload of `NET_PACKET_ID_RGBCONTROLLER_CONFIGUREZONE` (1003).
@@ -108,11 +111,14 @@ pub fn serialize_configure_zone(
     zone.serialize(&mut zone_w)?;
     let zone_bytes = zone_w.into_bytes();
 
-    let data_size = 4 + 4 + zone_bytes.len() as u32;
-    w.write_u32(data_size);
-    w.write_u32(zone_idx);
-    w.write_bytes(&zone_bytes);
-    Ok(())
+    // Back-filled data_size (4 for the size field + 4 for zone_idx +
+    // zone bytes); the scratch serialization above already failed
+    // before anything was written to `w`.
+    w.write_data_size_prefixed(|w| {
+        w.write_u32(zone_idx);
+        w.write_bytes(&zone_bytes);
+        Ok(())
+    })
 }
 
 #[cfg(test)]

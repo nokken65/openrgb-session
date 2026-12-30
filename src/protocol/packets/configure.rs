@@ -31,12 +31,13 @@ pub fn serialize_configure_device(
         prefix: 16,
         max: u16::MAX as u32,
     })?;
-    let data_size = 4 + 4 + 2 + name_len;
-    w.write_u32(data_size as u32);
-    w.write_u32(flags);
-    w.write_u16(name_len_u16);
-    w.write_null_terminated(name)?;
-    Ok(())
+    // Back-filled data_size; a failing body (e.g. an internal NUL in the
+    // name) leaves the writer untouched.
+    w.write_data_size_prefixed(|w| {
+        w.write_u32(flags);
+        w.write_u16(name_len_u16);
+        w.write_null_terminated(name)
+    })
 }
 
 /// Payload of `NET_PACKET_ID_RGBCONTROLLER_SETDEVICESPECIFICCONFIGURATION` (1130).
@@ -64,6 +65,11 @@ pub fn serialize_device_specific_zone_configuration(
 ) -> Result<(), ProtocolError> {
     if zone_idx < 0 {
         return Err(ProtocolError::InvalidZoneIndex(zone_idx));
+    }
+    // Check before writing anything: a NUL in the json must not leave a
+    // half-written prefix (zone_idx + size) in the writer.
+    if json.contains('\0') {
+        return Err(ProtocolError::StringContainsNul);
     }
     let size = json.len() + 1; // include null terminator
     let size_u32 = u32::try_from(size).map_err(|_| ProtocolError::StringTooLong {

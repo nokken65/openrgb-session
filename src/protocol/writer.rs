@@ -159,24 +159,29 @@ impl ByteWriter {
     /// `data_size = 4 + ... + len` arithmetic that a whole class of bugs
     /// came from when a field was added but the size was not updated.
     ///
-    /// Error-atomic: if `body` fails, the writer is truncated back to its
+    /// Error-atomic: on any failure — a failing `body`, or a body larger
+    /// than `u32::MAX` bytes — the writer is truncated back to its
     /// pre-call state (no corrupt placeholder prefix left behind) and the
-    /// error is returned. A body larger than `u32::MAX` bytes fails with
-    /// [`ProtocolError::TooManyItems`] instead of truncating the size.
+    /// error is returned.
     pub fn write_data_size_prefixed<F>(&mut self, body: F) -> Result<(), ProtocolError>
     where
         F: FnOnce(&mut ByteWriter) -> Result<(), ProtocolError>,
     {
         let size_pos = self.buf.len();
         self.write_u32(0); // placeholder, back-filled below
-        if let Err(e) = body(self) {
+        let size = match body(self) {
+            Ok(()) => self.buf.len() - size_pos,
+            Err(e) => {
+                self.buf.truncate(size_pos);
+                return Err(e);
+            }
+        };
+        let size = u32::try_from(size).map_err(|_| {
             self.buf.truncate(size_pos);
-            return Err(e);
-        }
-        let size = self.buf.len() - size_pos;
-        let size = u32::try_from(size).map_err(|_| ProtocolError::TooManyItems {
-            count: size,
-            max: u32::MAX,
+            ProtocolError::TooManyItems {
+                count: size,
+                max: u32::MAX,
+            }
         })?;
         self.buf[size_pos..size_pos + 4].copy_from_slice(&size.to_le_bytes());
         Ok(())
