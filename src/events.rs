@@ -428,8 +428,9 @@ impl AckStatus {
 /// Try to interpret a received packet as an [`Event`].
 ///
 /// Returns `None` for packets that are *not* events — i.e. responses to
-/// requests we're still awaiting. The client's `request` method uses this
-/// classification to route each incoming packet correctly.
+/// requests the session actor is still awaiting. The actor's frame
+/// routing uses this classification to tell a reply (matched by the
+/// request wait) from an event/push.
 pub(crate) fn parse_event(
     packet_id: PacketId,
     device_id: DeviceId,
