@@ -144,12 +144,15 @@ async fn main() -> Result<(), Error> {
         client.set_log_level(level).await?;
         println!("  set_log_level({level}) OK");
 
+        // Subscribe *before* requesting the buffer: LoggedEntry packets
+        // can start arriving the instant the request is processed, and
+        // the broadcast channel doesn't replay.
+        let mut stream = client.event_stream();
         println!("  get_log_buffer (entries arrive as Event::LoggedEntry)...");
         client.get_log_buffer().await?;
 
         let mut entries = 0;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        let mut stream = client.event_stream();
         while tokio::time::Instant::now() < deadline {
             let ev = tokio::select! {
                 ev = stream.next() => ev,
