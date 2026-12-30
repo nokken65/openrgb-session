@@ -1,0 +1,15 @@
+version: 2
+updates:
+  # Keep the dependency tree fresh; CI (MSRV job + cargo audit) gates
+  # whatever dependabot proposes, so bumps that break MSRV 1.81 or pull
+  # in a known advisory never land on master.
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
