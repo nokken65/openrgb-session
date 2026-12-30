@@ -639,9 +639,9 @@ impl Actor {
     /// socket2's `all` feature plus per-platform `cfg` mirrors, which
     /// isn't worth the portability burden for a localhost-oriented SDK.
     ///
-    /// Callers must set `TCP_NODELAY` *after* this: the round trip can
-    /// reset other socket options (the pre-actor client hit exactly
-    /// that — see commit `6885bee`).
+    /// Callers must set `TCP_NODELAY` *after* this: the stream's trip
+    /// through `std::net::TcpStream`/socket2 can reset other socket
+    /// options, so a NODELAY set before the keepalive call may be lost.
     fn enable_keepalive(stream: TcpStream) -> Result<TcpStream, Error> {
         let std_stream = stream.into_std()?;
         let socket = socket2::Socket::from(std_stream);

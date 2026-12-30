@@ -171,8 +171,8 @@ fn settle_backoff_resets_only_after_stability() {
 
 /// Regression: freshly connected streams carry SO_KEEPALIVE, and
 /// TCP_NODELAY — set *after* the keepalive round trip (the round trip
-/// can reset other socket options; the pre-actor client hit exactly
-/// that, commit `6885bee`) — survives.
+/// can reset other socket options, so a NODELAY set earlier may be
+/// lost) — survives.
 #[tokio::test]
 async fn enable_keepalive_sets_so_keepalive() {
     use tokio::net::TcpListener;
