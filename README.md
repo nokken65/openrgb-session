@@ -39,6 +39,10 @@ Async Rust client for the [OpenRGB SDK](https://openrgb.org/), **protocol v6 onl
 
 ## Quick start
 
+~~~bash
+cargo add openrgb-session
+~~~
+
 ~~~rust
 use openrgb_session::{Client, Error, SessionConfig};
 use openrgb_session::Color;
