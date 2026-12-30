@@ -103,7 +103,11 @@ impl Actor {
                     // duplicate FLASH-mutating operations. The counter
                     // lives in `faults.write_timeout` — on_fault counts
                     // it (one counter per fault variant).
-                    let e = Error::Session(SessionFault::WriteTimeout(self.cfg.write_timeout));
+                    // Report the *effective* budget: when the drain
+                    // remainder clips it, claiming the full
+                    // `write_timeout` would misdescribe the deadline
+                    // that actually fired.
+                    let e = Error::Session(SessionFault::WriteTimeout(write_budget));
                     let clone = e.clone_err();
                     self.on_fault(e);
                     return Err(clone);
