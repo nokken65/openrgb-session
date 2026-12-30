@@ -8,9 +8,9 @@
 //! Run:
 //!   cargo run --example modes
 
-use openrgb_rs_helper::consts::mode_flag;
-use openrgb_rs_helper::{Client, Error, SessionConfig};
-use openrgb_rs_helper::{Color, ColorMode, DeviceId};
+use openrgb_session::consts::mode_flag;
+use openrgb_session::{Client, Error, SessionConfig};
+use openrgb_session::{Color, ColorMode, DeviceId};
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
@@ -23,7 +23,7 @@ async fn main() -> Result<(), Error> {
     // Snapshot first; write methods fetch descriptors on demand when a
     // device's geometry is missing or stale.
     let snap = client.snapshot();
-    let devices: Vec<(DeviceId, std::sync::Arc<openrgb_rs_helper::ControllerData>)> = snap
+    let devices: Vec<(DeviceId, std::sync::Arc<openrgb_session::ControllerData>)> = snap
         .ids
         .iter()
         .filter_map(|id| snap.controller(*id).map(|d| (*id, d)))

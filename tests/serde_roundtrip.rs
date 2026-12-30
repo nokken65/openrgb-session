@@ -5,7 +5,7 @@
 //!   cargo test --all-features
 #![cfg(feature = "serde")]
 
-use openrgb_rs_helper::{
+use openrgb_session::{
     signal_reason, AckStatus, Color, ColorMode, ControllerData, DeviceId, Event, LedData,
     MatrixMap, ModeData, ZoneData, ZoneSegment, ZoneType,
 };

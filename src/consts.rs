@@ -69,7 +69,7 @@ pub mod device_type {
 /// # Example
 ///
 /// ```
-/// use openrgb_rs_helper::DeviceType;
+/// use openrgb_session::DeviceType;
 /// assert_eq!(DeviceType::from(5), DeviceType::Keyboard);
 /// assert_eq!(DeviceType::Keyboard.as_raw(), 5);
 /// assert!(matches!(DeviceType::from(999), DeviceType::Unknown(999)));

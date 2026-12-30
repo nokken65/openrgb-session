@@ -4,8 +4,8 @@
 //!   cargo run --example basic
 //!   cargo run --example basic 192.168.1.5:6742
 
-use openrgb_rs_helper::Color;
-use openrgb_rs_helper::{Client, Error, SessionConfig};
+use openrgb_session::Color;
+use openrgb_session::{Client, Error, SessionConfig};
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {

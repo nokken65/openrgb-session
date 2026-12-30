@@ -12,7 +12,7 @@ use criterion::{criterion_group, criterion_main, Criterion};
 
 #[cfg(feature = "test-utils")]
 fn bench_actor_roundtrip(c: &mut Criterion) {
-    use openrgb_rs_helper::{
+    use openrgb_session::{
         test_utils::MockServer, Client, ControllerData, DeviceId, SessionConfig,
     };
 

@@ -1,4 +1,4 @@
-//! # openrgb-rs-helper
+//! # openrgb-session
 //!
 //! From-scratch Rust client for the OpenRGB SDK, targeting **protocol v6 only**.
 //!

@@ -9,9 +9,9 @@
 
 use std::time::Duration;
 
-use openrgb_rs_helper::consts::device_type;
-use openrgb_rs_helper::Color;
-use openrgb_rs_helper::{Client, Error, SessionConfig};
+use openrgb_session::consts::device_type;
+use openrgb_session::Color;
+use openrgb_session::{Client, Error, SessionConfig};
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {

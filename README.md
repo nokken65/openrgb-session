@@ -1,4 +1,4 @@
-# openrgb-rs-helper
+# openrgb-session
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](#license)
 
@@ -36,8 +36,8 @@ Async Rust client for the [OpenRGB SDK](https://openrgb.org/), **protocol v6 onl
 ## Quick start
 
 ~~~rust
-use openrgb_rs_helper::{Client, Error, SessionConfig};
-use openrgb_rs_helper::Color;
+use openrgb_session::{Client, Error, SessionConfig};
+use openrgb_session::Color;
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
@@ -309,7 +309,7 @@ loop:
 
 ~~~rust
 use std::time::Duration;
-use openrgb_rs_helper::session::Client;
+use openrgb_session::session::Client;
 
 async fn reconnect_with_backoff(client: &Client) {
     let mut delay = Duration::from_secs(1);

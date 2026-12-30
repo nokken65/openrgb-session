@@ -11,4 +11,4 @@ publish = false
 # class of breakage.
 
 [dependencies]
-openrgb-rs-helper = { path = ".." }
+openrgb-session = { path = ".." }

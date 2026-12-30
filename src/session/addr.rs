@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 /// # Examples
 ///
 /// ```
-/// use openrgb_rs_helper::Addr;
+/// use openrgb_session::Addr;
 /// use std::net::SocketAddr;
 ///
 /// let from_str: Addr = "127.0.0.1:6742".into();

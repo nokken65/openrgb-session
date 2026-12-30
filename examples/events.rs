@@ -17,8 +17,8 @@
 
 use std::env;
 
-use openrgb_rs_helper::{signal_reason, Event};
-use openrgb_rs_helper::{Client, Error, SessionConfig};
+use openrgb_session::{signal_reason, Event};
+use openrgb_session::{Client, Error, SessionConfig};
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {

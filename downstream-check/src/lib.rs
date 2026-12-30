@@ -9,7 +9,7 @@
 
 #[cfg(test)]
 mod api_contract {
-    use openrgb_rs_helper::{Addr, Client, Error, SessionConfig};
+    use openrgb_session::{Addr, Client, Error, SessionConfig};
     use std::time::Duration;
 
     fn assert_send_sync<T: Send + Sync>() {}
@@ -70,8 +70,8 @@ mod api_contract {
     /// returns.
     #[test]
     fn controller_data_roundtrip_via_public_api() {
-        use openrgb_rs_helper::protocol::ByteWriter;
-        use openrgb_rs_helper::{
+        use openrgb_session::protocol::ByteWriter;
+        use openrgb_session::{
             Color, ColorMode, ControllerData, LedData, ModeData, ZoneData, ZoneSegment, ZoneType,
         };
 
@@ -144,7 +144,7 @@ mod api_contract {
     /// checked, not the execution (no session needed).
     #[allow(dead_code)]
     async fn event_stream_next_shape(client: &Client) {
-        use openrgb_rs_helper::Event;
+        use openrgb_session::Event;
         let mut stream = client.event_stream();
         let _ev: Result<Event, Error> = stream.next().await;
     }
@@ -153,7 +153,7 @@ mod api_contract {
     /// field's type intact, and the accessors keep their shapes.
     #[test]
     fn snapshot_fields_and_accessors() {
-        use openrgb_rs_helper::{DeviceId, Snapshot};
+        use openrgb_session::{DeviceId, Snapshot};
         let snap = Snapshot::empty();
         // Exhaustive destructuring pins every field name and type; a
         // renamed, retyped or removed field fails here.
@@ -184,7 +184,7 @@ mod api_contract {
     /// the crate). Field reads pin the field types.
     #[test]
     fn resync_diff_types_keep_their_shapes() {
-        use openrgb_rs_helper::{DeviceChanges, DeviceFailure, DeviceFingerprint, DeviceId};
+        use openrgb_session::{DeviceChanges, DeviceFailure, DeviceFingerprint, DeviceId};
         fn assert_clone_eq_default<T: Clone + PartialEq + Eq + Default>() {}
         assert_clone_eq_default::<DeviceChanges>();
         fn assert_clone_eq<T: Clone + PartialEq + Eq>() {}

@@ -4,8 +4,8 @@
 //! Catches boundary cases that hand-written tests miss (empty strings,
 //! max u16 counts, weird IDs, matrix shapes).
 
-use openrgb_rs_helper::protocol::{ByteReader, ByteWriter};
-use openrgb_rs_helper::{
+use openrgb_session::protocol::{ByteReader, ByteWriter};
+use openrgb_session::{
     Color, ColorMode, ControllerData, LedData, MatrixMap, ModeData, ZoneData, ZoneSegment, ZoneType,
 };
 use proptest::prelude::*;
@@ -338,7 +338,7 @@ proptest! {
 
     #[test]
     fn header_parse_no_panic(bytes in any::<[u8; 16]>()) {
-        let _ = openrgb_rs_helper::Header::parse(&bytes);
+        let _ = openrgb_session::Header::parse(&bytes);
     }
 
     #[test]
@@ -374,7 +374,7 @@ proptest! {
 
     #[test]
     fn controller_list_parse_no_panic(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
-        let _ = openrgb_rs_helper::ControllerList::parse(&bytes);
+        let _ = openrgb_session::ControllerList::parse(&bytes);
     }
 
     #[test]
@@ -446,7 +446,7 @@ proptest! {
         brightness_max_raw in 1u32..100,
         cur_brightness in 1u32..200,
     ) {
-        use openrgb_rs_helper::ProtocolError;
+        use openrgb_session::ProtocolError;
         // Ranges may be advertised inverted (min > max); values inside
         // either orientation are valid, mirroring the server's own
         // UpdateMode validation.

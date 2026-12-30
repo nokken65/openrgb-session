@@ -9,7 +9,7 @@
 //! # Example
 //!
 //! ```no_run
-//! # use openrgb_rs_helper::session::{Client, Error};
+//! # use openrgb_session::session::{Client, Error};
 //! # async fn demo(client: &Client) -> Result<(), Error> {
 //! // Descriptors are cached in the snapshot; fetch what you need:
 //! let snap = client.snapshot();

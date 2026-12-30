@@ -6,8 +6,8 @@
 //! Run:
 //!   cargo run --example profiles
 
-use openrgb_rs_helper::consts::server_flag;
-use openrgb_rs_helper::{Client, Error, SessionConfig};
+use openrgb_session::consts::server_flag;
+use openrgb_session::{Client, Error, SessionConfig};
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
@@ -40,7 +40,7 @@ async fn main() -> Result<(), Error> {
         return Ok(());
     }
 
-    let temp_name = format!("openrgb_rs_helper_demo_{}", std::process::id());
+    let temp_name = format!("openrgb_session_demo_{}", std::process::id());
     println!("saving profile {temp_name:?}...");
     client.save_profile(&temp_name).await?;
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;

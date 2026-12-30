@@ -26,9 +26,9 @@ use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use openrgb_rs_helper::consts::server_flag;
-use openrgb_rs_helper::session::{Client, SessionConfig};
-use openrgb_rs_helper::{Color, ControllerData, DeviceId, Event};
+use openrgb_session::consts::server_flag;
+use openrgb_session::session::{Client, SessionConfig};
+use openrgb_session::{Color, ControllerData, DeviceId, Event};
 use tokio::sync::Mutex;
 
 // ── Test harness helpers ────────────────────────────────────────────────
@@ -435,7 +435,7 @@ async fn live_profile_roundtrip() {
     }
 
     let name = format!(
-        "openrgb_rs_helper_live_{}_{}",
+        "openrgb_session_live_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -570,7 +570,7 @@ async fn live_resync_fingerprints_stable() {
     let client = connect().await;
     client.refresh_device_ids().await.unwrap();
 
-    let before: Vec<(DeviceId, openrgb_rs_helper::fingerprint::DeviceFingerprint)> = {
+    let before: Vec<(DeviceId, openrgb_session::fingerprint::DeviceFingerprint)> = {
         let snap = client.snapshot();
         snap.ids
             .iter()
@@ -619,7 +619,7 @@ async fn live_resync_fingerprints_stable() {
     // Resync and diff.
     let changes = client.resync().await.unwrap();
 
-    let after: Vec<(DeviceId, openrgb_rs_helper::fingerprint::DeviceFingerprint)> = {
+    let after: Vec<(DeviceId, openrgb_session::fingerprint::DeviceFingerprint)> = {
         let snap = client.snapshot();
         snap.ids
             .iter()

@@ -21,7 +21,7 @@ const DEFAULT_COMMAND_CAPACITY: usize = 256;
 /// builders (or by assigning the public fields afterwards):
 ///
 /// ```
-/// use openrgb_rs_helper::SessionConfig;
+/// use openrgb_session::SessionConfig;
 /// use std::time::Duration;
 ///
 /// let cfg = SessionConfig::new("127.0.0.1:6742")

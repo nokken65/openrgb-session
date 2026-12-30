@@ -30,8 +30,8 @@
 //! # Example
 //!
 //! ```no_run
-//! # use openrgb_rs_helper::session::{Client, Error};
-//! # use openrgb_rs_helper::Event;
+//! # use openrgb_session::session::{Client, Error};
+//! # use openrgb_session::Event;
 //! # async fn example(client: &Client) -> Result<(), Error> {
 //! // Subscribe first: the actor applies event semantics to the snapshot
 //! // itself; the event stream is a best-effort heads-up.
@@ -323,7 +323,7 @@ impl Event {
     /// # Example
     ///
     /// ```no_run
-    /// # use openrgb_rs_helper::{Event, SignalUpdatePayload};
+    /// # use openrgb_session::{Event, SignalUpdatePayload};
     /// # fn handle(event: Event) {
     /// match event.signal_update_payload() {
     ///     Some(SignalUpdatePayload::Colors(colors)) => { /* new LED colors */ }

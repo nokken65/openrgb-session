@@ -11,9 +11,9 @@
 //! Run:
 //!   cargo run --example configuration
 
-use openrgb_rs_helper::consts::{controller_flag, zone_flag};
-use openrgb_rs_helper::{Client, Error, SessionConfig};
-use openrgb_rs_helper::{DeviceId, ZoneSegment};
+use openrgb_session::consts::{controller_flag, zone_flag};
+use openrgb_session::{Client, Error, SessionConfig};
+use openrgb_session::{DeviceId, ZoneSegment};
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
@@ -24,7 +24,7 @@ async fn main() -> Result<(), Error> {
     let client = Client::connect_with(SessionConfig::new(addr)).await?;
 
     let snap = client.snapshot();
-    let devices: Vec<(DeviceId, std::sync::Arc<openrgb_rs_helper::ControllerData>)> = snap
+    let devices: Vec<(DeviceId, std::sync::Arc<openrgb_session::ControllerData>)> = snap
         .ids
         .iter()
         .filter_map(|id| snap.controller(*id).map(|d| (*id, d)))

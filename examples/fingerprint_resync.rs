@@ -15,8 +15,8 @@
 
 use std::time::Duration;
 
-use openrgb_rs_helper::{Client, Error, LookupError, SessionConfig};
-use openrgb_rs_helper::{DeviceChanges, Event};
+use openrgb_session::{Client, Error, LookupError, SessionConfig};
+use openrgb_session::{DeviceChanges, Event};
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {

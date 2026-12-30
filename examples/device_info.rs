@@ -15,9 +15,9 @@
 
 use std::time::Duration;
 
-use openrgb_rs_helper::consts::server_flag;
-use openrgb_rs_helper::Event;
-use openrgb_rs_helper::{Client, Error, SessionConfig};
+use openrgb_session::consts::server_flag;
+use openrgb_session::Event;
+use openrgb_session::{Client, Error, SessionConfig};
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {

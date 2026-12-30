@@ -12,8 +12,8 @@
 use std::env;
 use std::time::{Duration, Instant};
 
-use openrgb_rs_helper::{Client, Error, SessionConfig};
-use openrgb_rs_helper::{Color, DeviceId};
+use openrgb_session::{Client, Error, SessionConfig};
+use openrgb_session::{Color, DeviceId};
 
 const FPS: u64 = 60;
 

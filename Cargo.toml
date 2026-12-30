@@ -1,13 +1,13 @@
 [package]
-name = "openrgb-rs-helper"
+name = "openrgb-session"
 version = "0.1.0"
 edition = "2021"
 # thiserror 2 requires Rust 1.81+, so the MSRV is pinned to that.
 rust-version = "1.81"
 description = "Async Rust client for the OpenRGB SDK, protocol v6 only"
 license = "Apache-2.0"
-repository = "https://github.com/nokken65/openrgb-rs-helper"
-documentation = "https://docs.rs/openrgb-rs-helper"
+repository = "https://github.com/nokken65/openrgb-session"
+documentation = "https://docs.rs/openrgb-session"
 readme = "README.md"
 keywords = ["openrgb", "rgb", "lighting", "sdk", "async"]
 categories = ["api-bindings", "hardware-support"]

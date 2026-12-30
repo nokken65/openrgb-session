@@ -5,8 +5,8 @@
 //! # Usage
 //!
 //! ```ignore
-//! use openrgb_rs_helper::{DeviceId, Client, ControllerData, SessionConfig};
-//! use openrgb_rs_helper::test_utils::MockServer;
+//! use openrgb_session::{DeviceId, Client, ControllerData, SessionConfig};
+//! use openrgb_session::test_utils::MockServer;
 //!
 //! let server = MockServer::start().await?;
 //! server.state().add_device(DeviceId(1), ControllerData::mock_simple("Keyboard", 10)).await;

@@ -8,8 +8,8 @@
 //! No feature gates needed — the sample controller is built by hand.
 
 use criterion::{criterion_group, criterion_main, Criterion};
-use openrgb_rs_helper::protocol::ByteWriter;
-use openrgb_rs_helper::{
+use openrgb_session::protocol::ByteWriter;
+use openrgb_session::{
     Color, ColorMode, ControllerData, LedData, ModeData, UpdateLeds, ZoneData, ZoneType,
 };
 use std::hint::black_box;
