@@ -219,9 +219,6 @@ that sends commands via mpsc and receives replies via oneshot.
 - **Cancellation is harmless.** The caller's future only parks on a oneshot;
   dropping it never cancels a network operation or mutates session state.
   No poison guards, no tombstones.
-- **Auto-reconnect with backoff.** On connection loss, the actor retries with
-  exponential backoff (configurable via `SessionConfig::auto_reconnect`).
-  The `generation` counter increments on every reconnect.
 - **Bounded write deadlines.** Every outbound frame — requests, control
   writes and LED updates — goes through one deadline-bounded drain. A
   fired write deadline is a session fault (`SessionFault::WriteTimeout`)
