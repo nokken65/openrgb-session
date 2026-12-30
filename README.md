@@ -56,7 +56,7 @@ async fn main() -> Result<(), Error> {
 
 | Feature | Methods |
 |---|---|
-| **Connect** | `connect`, `connect_with`, `reconnect`, `server_flags`, `is_local_client`, `generation` |
+| **Connect** | `connect`, `connect_with`, `reconnect`, `close`, `server_flags`, `is_local_client`, `generation` |
 | **Snapshot** | `snapshot`, `device_ids`, `cached_controller`, `freshness` |
 | **Device list** | `refresh_device_ids`, `resync` |
 | **Controller data** | `controller_data` |
@@ -64,7 +64,7 @@ async fn main() -> Result<(), Error> {
 | **Search** | `find_by_name`, `find_by_name_contains`, `find_by_serial`, `find_by_type` |
 | **LED updates** | `set_leds`, `set_zone_leds`, `set_led`, `set_all_leds` |
 | **Modes** | `set_custom_mode`, `set_mode`, `save_mode`, `set_zone_mode` |
-| **Profiles** | `profile_list`, `save_profile`, `load_profile_and_refresh`, `load_profile_and_force_custom`, `delete_profile`, `upload_profile`, `download_profile`, `get_active_profile`, `clear_active_profile` |
+| **Profiles** | `profile_list`, `save_profile`, `load_profile`, `load_profile_and_refresh`, `load_profile_and_force_custom`, `delete_profile`, `upload_profile`, `download_profile`, `get_active_profile`, `clear_active_profile` |
 | **Device config** | `set_hidden`, `configure_device`, `set_device_specific_configuration`, `set_device_specific_zone_configuration` |
 | **Zone geometry** | `resize_zone`, `clear_segments`, `add_segment`, `configure_zone` |
 | **Settings** | `get_settings`, `get_settings_schema`, `get_settings_typed`, `set_settings`, `modify_settings`, `save_settings` |
