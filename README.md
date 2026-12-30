@@ -1,6 +1,8 @@
 # openrgb-session
 
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](#license)
+[![CI](https://img.shields.io/github/actions/workflow/status/nokken65/openrgb-session/ci.yml?branch=master)](https://github.com/nokken65/openrgb-session/actions/workflows/ci.yml)
+![MSRV](https://img.shields.io/badge/MSRV-1.81-dea584?logo=rust)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 Async Rust client for the [OpenRGB SDK](https://openrgb.org/), **protocol v6 only**.
 
