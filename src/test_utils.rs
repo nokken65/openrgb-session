@@ -639,8 +639,7 @@ mod tests {
     use super::*;
     use crate::error::ProtocolError;
     use crate::events::AckStatus;
-    use crate::session::SessionError;
-    use crate::session::{Client, Op, SessionConfig, SessionFault};
+    use crate::session::{Client, Error, Op, SessionConfig, SessionFault};
     use crate::Event;
     use std::time::Duration;
 
@@ -930,7 +929,7 @@ mod tests {
         assert!(
             matches!(
                 err,
-                SessionError::Protocol(ProtocolError::UnsupportedProtocolVersion(5))
+                Error::Protocol(ProtocolError::UnsupportedProtocolVersion(5))
             ),
             "expected the real UnsupportedProtocolVersion(5), got {err:?}"
         );
@@ -986,7 +985,7 @@ mod tests {
         assert!(
             matches!(
                 err,
-                SessionError::Validation(ValidationError::ModeIndex { idx: -1, .. })
+                Error::Validation(ValidationError::ModeIndex { idx: -1, .. })
             ),
             "expected a ModeIndex rejection, got {err:?}"
         );
@@ -1280,10 +1279,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(
-                err,
-                SessionError::Protocol(ProtocolError::PacketTooLarge { .. })
-            ),
+            matches!(err, Error::Protocol(ProtocolError::PacketTooLarge { .. })),
             "expected PacketTooLarge, got {err:?}"
         );
 
@@ -1317,7 +1313,7 @@ mod tests {
         assert!(
             matches!(
                 err,
-                SessionError::Timeout {
+                Error::Timeout {
                     op: Op::Handshake,
                     ..
                 }
@@ -1343,7 +1339,7 @@ mod tests {
         };
         let err = Client::connect_with(cfg).await.unwrap_err();
         assert!(
-            matches!(err, SessionError::Io(_)),
+            matches!(err, Error::Io(_)),
             "expected the real I/O error, got {err:?}"
         );
     }
@@ -1386,7 +1382,7 @@ mod tests {
         assert!(
             matches!(
                 r,
-                Err(SessionError::ServerRejected {
+                Err(Error::ServerRejected {
                     status: AckStatus::ErrorGeneric,
                     ..
                 })
@@ -1432,9 +1428,7 @@ mod tests {
         assert!(
             matches!(
                 r,
-                Err(SessionError::Protocol(
-                    ProtocolError::EmptyAckForDataRequest
-                ))
+                Err(Error::Protocol(ProtocolError::EmptyAckForDataRequest))
             ),
             "expected EmptyAckForDataRequest, got {r:?}"
         );
@@ -1555,7 +1549,7 @@ mod tests {
         let closed = tokio::time::timeout(Duration::from_secs(2), client.close()).await;
         match closed {
             Err(_) => panic!("close() must be bounded by close_timeout"),
-            Ok(Err(SessionError::Session(SessionFault::Shutdown))) => {}
+            Ok(Err(Error::Session(SessionFault::Shutdown))) => {}
             Ok(other) => panic!("expected SessionFault::Shutdown, got {other:?}"),
         }
 

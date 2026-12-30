@@ -80,8 +80,5 @@ pub use config::SessionConfig;
 pub use errors::{Error, Op, SessionFault, ValidationError};
 pub use stats::{FaultSnapshot, FaultStats, StatsSnapshot};
 
-/// Type alias for backwards compatibility with old test code that imported
-/// `SessionError` from `session`.
-pub type SessionError = Error;
 pub use handle::{Client, EventStream, LookupError, RefreshReport};
 pub use snapshot::{Freshness, Snapshot};
