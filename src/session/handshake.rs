@@ -69,9 +69,12 @@ pub(crate) async fn run_handshake(
     )
     .await?;
     if reply.len() != 4 {
-        return Err(Error::Protocol(ProtocolError::UnsupportedProtocolVersion(
-            u32::MAX,
-        )));
+        // Not a version disagreement — a malformed reply. Report the
+        // actual shape, not a fabricated version number.
+        return Err(Error::Protocol(ProtocolError::InvalidLength {
+            expected: 4,
+            actual: reply.len() as u32,
+        }));
     }
     let server_version = ByteReader::new(&reply).read_u32()?;
     if server_version < PROTOCOL_VERSION {
