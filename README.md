@@ -1,5 +1,7 @@
 # openrgb-session
 
+[![Crates.io](https://img.shields.io/crates/v/openrgb-session.svg)](https://crates.io/crates/openrgb-session)
+[![docs.rs](https://img.shields.io/docsrs/openrgb-session)](https://docs.rs/openrgb-session)
 [![CI](https://img.shields.io/github/actions/workflow/status/nokken65/openrgb-session/ci.yml?branch=master)](https://github.com/nokken65/openrgb-session/actions/workflows/ci.yml)
 ![MSRV](https://img.shields.io/badge/MSRV-1.81-dea584?logo=rust)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
