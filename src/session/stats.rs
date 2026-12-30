@@ -103,7 +103,8 @@ pub struct StatsSnapshot {
     pub faults: FaultSnapshot,
 }
 
-/// Plain-data view of [`FaultStats`].
+/// Plain-data view of the actor's per-fault counters (the atomic
+/// `FaultStats` store is internal; this is the readable snapshot).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FaultSnapshot {
     /// [`SessionFault::Eof`] count.

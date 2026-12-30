@@ -78,7 +78,7 @@ mod stats;
 pub use addr::Addr;
 pub use config::SessionConfig;
 pub use errors::{Error, Op, SessionFault, ValidationError};
-pub use stats::{FaultSnapshot, FaultStats, StatsSnapshot};
+pub use stats::{FaultSnapshot, StatsSnapshot};
 
 pub use handle::{Client, EventStream, LookupError, RefreshReport};
 pub use snapshot::{Freshness, Snapshot};
