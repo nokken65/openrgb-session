@@ -85,7 +85,7 @@ async fn animate(client: Client, id: DeviceId, led_count: usize) {
         frame += 1;
         // `frame` starts at 1 after the increment, so this fires once per
         // second of animation (frames 60, 120, ...) rather than at frame 0.
-        if frame > 0 && frame % FPS == 0 {
+        if frame > 0 && frame.is_multiple_of(FPS) {
             println!("{id:?}: frame {frame}");
         }
         tokio::time::sleep(frame_time).await;

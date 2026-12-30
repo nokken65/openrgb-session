@@ -137,7 +137,7 @@ impl MatrixMap {
     /// make the parser eat neighbouring fields, so it's rejected with
     /// [`ProtocolError::InvalidMatrixMap`] instead.
     fn parse_body(r: &mut ByteReader<'_>, matrix_len: u16) -> Result<Self, ProtocolError> {
-        if matrix_len < 8 || (matrix_len - 8) % 4 != 0 {
+        if matrix_len < 8 || !(matrix_len - 8).is_multiple_of(4) {
             return Err(ProtocolError::InvalidMatrixMap(matrix_len));
         }
         let height = r.read_u32()?;
