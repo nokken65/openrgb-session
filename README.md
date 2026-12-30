@@ -1,7 +1,5 @@
 # openrgb-rs-helper
 
-[![Crates.io](https://img.shields.io/crates/v/openrgb-rs-helper.svg)](https://crates.io/crates/openrgb-rs-helper)
-[![Documentation](https://docs.rs/openrgb-rs-helper/badge.svg)](https://docs.rs/openrgb-rs-helper)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](#license)
 
 Async Rust client for the [OpenRGB SDK](https://openrgb.org/), **protocol v6 only**.
@@ -11,6 +9,9 @@ Async Rust client for the [OpenRGB SDK](https://openrgb.org/), **protocol v6 onl
 - **Complete.** Full v6 protocol: devices, LEDs, modes, profiles, events,
   zone geometry, device configuration, settings, plugins, log manager,
   device info queries, cache, fingerprints, reconnect.
+- **Resilient.** Auto-reconnect with backoff, an honest fault model
+  (a fired write deadline never silently retries), and fingerprint-stable
+  device identity across rescans.
 - **Zero panics on server data.** Every field is parsed with `Result`.
 - **`#[non_exhaustive]`** on public enums — forward-compatible with future
   protocol additions.
@@ -29,6 +30,8 @@ Async Rust client for the [OpenRGB SDK](https://openrgb.org/), **protocol v6 onl
   pins tokio 1.53.5 — tokio 1.54+ requires Rust 1.85, so if a fresh
   `cargo update` breaks a build on an older toolchain, pin it back:
   `cargo update -p tokio --precise 1.53.5`.
+- CI also builds and tests on **i686 (32-bit)** — no `usize`-sized
+  assumptions anywhere.
 
 ## Quick start
 
