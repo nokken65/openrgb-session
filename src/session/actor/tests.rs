@@ -1858,6 +1858,58 @@ mod mock {
         server.abort();
     }
 
+    /// Regression: a stream that dies *during* the initial descriptor
+    /// batch must fail the first connect with the real error. The
+    /// batch's session-level errors used to be swallowed when the
+    /// socket was still alive (a frame error does not drop the socket
+    /// right away), reporting a successful connect on a dead session.
+    #[tokio::test]
+    async fn first_connect_stream_dies_mid_batch_reports_real_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            serve_handshake(&mut stream).await;
+
+            // Answer the controller count with one device.
+            let (header, _body) = crate::session::framing::read_frame(&mut stream, MAX_PACKET_SIZE)
+                .await
+                .unwrap();
+            assert_eq!(header.packet_id, PacketId::RequestControllerCount);
+            let mut w = ByteWriter::new();
+            w.write_u32(1); // count
+            w.write_u32(7); // device id
+            let payload = w.into_bytes();
+            let h = Header::new(
+                PacketId::RequestControllerCount,
+                DeviceId(0),
+                payload.len() as u32,
+            );
+            stream.write_all(&h.serialize()).await.unwrap();
+            stream.write_all(&payload).await.unwrap();
+
+            // The descriptor request arrives — kill the stream instead
+            // of answering. The client sees EOF mid-batch.
+            let (header, _body) = crate::session::framing::read_frame(&mut stream, MAX_PACKET_SIZE)
+                .await
+                .unwrap();
+            assert_eq!(header.packet_id, PacketId::RequestControllerData);
+            // `stream` drops here: EOF on the client side.
+        });
+
+        let cfg = SessionConfig::new(addr);
+        let err = tokio::time::timeout(Duration::from_secs(5), Client::connect_with(cfg))
+            .await
+            .expect("first connect hung on a dead stream")
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Session(SessionFault::Eof)),
+            "expected EoF from the dead stream, got {err:?}"
+        );
+        server.abort();
+    }
+
     /// Regression: an auto-ACK for a push that arrives
     /// *while a request is in flight* must be flushed during the wait —
     /// the old code wrote it inline in the read loop (`write_all`),

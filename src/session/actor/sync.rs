@@ -39,21 +39,14 @@ impl Actor {
         if missing.is_empty() {
             return Ok(Vec::new());
         }
-        match self.fetch_controller_data_batch(&missing, cmd_rx).await {
-            // A *session* fault (timeout/EoF) drops the socket —
-            // propagate the original error so the caller retries the
-            // whole connect/refresh knowing *why*. Per-device problems
-            // (unparseable reply, rejection) are reported, not fatal:
-            // one bad device must not fail the refresh.
-            Err(e) => {
-                if self.read.is_none() || self.write.is_none() {
-                    return Err(e);
-                }
-                log::warn!("descriptor batch fetch: {e}");
-                Ok(Vec::new())
-            }
-            Ok(failed) => Ok(failed),
-        }
+        // Every `Err` out of the batch is session-level (a fired
+        // deadline, a dead stream, a failed write) — per-device
+        // problems arrive in the `Ok` list, so one bad device never
+        // fails the refresh. Propagate the original error so the
+        // caller retries the whole connect/refresh knowing *why*.
+        // A stream that died without dropping the socket right away
+        // is faulted by the main loop's next read, which reconnects.
+        self.fetch_controller_data_batch(&missing, cmd_rx).await
     }
 
     /// Refresh the device list (set-compare; on change the ID-keyed
