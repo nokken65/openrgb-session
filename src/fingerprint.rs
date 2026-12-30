@@ -99,7 +99,7 @@ impl ControllerData {
     /// fingerprints are prefixed `v<VERSION>:`.
     ///
     /// Changing this value invalidates every previously computed
-    /// [`DeviceFingerprint`] — `resync_devices` will then report all
+    /// [`DeviceFingerprint`] — `resync` will then report all
     /// devices as added + removed rather than matching them.
     pub const FINGERPRINT_VERSION: u32 = 1;
 

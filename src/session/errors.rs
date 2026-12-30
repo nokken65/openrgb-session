@@ -257,7 +257,7 @@ pub enum ValidationError {
     LayoutUnavailable(DeviceId),
 }
 
-/// Which operation a [`Error::Timeout`] refers to.
+/// Which operation an [`Error::Timeout`] refers to.
 ///
 /// Only the retriable deadlines (request/write timeouts are session
 /// faults, not [`Error::Timeout`]s) have variants here.
