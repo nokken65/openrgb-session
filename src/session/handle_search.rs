@@ -123,9 +123,18 @@ impl Client {
         // N sequential round trips. A failed fetch leaves that device
         // unsearchable but doesn't fail the whole search — the failures
         // are logged so a silently missing device is diagnosable.
-        if let Ok(failed) = self.controller_data_batch(ids).await {
-            for (id, e) in &failed {
-                log::warn!("search: descriptor fetch failed for {id:?}: {e}");
+        match self.controller_data_batch(ids).await {
+            Ok(failed) => {
+                for (id, e) in &failed {
+                    log::warn!("search: descriptor fetch failed for {id:?}: {e}");
+                }
+            }
+            // A session-level failure (timeout, socket death) leaves
+            // the cache incomplete, so the search below may miss
+            // devices — log it like the per-device failures instead of
+            // returning a partial result with no diagnostic at all.
+            Err(e) => {
+                log::warn!("search: completeness sync failed, searching a partial cache: {e}");
             }
         }
         Ok(())
