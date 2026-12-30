@@ -1033,6 +1033,56 @@ mod mock {
         assert!(!actor.pending_mode.contains_key(&DeviceId(1)));
     }
 
+    /// UpdateMode Acks patch the cached `active_mode` in FIFO order:
+    /// an OK Ack consumes the queue head and applies it; a rejected
+    /// Ack consumes the head *without* patching (a mark left behind
+    /// would be consumed by the next switch's Ack); once the queue
+    /// empties the entry is removed and further Acks do nothing.
+    #[test]
+    fn update_mode_ack_patches_active_mode_fifo() {
+        let mut actor = test_actor();
+        actor.ids = vec![DeviceId(1)];
+        actor.cache_controller_data(
+            DeviceId(1),
+            Arc::new(ControllerData::mock_simple("KB", 2)),
+            vec![],
+        );
+        actor
+            .pending_mode
+            .insert(DeviceId(1), VecDeque::from([3, 5]));
+        assert_eq!(actor.cache[&DeviceId(1)].active_mode, 0);
+
+        // OK Ack: the head (3) is applied, the rest of the queue stays.
+        let changed = actor.apply_event(&Event::Ack {
+            device_id: DeviceId(1),
+            acked_packet_id: PacketId::UpdateMode.as_raw(),
+            status: crate::events::AckStatus::Ok,
+        });
+        assert!(changed);
+        assert_eq!(actor.cache[&DeviceId(1)].active_mode, 3);
+        assert_eq!(actor.pending_mode[&DeviceId(1)], VecDeque::from([5]));
+
+        // Rejected Ack: the head (5) is consumed, nothing is patched —
+        // the snapshot keeps reporting the last confirmed mode.
+        let changed = actor.apply_event(&Event::Ack {
+            device_id: DeviceId(1),
+            acked_packet_id: PacketId::UpdateMode.as_raw(),
+            status: crate::events::AckStatus::ErrorGeneric,
+        });
+        assert!(!changed);
+        assert_eq!(actor.cache[&DeviceId(1)].active_mode, 3);
+        assert!(!actor.pending_mode.contains_key(&DeviceId(1)));
+
+        // Queue gone: a third Ack is a no-op.
+        let changed = actor.apply_event(&Event::Ack {
+            device_id: DeviceId(1),
+            acked_packet_id: PacketId::UpdateMode.as_raw(),
+            status: crate::events::AckStatus::Ok,
+        });
+        assert!(!changed);
+        assert_eq!(actor.cache[&DeviceId(1)].active_mode, 3);
+    }
+
     /// A real TCP pair with a tiny send buffer: the peer accepts and
     /// never reads, so any write beyond the buffer parks and the write
     /// deadline fires. (std's buffer setter is unstable — socket2 does
