@@ -84,7 +84,7 @@ impl Client {
     /// Current snapshot — a wait-free atomic `Arc` load: `ArcSwap`
     /// replaced the old `RwLock<Arc<Snapshot>>`, so
     /// there is no lock, no cache-line bouncing between readers, and no
-    /// poison to tolerate). `Guard::into_inner` converts the load guard
+    /// poison to tolerate. `Guard::into_inner` converts the load guard
     /// into the owned `Arc` (arc-swap 1.9: `ArcSwap<T>` wraps `Arc<T>`,
     /// so `load()` yields a guard over it).
     fn snap(&self) -> Arc<Snapshot> {
