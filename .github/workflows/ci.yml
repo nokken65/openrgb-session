@@ -27,6 +27,9 @@ jobs:
           toolchain: ${{ matrix.rust }}
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+      - name: Install 32-bit libc (i686 linking)
+        if: matrix.target == 'i686-unknown-linux-gnu'
+        run: sudo apt-get update && sudo apt-get install -y gcc-multilib
       - name: cargo test (all features)
         run: |
           cargo test --target ${{ matrix.target }} --all-features --lib --tests --examples -- --skip live
