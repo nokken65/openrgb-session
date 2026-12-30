@@ -46,7 +46,10 @@ pub(crate) fn data_size_reader<'a>(
             got: payload.len(),
         });
     }
-    let declared = u32::from_le_bytes(payload[..4].try_into().unwrap());
+    // Explicit byte indexing, matching Header::parse's no-unwrap policy
+    // for production parse paths: the length guard above makes this safe,
+    // and indexing keeps a future refactor from turning it into a panic.
+    let declared = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
     if matches!(policy, DataSizePolicy::Strict) && declared as usize > payload.len() {
         return Err(ProtocolError::InvalidDataSize(declared));
     }
