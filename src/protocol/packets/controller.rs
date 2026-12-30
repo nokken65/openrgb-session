@@ -147,8 +147,11 @@ impl ControllerData {
         // add up to the flat LED list. A mismatch means an inconsistent
         // descriptor (usually buggy firmware) — not fatal, the write path
         // validates against the cached geometry, but worth surfacing.
-        let advertised: usize = zones.iter().map(|z| z.leds_count as usize).sum();
-        if advertised != leds.len() {
+        // Accumulate in u64: a hostile or buggy server can send many
+        // zones with huge per-zone counts, and the sum must not overflow
+        // `usize` on 32-bit targets (a panic here would kill the actor).
+        let advertised: u64 = zones.iter().map(|z| u64::from(z.leds_count)).sum();
+        if advertised != leds.len() as u64 {
             log::warn!(
                 "ControllerData {name:?}: zones advertise {advertised} LEDs but the LED list has {}",
                 leds.len()
@@ -240,8 +243,12 @@ impl ControllerData {
     /// disagrees with `leds.len()` — the zones advertised a different
     /// number of LEDs than the flat list carries (usually buggy
     /// firmware); the descriptor is kept either way.
-    pub fn total_leds(&self) -> usize {
-        self.zones.iter().map(|z| z.leds_count as usize).sum()
+    ///
+    /// Returns `u64` because the per-zone counts are `u32` and a
+    /// (malformed) descriptor can carry many zones: summing in `usize`
+    /// could overflow on 32-bit targets.
+    pub fn total_leds(&self) -> u64 {
+        self.zones.iter().map(|z| u64::from(z.leds_count)).sum()
     }
 }
 
