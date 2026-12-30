@@ -70,10 +70,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      # Report cast_possible_truncation warnings using JSON output.
-      # The previous grep-based approach counted 0 because clippy prints
-      # the lint name in `= note:`/`= help:` lines, not in the warning
-      # header. JSON output lets us filter by .message.code.code.
+      # Report cast_possible_truncation warnings using JSON output:
+      # clippy prints the lint name in `= note:`/`= help:` lines, not in
+      # the warning header, so a plain grep on the header would miss it.
+      # JSON output lets us filter by .message.code.code.
       - name: cast_possible_truncation report (non-blocking)
         run: |
           cargo clippy --all-targets --all-features \
