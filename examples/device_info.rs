@@ -199,7 +199,6 @@ async fn main() -> Result<(), Error> {
 
         // Sections shown by the schema on OpenRGB 1.1.
         let sections = ["Detectors", "LogManager", "ProfileManager", "Server"];
-        let mut first_section_value: Option<String> = None;
 
         for section in sections {
             match client.get_settings(section).await {
@@ -208,9 +207,6 @@ async fn main() -> Result<(), Error> {
                 }
                 Ok(val) => {
                     println!("  get_settings({section:?}) = {val}");
-                    if first_section_value.is_none() {
-                        first_section_value = Some(val);
-                    }
                 }
                 Err(e) => println!("  get_settings({section:?}) -> error: {e}"),
             }
@@ -241,11 +237,9 @@ async fn main() -> Result<(), Error> {
                 Err(e) => println!("  modify_settings -> error: {e}"),
             }
 
-            // set_settings replaces the entire settings tree — don't call it
-            // without a full backup. Uncomment only if intentional:
-            // if let Some(val) = &first_section_value {
-            //     client.set_settings(val).await?;
-            // }
+            // set_settings replaces the entire settings tree — don't
+            // call it without a full backup of the current values
+            // printed above.
         } else {
             println!("  not a local client — modify/save settings skipped");
         }
