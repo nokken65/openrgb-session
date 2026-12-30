@@ -434,6 +434,43 @@ mod mock {
         }
     }
 
+    /// The standard handshake for the scripted servers below: answer
+    /// the protocol-version request, then the client-flags request
+    /// with the server flags (status ok), and return. Callers may
+    /// push frames *before* invoking it (the replay test does).
+    async fn serve_handshake(stream: &mut tokio::net::TcpStream) {
+        loop {
+            let (header, _body) = crate::session::framing::read_frame(stream, MAX_PACKET_SIZE)
+                .await
+                .unwrap();
+            match header.packet_id {
+                PacketId::RequestProtocolVersion => {
+                    let mut w = ByteWriter::new();
+                    w.write_u32(handshake::PROTOCOL_VERSION);
+                    let payload = w.into_bytes();
+                    let h = Header::new(
+                        PacketId::RequestProtocolVersion,
+                        DeviceId(0),
+                        payload.len() as u32,
+                    );
+                    stream.write_all(&h.serialize()).await.unwrap();
+                    stream.write_all(&payload).await.unwrap();
+                }
+                PacketId::SetClientFlags => {
+                    let mut w = ByteWriter::new();
+                    w.write_u32(0);
+                    let payload = w.into_bytes();
+                    let h =
+                        Header::new(PacketId::SetServerFlags, DeviceId(0), payload.len() as u32);
+                    stream.write_all(&h.serialize()).await.unwrap();
+                    stream.write_all(&payload).await.unwrap();
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Wait until the published snapshot reaches `gen` (or fail).
     async fn wait_generation(shared: &Arc<SessionShared>, gen: u64) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -1720,40 +1757,7 @@ mod mock {
 
             // Complete the handshake: answer the protocol request,
             // then wait for SetClientFlags and send the server flags.
-            loop {
-                let (header, _body) =
-                    crate::session::framing::read_frame(&mut stream, MAX_PACKET_SIZE)
-                        .await
-                        .unwrap();
-                match header.packet_id {
-                    PacketId::RequestProtocolVersion => {
-                        let mut w = ByteWriter::new();
-                        w.write_u32(handshake::PROTOCOL_VERSION);
-                        let payload = w.into_bytes();
-                        let h = Header::new(
-                            PacketId::RequestProtocolVersion,
-                            DeviceId(0),
-                            payload.len() as u32,
-                        );
-                        stream.write_all(&h.serialize()).await.unwrap();
-                        stream.write_all(&payload).await.unwrap();
-                    }
-                    PacketId::SetClientFlags => {
-                        let mut w = ByteWriter::new();
-                        w.write_u32(0);
-                        let payload = w.into_bytes();
-                        let h = Header::new(
-                            PacketId::SetServerFlags,
-                            DeviceId(0),
-                            payload.len() as u32,
-                        );
-                        stream.write_all(&h.serialize()).await.unwrap();
-                        stream.write_all(&payload).await.unwrap();
-                        break;
-                    }
-                    _ => {}
-                }
-            }
+            serve_handshake(&mut stream).await;
 
             // Wait (bounded) for the replayed auto-ACK, answering the
             // controller-count request on the way. With the unified
@@ -1871,40 +1875,7 @@ mod mock {
 
             // Handshake: answer the protocol request, then the client
             // flags (same shape as the replay test above).
-            loop {
-                let (header, _body) =
-                    crate::session::framing::read_frame(&mut stream, MAX_PACKET_SIZE)
-                        .await
-                        .unwrap();
-                match header.packet_id {
-                    PacketId::RequestProtocolVersion => {
-                        let mut w = ByteWriter::new();
-                        w.write_u32(handshake::PROTOCOL_VERSION);
-                        let payload = w.into_bytes();
-                        let h = Header::new(
-                            PacketId::RequestProtocolVersion,
-                            DeviceId(0),
-                            payload.len() as u32,
-                        );
-                        stream.write_all(&h.serialize()).await.unwrap();
-                        stream.write_all(&payload).await.unwrap();
-                    }
-                    PacketId::SetClientFlags => {
-                        let mut w = ByteWriter::new();
-                        w.write_u32(0);
-                        let payload = w.into_bytes();
-                        let h = Header::new(
-                            PacketId::SetServerFlags,
-                            DeviceId(0),
-                            payload.len() as u32,
-                        );
-                        stream.write_all(&h.serialize()).await.unwrap();
-                        stream.write_all(&payload).await.unwrap();
-                        break;
-                    }
-                    _ => {}
-                }
-            }
+            serve_handshake(&mut stream).await;
 
             // The initial sync (connect_and_sync) sends
             // RequestControllerCount; answer it with an empty list,
@@ -2016,40 +1987,7 @@ mod mock {
 
             // Handshake: answer the protocol request, then the client
             // flags (same shape as the replay test above).
-            loop {
-                let (header, _body) =
-                    crate::session::framing::read_frame(&mut stream, MAX_PACKET_SIZE)
-                        .await
-                        .unwrap();
-                match header.packet_id {
-                    PacketId::RequestProtocolVersion => {
-                        let mut w = ByteWriter::new();
-                        w.write_u32(handshake::PROTOCOL_VERSION);
-                        let payload = w.into_bytes();
-                        let h = Header::new(
-                            PacketId::RequestProtocolVersion,
-                            DeviceId(0),
-                            payload.len() as u32,
-                        );
-                        stream.write_all(&h.serialize()).await.unwrap();
-                        stream.write_all(&payload).await.unwrap();
-                    }
-                    PacketId::SetClientFlags => {
-                        let mut w = ByteWriter::new();
-                        w.write_u32(0);
-                        let payload = w.into_bytes();
-                        let h = Header::new(
-                            PacketId::SetServerFlags,
-                            DeviceId(0),
-                            payload.len() as u32,
-                        );
-                        stream.write_all(&h.serialize()).await.unwrap();
-                        stream.write_all(&payload).await.unwrap();
-                        break;
-                    }
-                    _ => {}
-                }
-            }
+            serve_handshake(&mut stream).await;
 
             // Serve exactly ROUNDS schema requests with the real
             // server's reply shape: data frame immediately, then the
@@ -2152,40 +2090,7 @@ mod mock {
             let (mut stream, _) = listener.accept().await.unwrap();
 
             // Handshake (same shape as the replay test above).
-            loop {
-                let (header, _body) =
-                    crate::session::framing::read_frame(&mut stream, MAX_PACKET_SIZE)
-                        .await
-                        .unwrap();
-                match header.packet_id {
-                    PacketId::RequestProtocolVersion => {
-                        let mut w = ByteWriter::new();
-                        w.write_u32(handshake::PROTOCOL_VERSION);
-                        let payload = w.into_bytes();
-                        let h = Header::new(
-                            PacketId::RequestProtocolVersion,
-                            DeviceId(0),
-                            payload.len() as u32,
-                        );
-                        stream.write_all(&h.serialize()).await.unwrap();
-                        stream.write_all(&payload).await.unwrap();
-                    }
-                    PacketId::SetClientFlags => {
-                        let mut w = ByteWriter::new();
-                        w.write_u32(0);
-                        let payload = w.into_bytes();
-                        let h = Header::new(
-                            PacketId::SetServerFlags,
-                            DeviceId(0),
-                            payload.len() as u32,
-                        );
-                        stream.write_all(&h.serialize()).await.unwrap();
-                        stream.write_all(&payload).await.unwrap();
-                        break;
-                    }
-                    _ => {}
-                }
-            }
+            serve_handshake(&mut stream).await;
 
             async fn reply_descriptor(
                 stream: &mut tokio::net::TcpStream,
@@ -2343,40 +2248,7 @@ mod mock {
 
             // Handshake: answer the protocol request, then the client
             // flags (same shape as the replay test above).
-            loop {
-                let (header, _body) =
-                    crate::session::framing::read_frame(&mut stream, MAX_PACKET_SIZE)
-                        .await
-                        .unwrap();
-                match header.packet_id {
-                    PacketId::RequestProtocolVersion => {
-                        let mut w = ByteWriter::new();
-                        w.write_u32(handshake::PROTOCOL_VERSION);
-                        let payload = w.into_bytes();
-                        let h = Header::new(
-                            PacketId::RequestProtocolVersion,
-                            DeviceId(0),
-                            payload.len() as u32,
-                        );
-                        stream.write_all(&h.serialize()).await.unwrap();
-                        stream.write_all(&payload).await.unwrap();
-                    }
-                    PacketId::SetClientFlags => {
-                        let mut w = ByteWriter::new();
-                        w.write_u32(0);
-                        let payload = w.into_bytes();
-                        let h = Header::new(
-                            PacketId::SetServerFlags,
-                            DeviceId(0),
-                            payload.len() as u32,
-                        );
-                        stream.write_all(&h.serialize()).await.unwrap();
-                        stream.write_all(&payload).await.unwrap();
-                        break;
-                    }
-                    _ => {}
-                }
-            }
+            serve_handshake(&mut stream).await;
 
             // Two batches of three descriptor requests (initial sync
             // + resync), each answered only once *all three* have
@@ -2463,40 +2335,7 @@ mod mock {
             let (mut stream, _) = listener.accept().await.unwrap();
 
             // Handshake (same shape as above).
-            loop {
-                let (header, _body) =
-                    crate::session::framing::read_frame(&mut stream, MAX_PACKET_SIZE)
-                        .await
-                        .unwrap();
-                match header.packet_id {
-                    PacketId::RequestProtocolVersion => {
-                        let mut w = ByteWriter::new();
-                        w.write_u32(handshake::PROTOCOL_VERSION);
-                        let payload = w.into_bytes();
-                        let h = Header::new(
-                            PacketId::RequestProtocolVersion,
-                            DeviceId(0),
-                            payload.len() as u32,
-                        );
-                        stream.write_all(&h.serialize()).await.unwrap();
-                        stream.write_all(&payload).await.unwrap();
-                    }
-                    PacketId::SetClientFlags => {
-                        let mut w = ByteWriter::new();
-                        w.write_u32(0);
-                        let payload = w.into_bytes();
-                        let h = Header::new(
-                            PacketId::SetServerFlags,
-                            DeviceId(0),
-                            payload.len() as u32,
-                        );
-                        stream.write_all(&h.serialize()).await.unwrap();
-                        stream.write_all(&payload).await.unwrap();
-                        break;
-                    }
-                    _ => {}
-                }
-            }
+            serve_handshake(&mut stream).await;
 
             // Round 0 (initial sync): both devices answer validly with
             // the names the test asserts after rollback. Round 1
