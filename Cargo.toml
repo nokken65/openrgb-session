@@ -44,7 +44,7 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "signal"
 # CI job. Bump together with the MSRV. (tokio itself is pinned in
 # Cargo.lock — 1.54+ requires rustc 1.85 — not here, to keep the library
 # constraint loose for downstream users.)
-proptest = "~1.8"
+proptest = "~1.12"
 serde_json = "1"
 # Protocol/actor benchmarks. Pinned to 0.7 — criterion 0.8
 # raises its rust-version to 1.86, above our MSRV 1.81 (CI compiles all
