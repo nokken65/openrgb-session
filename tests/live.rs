@@ -589,10 +589,13 @@ async fn live_resync_fingerprints_stable() {
         before.iter().map(|(_, fp)| fp.as_str()).collect::<Vec<_>>()
     );
 
-    // Trigger rescan and wait for completion.
+    // Trigger rescan and wait for completion. Subscribe *before* the
+    // rescan: the command is fire-and-forget, detection events can start
+    // firing the instant it is processed, and the broadcast channel
+    // doesn't replay.
+    let mut stream = client.event_stream();
     client.rescan_devices().await.unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let mut stream = client.event_stream();
     let mut complete = false;
     while tokio::time::Instant::now() < deadline && !complete {
         let ev = tokio::select! {
