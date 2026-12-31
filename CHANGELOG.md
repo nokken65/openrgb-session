@@ -5,11 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keep-a-changelog.org/),
 and this project follows [Conventional Commits](https://www.conventionalcommits.org/).
 
-## [unreleased]
+## [0.2.0] - 2026-12-31
+
+### 🚀 Features
+
+- **admin**: Surface network-unwritable settings sections
+
+### 🚜 Refactor
+
+- Use is_multiple_of for modulo checks
 
 ### 📚 Documentation
 
 - **readme**: Add crates.io and docs.rs badges
+- Add CHANGELOG.md and git-cliff configuration
+- **readme**: Add cargo add install snippet
+
+### ⚙️ Miscellaneous Tasks
+
+- Release v0.2.0
+
+### 💼 Other
+
+- Add dependabot config for cargo and github-actions
+- **deps**: Bump tokio from 1.53.5 to 1.55.0
+- **deps**: Bump criterion from 0.7.0 to 0.8.2
+- **deps**: Bump proptest from 1.8.0 to 1.12.0
+- **deps**: Bump actions/checkout from 5 to 7
+- Bump MSRV to 1.88 [**breaking**]
 
 ## [0.1.0] - 2026-12-30
 
@@ -29,7 +52,7 @@ and this project follows [Conventional Commits](https://www.conventionalcommits.
 - **client**: Stale-layout tracking for resize_zone + set_all_leds safety
 - **client**: Load_profile_and_refresh waits for confirmation, no forced custom mode
 - **client**: Reconnect state invalidation + graceful close()
-- **client**: Add public set_request_timeout API
+- **client**: Add public set_request_timeout API (M-6)
 - Mark Error/ProtocolError/ClientError as non_exhaustive [**breaking**]
 - Migrate to session actor architecture [**breaking**]
 - **session**: Make SessionConfig constructible from external crates
@@ -52,27 +75,29 @@ and this project follows [Conventional Commits](https://www.conventionalcommits.
 - Parse error logging, gitignore, overflow warnings, HSV docs
 - **client**: Bound event queue length under sustained overflow
 - **client**: Clear in-flight table on reader death
-- **events**: Align SignalUpdate data_size check with self-inclusive convention
+- **events**: Align SignalUpdate data_size check with self-inclusive convention (M-4)
 - **connection**: Poison in-flight key on timeout to prevent late reply misrouting
-- **connection**: Add write deadlines on all write paths
-- **client**: Validate geometry/addressing bounds before sending
-- **protocol**: Replace as-casts with checked casts in serializers
-- **protocol**: ModeData range validation order + parse-time clamping
-- **protocol**: Reject strings with internal NUL at parse time
-- **protocol**: MatrixMap checked_mul + corrected entry-limit docs
+- **connection**: Add write deadlines on all write paths (M-5)
+- **client**: Validate geometry/addressing bounds before sending (M-7)
+- **protocol**: Replace as-casts with checked casts in serializers (L-1)
+- **protocol**: ModeData range validation order + parse-time clamping (L-2, L-3)
+- **protocol**: Reject strings with internal NUL at parse time (L-4)
+- **protocol**: MatrixMap checked_mul + corrected entry-limit docs (L-5)
 - Precise error diagnostics — InvalidLength, NegativeValue, ServerRejected details [**breaking**]
-- **client**: Apply_server_state uses PacketId enum + updates server_flags
-- **protocol**: Device_info/plugin parsers validate data_size
-- **events**: Doctest match arm for non_exhaustive SignalUpdatePayload
-- **connection**: Poison connection on write failure to prevent framing desync
-- **connection**: Poison on write cancellation, tombstone timed-out slots, preserve Lagged counts
-- **config**: Strict u32-domain bounds check in resize_zone
-- **client**: Preserve set_request_timeout across reconnect
+- **client**: Apply_server_state uses PacketId enum + updates server_flags (L-9)
+- L-10, L-11, L-12 batch
+- **protocol**: Device_info/plugin parsers validate data_size (L-13)
+- L-16 cosmetics batch
+- **events**: Doctest match arm for non_exhaustive SignalUpdatePayload (L-12 follow-up)
+- **connection**: Poison connection on write failure to prevent framing desync (H-2)
+- **connection**: Poison on write cancellation, tombstone timed-out slots, preserve Lagged counts (R-1, R-2, R-3, R-4)
+- **config**: Strict u32-domain bounds check in resize_zone (R-5)
+- **client**: Preserve set_request_timeout across reconnect (R-6)
 - **color**: Sanitize non-finite inputs in from_hsv/lerp
-- **protocol**: Check profile data_size and guard ControllerList count
-- Make ModeData clamp observable and verify string NUL rejection in proptest
-- **connection**: Poison on write_raw I/O error; skip auto-ack when poisoned
-- **connection**: Tombstone cancelled slots and bound tombstone lifetime with TTL
+- **protocol**: Check profile data_size and guard ControllerList count (R-9)
+- Make ModeData clamp observable and verify string NUL rejection in proptest (R-12, R-13)
+- **connection**: Poison on write_raw I/O error; skip auto-ack when poisoned (N-1, N-2)
+- **connection**: Tombstone cancelled slots and bound tombstone lifetime with TTL (N-3, N-4)
 - Minor robustness fixes across connection and event queue
 - Minor parser and color-policy cleanups
 - Request-deadline tombstones, event-queue guards, parser cleanups
@@ -162,8 +187,8 @@ and this project follows [Conventional Commits](https://www.conventionalcommits.
 - Fix broken doc link; internal review notes updated
 - NaN behavior for Color::from_hsv/lerp + serde error-chain loss
 - Fix all 13 rustdoc warnings (links to private items, redundant targets)
-- Remove duplicate doc summaries and stale header.rs comment
-- Add Connection semantics section to README
+- Remove duplicate doc summaries and stale header.rs comment (R-11)
+- Add Connection semantics section to README (R-15)
 - Strip dangling internal references from comments
 - **ci**: Drop a dangling internal reference from the audit job comment
 - **readme**: Disclose that the entire codebase is AI/LLM-generated
@@ -236,7 +261,7 @@ and this project follows [Conventional Commits](https://www.conventionalcommits.
 
 - Add i686 target matrix and non-blocking cast_possible_truncation report
 - Add blocking cargo-audit job for dependency advisories
-- Enable -W cast_possible_truncation in the non-blocking report
+- Enable -W cast_possible_truncation in the non-blocking report (R-10)
 - The mode generator sometimes inverts the min/max range
 - Drop the finding-ID prefix from the audit job comment
 - Make the cast-report comment self-contained
