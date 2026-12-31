@@ -158,10 +158,12 @@ pub enum ProtocolError {
         value: i64,
     },
 
-    /// Server-provided JSON did not deserialize into the requested type.
+    /// Server-provided JSON did not deserialize into the expected shape.
     ///
-    /// Produced by [`get_settings_typed`](crate::session::Client::get_settings_typed)
-    /// when the payload for `key` doesn't match the caller's `T`.
+    /// Produced by the `serde`-gated settings helpers
+    /// ([`get_settings_typed`](crate::session::Client::get_settings_typed),
+    /// [`network_writable_sections`](crate::session::Client::network_writable_sections))
+    /// when a server payload doesn't match what the caller expects.
     #[cfg(feature = "serde")]
     #[error("settings JSON for '{0}' is invalid: {1}")]
     InvalidJson(String, String),

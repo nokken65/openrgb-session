@@ -9,6 +9,9 @@
 
 use std::time::Duration;
 
+#[cfg(feature = "serde")]
+use std::collections::BTreeMap;
+
 use crate::consts::server_flag;
 use crate::events::Event;
 use crate::protocol::packets::{
@@ -235,6 +238,14 @@ impl Client {
     }
 
     /// Read the JSON schema for a settings key.
+    ///
+    /// The empty key returns the *root* schema: the whole settings
+    /// schema, including each section's `local_only` and `ignore_filter`
+    /// flags. Per-section schemas carry only that section's
+    /// `properties`, so the root schema is the only place a network
+    /// client can see which sections the server refuses to write; the
+    /// `serde`-gated `network_writable_sections` helper summarizes it
+    /// per section.
     pub async fn get_settings_schema(&self, key: &str) -> Result<String, Error> {
         let mut w = ByteWriter::new();
         settings::serialize_settings_key(key, &mut w)?;
@@ -245,7 +256,39 @@ impl Client {
         parse_null_terminated(&resp).map_err(Error::Protocol)
     }
 
+    /// Which settings sections can be written over the network.
+    ///
+    /// The server registers some settings sections as *local-only*:
+    /// writes to them are dropped even by a local client, silently —
+    /// the server still ACKs the packet with OK, so a write that looks
+    /// successful changes nothing. The `Server` section (holding
+    /// `default_host`/`default_port`) is local-only by design: letting
+    /// the network re-point the server would be a hijack vector.
+    ///
+    /// UIs that offer settings editing should consult this map first and
+    /// skip unwritable sections instead of rendering dead controls.
+    ///
+    /// Reads the root schema (the empty key of
+    /// [`get_settings_schema`](Self::get_settings_schema)) and maps each
+    /// section to `!local_only`. One round-trip, no caching.
+    ///
+    /// Requires the `serde` feature (parses the schema with `serde_json`).
+    #[cfg(feature = "serde")]
+    pub async fn network_writable_sections(&self) -> Result<BTreeMap<String, bool>, Error> {
+        let schema = self.get_settings_schema("").await?;
+        parse_writable_sections(&schema)
+    }
+
     /// Replace settings (JSON string). Requires local client status.
+    ///
+    /// Local client status is necessary but not sufficient: the server
+    /// also drops writes to sections it registered as *local-only*
+    /// (e.g. `Server`). Such writes are dropped silently — the server
+    /// still ACKs the packet with OK, so `Ok(())` here only means the
+    /// frame was sent. The flag is visible only in the root schema from
+    /// [`get_settings_schema`](Self::get_settings_schema) with an empty
+    /// key; the `serde`-gated `network_writable_sections` helper
+    /// summarizes it per section.
     pub async fn set_settings(&self, json: &str) -> Result<(), Error> {
         self.require_local_client()?;
         let mut w = ByteWriter::new();
@@ -256,6 +299,10 @@ impl Client {
     }
 
     /// Merge-patch settings (JSON string). Requires local client status.
+    ///
+    /// Same silent-drop caveat as [`set_settings`](Self::set_settings):
+    /// sections registered as local-only on the server refuse network
+    /// writes even from a local client, without an error.
     pub async fn modify_settings(&self, json: &str) -> Result<(), Error> {
         self.require_local_client()?;
         let mut w = ByteWriter::new();
@@ -266,6 +313,11 @@ impl Client {
     }
 
     /// Persist settings to disk. Requires local client status.
+    ///
+    /// This only flushes what the server already holds: values in
+    /// local-only sections (see [`modify_settings`](Self::modify_settings))
+    /// cannot be changed over the network, so they are never affected by
+    /// a save.
     pub async fn save_settings(&self) -> Result<(), Error> {
         self.require_local_client()?;
         self.send_control(PacketId::SaveSettings, DeviceId(0), Vec::new(), None)
@@ -416,4 +468,70 @@ pub struct I2cBusInfo {
     /// the payload's declared `data_size`, so trailing bytes beyond what
     /// the server accounted for are not surfaced as entries.
     pub raw: Vec<u8>,
+}
+
+/// Map each section of the root settings schema to whether it can be
+/// written over the network (`!local_only`).
+///
+/// The root schema is a JSON object keyed by section name; each value
+/// carries that section's schema, including the `local_only` flag that
+/// per-section schemas omit. A missing flag means writable.
+#[cfg(feature = "serde")]
+fn parse_writable_sections(schema: &str) -> Result<BTreeMap<String, bool>, Error> {
+    let invalid = |msg: String| {
+        Error::Protocol(crate::error::ProtocolError::InvalidJson(
+            "settings_schema".to_string(),
+            msg,
+        ))
+    };
+    let value: serde_json::Value =
+        serde_json::from_str(schema).map_err(|e| invalid(e.to_string()))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| invalid("root schema is not a JSON object".to_string()))?;
+    let mut out = BTreeMap::new();
+    for (section, section_schema) in obj {
+        let local_only = section_schema
+            .get("local_only")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        out.insert(section.clone(), !local_only);
+    }
+    Ok(out)
+}
+
+#[cfg(all(test, feature = "serde"))]
+mod tests {
+    use super::parse_writable_sections;
+
+    #[test]
+    fn maps_section_flags_to_writability() {
+        let schema = r#"{
+            "Detectors": {"local_only": false, "ignore_filter": true},
+            "LogManager": {"local_only": false, "ignore_filter": false},
+            "Server": {"local_only": true, "ignore_filter": false}
+        }"#;
+        let map = parse_writable_sections(schema).unwrap();
+        assert_eq!(
+            map.into_iter().collect::<Vec<_>>(),
+            vec![
+                ("Detectors".to_string(), true),
+                ("LogManager".to_string(), true),
+                ("Server".to_string(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_flag_means_writable() {
+        let map = parse_writable_sections(r#"{"Server": {"properties": {}}}"#).unwrap();
+        assert_eq!(map.get("Server"), Some(&true));
+    }
+
+    #[test]
+    fn rejects_malformed_schemas() {
+        assert!(parse_writable_sections("not json").is_err());
+        assert!(parse_writable_sections("[]").is_err());
+        assert!(parse_writable_sections("null").is_err());
+    }
 }

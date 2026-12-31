@@ -683,6 +683,20 @@ async fn live_settings_manager_roundtrip() {
     assert_ne!(server_schema, "null", "Server section schema is null");
     assert!(!server_schema.is_empty());
 
+    // The writable-sections helper reads the root schema; Server must
+    // come back unwritable (it holds default_host/default_port and is
+    // registered local-only — network writes to it are silently
+    // dropped). If this ever flips, the library docs need updating.
+    #[cfg(feature = "serde")]
+    {
+        let writable = client.network_writable_sections().await.unwrap();
+        println!("live: network-writable sections: {writable:?}");
+        assert!(!writable.is_empty(), "writable-sections map is empty");
+        if let Some(server) = writable.get("Server") {
+            assert!(!server, "Server section is reported writable");
+        }
+    }
+
     // Reading a section may return "null" if no override was saved — that's valid.
     let server_val = client.get_settings("Server").await.unwrap();
     println!(
