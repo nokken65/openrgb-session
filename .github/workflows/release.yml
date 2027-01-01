@@ -46,7 +46,20 @@ jobs:
       - name: Publish to crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish --locked
+        run: |
+          crate_name=$(grep -m1 '^name' Cargo.toml | cut -d'"' -f2)
+          crate_version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          # A version already on crates.io means the publish goal is met;
+          # skipping it lets a re-run finish the release step instead of
+          # dying on "already exists". The tag/version check above
+          # guarantees this is the version the tag names.
+          if curl -sf -A "openrgb-session-release" \
+            "https://crates.io/api/v1/crates/${crate_name}/${crate_version}" \
+            > /dev/null; then
+            echo "${crate_name} ${crate_version} is already on crates.io — skipping publish"
+          else
+            cargo publish --locked
+          fi
 
       - name: Create GitHub release
         env:
