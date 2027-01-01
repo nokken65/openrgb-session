@@ -455,7 +455,7 @@ impl Client {
     }
 }
 
-/// Result of [`Client::i2c_bus_info`](Self::i2c_bus_info).
+/// Result of [`Client::i2c_bus_info`](crate::Client::i2c_bus_info).
 ///
 /// The per-entry layout is undocumented in the SDK, so the payload is
 /// exposed as raw bytes plus the wire-level entry count.
