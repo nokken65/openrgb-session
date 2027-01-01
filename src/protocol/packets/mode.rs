@@ -362,4 +362,74 @@ mod tests {
             other => panic!("expected OutOfRange, got {other:?}"),
         }
     }
+
+    /// The serde JSON shape is part of the public contract — downstream
+    /// consumers persist and cache `ModeData`. Pin the field names, the
+    /// snake_case `color_mode` spelling and the colors encoding, and
+    /// round-trip both the empty and non-empty color cases.
+    #[cfg(feature = "serde")]
+    mod serde_roundtrip {
+        use super::*;
+
+        fn sample(colors: Vec<Color>) -> ModeData {
+            ModeData {
+                name: "Static".into(),
+                flags: 4096,
+                speed_min: 0,
+                speed_max: 100,
+                brightness_min: 0,
+                brightness_max: 100,
+                colors_min: 1,
+                colors_max: 3,
+                speed: 50,
+                brightness: 75,
+                direction: 1,
+                color_mode: ColorMode::PerLed,
+                colors,
+            }
+        }
+
+        #[test]
+        fn pins_json_shape_and_roundtrips_colors() {
+            let mode = sample(vec![Color::new(255, 0, 0), Color::new(0, 255, 0)]);
+            let json = serde_json::to_string(&mode).unwrap();
+            // Field order follows the struct declaration; `color_mode`
+            // snake_case; colors are `{r, g, b}` objects.
+            assert_eq!(
+                json,
+                r#"{"name":"Static","flags":4096,"speed_min":0,"speed_max":100,"brightness_min":0,"brightness_max":100,"colors_min":1,"colors_max":3,"speed":50,"brightness":75,"direction":1,"color_mode":"per_led","colors":[{"r":255,"g":0,"b":0},{"r":0,"g":255,"b":0}]}"#
+            );
+            let back: ModeData = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, mode);
+        }
+
+        #[test]
+        fn empty_colors_encode_as_empty_array() {
+            let mode = sample(vec![]);
+            let json = serde_json::to_string(&mode).unwrap();
+            assert!(
+                json.contains(r#""colors":[]"#),
+                "expected empty colors array, got {json}"
+            );
+            let back: ModeData = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, mode);
+        }
+
+        #[test]
+        fn color_mode_variants_roundtrip() {
+            for color_mode in [
+                ColorMode::None,
+                ColorMode::PerLed,
+                ColorMode::ModeSpecific,
+                ColorMode::Random,
+                ColorMode::Other(42),
+            ] {
+                let mut mode = sample(vec![]);
+                mode.color_mode = color_mode;
+                let json = serde_json::to_string(&mode).unwrap();
+                let back: ModeData = serde_json::from_str(&json).unwrap();
+                assert_eq!(back.color_mode, color_mode, "via {json}");
+            }
+        }
+    }
 }
