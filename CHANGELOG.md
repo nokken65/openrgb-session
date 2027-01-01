@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keep-a-changelog.org/),
 and this project follows [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [0.3.0] - 2027-01-01
+
+### 🚀 Features
+
+- **session**: Report profile-load confirmation status [**breaking**]
+- **test-utils**: Serve profile and settings admin packets
+
+### 🐛 Bug Fixes
+
+- **session**: Export I2cBusInfo from the crate root
+
+### 📚 Documentation
+
+- Add changelog for v0.2.0
+
+### 🧪 Testing
+
+- Pin ModeData serde JSON shape
+
+### ⚙️ Miscellaneous Tasks
+
+- Release v0.3.0
+
 ## [0.2.0] - 2026-12-31
 
 ### 🚀 Features
