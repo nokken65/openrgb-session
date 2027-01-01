@@ -78,6 +78,14 @@ pub struct SessionConfig {
     /// seconds) would otherwise stretch the drain — and with it the
     /// actor loop — indefinitely. Expiry is a session fault.
     pub drain_timeout: Duration,
+    /// How long the profile-load helpers
+    /// ([`load_profile_and_refresh`](crate::session::Client::load_profile_and_refresh)
+    /// and
+    /// [`load_profile_and_force_custom`](crate::session::Client::load_profile_and_force_custom))
+    /// wait for the server's profile-load confirmation (`ProfileLoaded`
+    /// / `ActiveProfileChanged`) before falling back to a best-effort
+    /// re-sync. Defaults to 5 seconds.
+    pub profile_load_timeout: Duration,
     /// Broadcast capacity for event notifications.
     pub event_capacity: usize,
     /// Budget for [`close`](crate::session::Client::close): how long the
@@ -166,6 +174,13 @@ impl SessionConfig {
         self
     }
 
+    /// Set the profile-load confirmation budget (see
+    /// [`profile_load_timeout`](Self::profile_load_timeout)).
+    pub fn with_profile_load_timeout(mut self, d: Duration) -> Self {
+        self.profile_load_timeout = d;
+        self
+    }
+
     /// Set the event broadcast capacity.
     pub fn with_event_capacity(mut self, capacity: usize) -> Self {
         self.event_capacity = capacity;
@@ -214,6 +229,7 @@ impl Default for SessionConfig {
             drain_timeout: Duration::from_secs(30),
             event_capacity: DEFAULT_EVENT_CAPACITY,
             close_timeout: Duration::from_secs(5),
+            profile_load_timeout: Duration::from_secs(5),
             max_frame_size: MAX_PACKET_SIZE,
             command_capacity: DEFAULT_COMMAND_CAPACITY,
             auto_reconnect: true,

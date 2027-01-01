@@ -39,7 +39,8 @@ pub use protocol::{
 };
 pub use session::{
     Addr, Client, Error, EventStream, FaultSnapshot, Freshness, I2cBusInfo, LookupError,
-    RefreshReport, SessionConfig, SessionFault, Snapshot, StatsSnapshot, ValidationError,
+    ProfileLoadStatus, RefreshReport, SessionConfig, SessionFault, Snapshot, StatsSnapshot,
+    ValidationError,
 };
 
 #[cfg(feature = "test-utils")]

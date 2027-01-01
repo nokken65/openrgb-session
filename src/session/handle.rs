@@ -35,8 +35,12 @@ pub struct Client {
     /// commands without limit.
     cmd_tx: mpsc::Sender<Command>,
     /// Configuration the session was created with; `close()` reads
-    /// `close_timeout` from it, `Debug` prints the identity fields.
-    cfg: SessionConfig,
+    /// `close_timeout` from it, the profile-load helpers read
+    /// `profile_load_timeout`, and `Debug` prints the identity fields.
+    ///
+    /// `pub(crate)` because the sibling handle modules (`handle_admin`
+    /// and friends) read their knobs from it.
+    pub(crate) cfg: SessionConfig,
 }
 
 impl std::fmt::Debug for Client {

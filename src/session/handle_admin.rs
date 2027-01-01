@@ -23,11 +23,6 @@ use crate::protocol::{ByteReader, ByteWriter, DeviceId, PacketId};
 use crate::session::errors::{Error, ValidationError};
 use crate::session::handle::{Client, EventStream};
 
-/// How long profile-load helpers wait for the server's confirmation
-/// (`ProfileLoaded` / `ActiveProfileChanged`) before re-syncing
-/// best-effort.
-const PROFILE_LOAD_TIMEOUT: Duration = Duration::from_secs(5);
-
 impl Client {
     /// Whether the server granted local-client status.
     ///
@@ -88,19 +83,23 @@ impl Client {
     /// Subscribes to events *before* the request goes out — the
     /// broadcast has no replay, so subscribing afterwards could miss
     /// the confirmation and burn the whole timeout for nothing. Then
-    /// waits (up to a bounded 5-second timeout) for the server's
-    /// `ProfileLoaded` / `ActiveProfileChanged` confirmation, and
-    /// finally re-fetches every controller descriptor in one
-    /// pipelined batch (~1×RTT for the whole set). Events consumed
-    /// while waiting are already applied to the snapshot by the
-    /// actor.
+    /// waits (up to [`crate::SessionConfig::profile_load_timeout`], 5s
+    /// by default) for the server's `ProfileLoaded` /
+    /// `ActiveProfileChanged` confirmation, and finally re-fetches
+    /// every controller descriptor in one pipelined batch (~1×RTT for
+    /// the whole set). Events consumed while waiting are already
+    /// applied to the snapshot by the actor.
     ///
     /// Per-device re-fetch problems are reported in the log (healthy
     /// devices are still cached); a session fault propagates.
-    pub async fn load_profile_and_refresh(&self, name: &str) -> Result<(), Error> {
+    ///
+    /// The re-sync runs regardless of the confirmation outcome — the
+    /// returned [`ProfileLoadStatus`] reports whether the server
+    /// confirmed the load in time.
+    pub async fn load_profile_and_refresh(&self, name: &str) -> Result<ProfileLoadStatus, Error> {
         let mut stream = self.event_stream();
         self.send_load_profile(name).await?;
-        self.wait_for_profile_confirmation(&mut stream).await;
+        let status = self.wait_for_profile_confirmation(&mut stream).await;
         // Re-fetch every known descriptor so the snapshot reflects the
         // profile's state.
         let ids: Vec<DeviceId> = self.device_ids().to_vec();
@@ -108,19 +107,22 @@ impl Client {
         for (id, e) in &failed {
             log::warn!("profile refresh: descriptor re-fetch failed for {id:?}: {e}");
         }
-        Ok(())
+        Ok(status)
     }
 
     /// [`load_profile_and_refresh`](Self::load_profile_and_refresh)
     /// followed by switching every controller to custom mode — for callers
     /// that write LEDs directly afterwards.
-    pub async fn load_profile_and_force_custom(&self, name: &str) -> Result<(), Error> {
-        self.load_profile_and_refresh(name).await?;
+    pub async fn load_profile_and_force_custom(
+        &self,
+        name: &str,
+    ) -> Result<ProfileLoadStatus, Error> {
+        let status = self.load_profile_and_refresh(name).await?;
         let ids: Vec<DeviceId> = self.device_ids().to_vec();
         for id in ids {
             self.set_custom_mode(id).await?;
         }
-        Ok(())
+        Ok(status)
     }
 
     /// Fire-and-forget part of profile loading, shared by both entry points.
@@ -140,17 +142,19 @@ impl Client {
     /// send and the stream creation would be lost, and the wait would
     /// burn its whole timeout for nothing.
     ///
-    /// Returns `true` when `ProfileLoaded` or `ActiveProfileChanged`
-    /// arrived within [`PROFILE_LOAD_TIMEOUT`]. Other events don't count
-    /// as confirmation; a timeout logs a warning and returns `false` —
-    /// the caller may still re-sync on a best-effort basis.
-    async fn wait_for_profile_confirmation(&self, stream: &mut EventStream) -> bool {
-        let deadline = tokio::time::Instant::now() + PROFILE_LOAD_TIMEOUT;
+    /// Returns [`ProfileLoadStatus::Confirmed`] when `ProfileLoaded` or
+    /// `ActiveProfileChanged` arrived within
+    /// [`crate::SessionConfig::profile_load_timeout`]. Other events
+    /// don't count as confirmation; a timeout (or a closed event
+    /// channel) logs a warning and yields [`ProfileLoadStatus::TimedOut`]
+    /// — the caller may still re-sync on a best-effort basis.
+    async fn wait_for_profile_confirmation(&self, stream: &mut EventStream) -> ProfileLoadStatus {
+        let deadline = tokio::time::Instant::now() + self.cfg.profile_load_timeout;
         loop {
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 log::warn!("timed out waiting for profile-load confirmation");
-                return false;
+                return ProfileLoadStatus::TimedOut;
             }
             let sleep = tokio::time::sleep_until(deadline.min(now + Duration::from_millis(100)));
             tokio::pin!(sleep);
@@ -158,7 +162,7 @@ impl Client {
                 ev = stream.next() => {
                     match ev {
                         Ok(Event::ProfileLoaded(_)) | Ok(Event::ActiveProfileChanged(_)) => {
-                            return true;
+                            return ProfileLoadStatus::Confirmed;
                         }
                         // Anything else — including the Lagged marker,
                         // whose dropped slots are not a confirmation —
@@ -166,13 +170,13 @@ impl Client {
                         // means the event channel closed and the session
                         // is gone.
                         Ok(_) => continue,
-                        Err(_) => return false,
+                        Err(_) => return ProfileLoadStatus::TimedOut,
                     }
                 }
                 _ = &mut sleep => {
                     if tokio::time::Instant::now() >= deadline {
                         log::warn!("timed out waiting for profile-load confirmation");
-                        return false;
+                        return ProfileLoadStatus::TimedOut;
                     }
                 }
             }
@@ -453,6 +457,25 @@ impl Client {
             .await?;
         device_info::parse_usb_serial_ports(&payload).map_err(Error::Protocol)
     }
+}
+
+/// Whether the server confirmed a profile load in time.
+///
+/// Returned by [`Client::load_profile_and_refresh`] and
+/// [`Client::load_profile_and_force_custom`]: the descriptor re-sync
+/// runs either way, so a timeout is not an error — the caller decides
+/// whether an unconfirmed load matters for its use case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProfileLoadStatus {
+    /// The server sent `ProfileLoaded` / `ActiveProfileChanged` within
+    /// [`crate::SessionConfig::profile_load_timeout`].
+    Confirmed,
+    /// No confirmation arrived within
+    /// [`crate::SessionConfig::profile_load_timeout`], or the session's
+    /// event channel closed first. The re-sync still ran, on a
+    /// best-effort basis.
+    TimedOut,
 }
 
 /// Result of [`Client::i2c_bus_info`](crate::Client::i2c_bus_info).

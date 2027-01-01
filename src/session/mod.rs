@@ -81,5 +81,5 @@ pub use errors::{Error, Op, SessionFault, ValidationError};
 pub use stats::{FaultSnapshot, StatsSnapshot};
 
 pub use handle::{Client, EventStream, LookupError, RefreshReport};
-pub use handle_admin::I2cBusInfo;
+pub use handle_admin::{I2cBusInfo, ProfileLoadStatus};
 pub use snapshot::{Freshness, Snapshot};
