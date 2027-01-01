@@ -1,6 +1,6 @@
 [package]
 name = "openrgb-session"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 # Set to the highest rust-version among current dependencies: tokio 1.54+
 # requires 1.85, criterion 0.8 requires 1.86, proptest 1.12 requires 1.88.
