@@ -1,6 +1,12 @@
 # git-cliff configuration — https://git-cliff.org/docs/configuration
-# Regenerate the changelog with:
-#   git-cliff --config cliff.toml --tag <tag> --output CHANGELOG.md
+#
+# The v0.1.0 section of CHANGELOG.md is hand-curated: the early commit
+# subjects carry internal identifiers that mean nothing to
+# outside readers, and a full regeneration would put them back.
+# At a tagged commit, generate only the new release section and insert
+# it below the file header (dropping the "# Changelog" preamble):
+#   git-cliff --config cliff.toml --latest --output section.md
+#   awk '/^## \[/{f=1} f' section.md   # then paste below the header
 
 [changelog]
 header = """# Changelog
