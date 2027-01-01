@@ -34,7 +34,9 @@ use tokio::task::JoinHandle;
 
 use crate::consts::server_flag;
 use crate::events::signal_reason;
-use crate::protocol::packets::{ControllerData, ControllerList};
+use crate::protocol::packets::{
+    parse_null_terminated, serialize_profile_list, ControllerData, ControllerList,
+};
 use crate::protocol::{
     ByteWriter, Color, ColorMode, DeviceId, Header, LedData, ModeData, PacketId, ZoneData,
     ZoneType, HEADER_SIZE,
@@ -239,6 +241,14 @@ struct MockStateInner {
     /// `SessionConfig::client_flags` put on the wire).
     client_flags: u32,
     received: Vec<(PacketId, DeviceId, usize)>,
+    /// Profiles stored server-side: name → profile JSON (OpenRGB
+    /// schema), in insertion order.
+    profiles: Vec<(String, serde_json::Value)>,
+    /// Name of the currently active profile (empty when none is
+    /// loaded).
+    active_profile: String,
+    /// Settings tree: top-level section key → value.
+    settings: serde_json::Map<String, serde_json::Value>,
 }
 
 impl MockState {
@@ -258,6 +268,9 @@ impl MockState {
                     | server_flag::LOCAL_CLIENT,
                 client_flags: 0,
                 received: Vec::new(),
+                profiles: Vec::new(),
+                active_profile: String::new(),
+                settings: serde_json::Map::new(),
             }),
         }
     }
@@ -353,6 +366,30 @@ impl MockState {
     pub async fn client_flags(&self) -> u32 {
         self.inner.lock().await.client_flags
     }
+
+    /// Pre-seed a profile: name → profile JSON. The mock stores it
+    /// verbatim and serves it back through the load/download handlers;
+    /// seeding an existing name replaces its JSON.
+    pub async fn add_profile(&self, name: &str, json: serde_json::Value) {
+        let mut inner = self.inner.lock().await;
+        insert_profile(&mut inner, name, json);
+    }
+
+    /// Seed top-level settings sections (merged into the settings
+    /// tree) — for tests that pre-populate server state.
+    pub async fn seed_settings(&self, json: serde_json::Value) {
+        let mut inner = self.inner.lock().await;
+        if let Some(obj) = json.as_object() {
+            for (key, value) in obj {
+                inner.settings.insert(key.clone(), value.clone());
+            }
+        }
+    }
+
+    /// Snapshot of the settings tree (top-level section key → value).
+    pub async fn settings(&self) -> serde_json::Value {
+        serde_json::Value::Object(self.inner.lock().await.settings.clone())
+    }
 }
 
 async fn server_loop(
@@ -401,45 +438,50 @@ async fn handle_connection(
                     payload.len(),
                 ));
 
-                if let Some((resp_id, resp_dev, resp_payload)) =
-                    handle_packet(&state, &header, &payload).await
-                {
-                    let mut w = current_write.lock().await;
-                    let Some(w) = w.as_mut() else { break };
+                let responses = handle_packet(&state, &header, &payload).await;
+                if responses.is_empty() {
+                    continue;
+                }
+                let mut w = current_write.lock().await;
+                let Some(w) = w.as_mut() else { break };
+                let mut closed = false;
+                for (resp_id, resp_dev, resp_payload) in responses {
                     let h = Header::new(resp_id, resp_dev, resp_payload.len() as u32);
-                    if w.write_all(&h.serialize()).await.is_err() {
-                        log::debug!("MockServer: client write failed, closing connection");
-                        break;
+                    let mut err = w.write_all(&h.serialize()).await.is_err();
+                    if !err && !resp_payload.is_empty() {
+                        err = w.write_all(&resp_payload).await.is_err();
                     }
-                    if !resp_payload.is_empty() && w.write_all(&resp_payload).await.is_err() {
-                        log::debug!("MockServer: client write failed, closing connection");
-                        break;
-                    }
-                    // The real server answers every steady-state data
-                    // reply with a completion Ack right behind it
-                    // (`[data][Ack]`), and the client's reply wait
-                    // reads it as part of the reply envelope. Mirror
-                    // that here so the mock exercises the production
-                    // path; the withhold-rejection path already
-                    // answers with an Ack and is not double-acked
-                    // (`resp_id` would be `PacketId::Ack`).
-                    let wants_ack = matches!(
-                        resp_id,
-                        PacketId::RequestControllerCount | PacketId::RequestControllerData
-                    );
-                    if wants_ack {
+                    if !err
+                        && matches!(
+                            resp_id,
+                            PacketId::RequestControllerCount | PacketId::RequestControllerData
+                        )
+                    {
+                        // The real server answers every steady-state
+                        // data reply with a completion Ack right behind
+                        // it (`[data][Ack]`), and the client's reply
+                        // wait reads it as part of the reply envelope.
+                        // Mirror that here so the mock exercises the
+                        // production path; admin packets carry their
+                        // own Ack (see `handle_packet`), and the
+                        // withhold-rejection path is itself an Ack —
+                        // neither is double-acked.
                         let mut aw = ByteWriter::new();
                         aw.write_u32(header.packet_id.as_raw());
                         aw.write_u32(0); // status ok
                         let ack = aw.into_bytes();
                         let ah = Header::new(PacketId::Ack, header.device_id, ack.len() as u32);
-                        if w.write_all(&ah.serialize()).await.is_err()
-                            || w.write_all(&ack).await.is_err()
-                        {
-                            log::debug!("MockServer: client write failed, closing connection");
-                            break;
-                        }
+                        err = w.write_all(&ah.serialize()).await.is_err()
+                            || w.write_all(&ack).await.is_err();
                     }
+                    if err {
+                        log::debug!("MockServer: client write failed, closing connection");
+                        closed = true;
+                        break;
+                    }
+                }
+                if closed {
+                    break;
                 }
             }
             Err(e) => {
@@ -472,21 +514,28 @@ async fn read_packet(read: &mut OwnedReadHalf) -> Result<(Header, Vec<u8>), std:
     Ok((header, payload))
 }
 
+/// Build the mock's response frames for an inbound packet.
+///
+/// Empty when the packet gets no answer (fire-and-forget writes,
+/// black-holed descriptors). Admin packets answer like the real
+/// server's admin queue: reply/push frames first in send order, then a
+/// completion Ack for the request — so the client's reply wait consumes
+/// the envelope instead of paying its deadline.
 async fn handle_packet(
     state: &Arc<MockState>,
     header: &Header,
     payload: &[u8],
-) -> Option<(PacketId, DeviceId, Vec<u8>)> {
+) -> Vec<(PacketId, DeviceId, Vec<u8>)> {
     let mut inner = state.inner.lock().await;
     match header.packet_id {
         PacketId::RequestProtocolVersion => {
             let mut w = ByteWriter::new();
             w.write_u32(inner.protocol_version);
-            Some((
+            vec![(
                 PacketId::RequestProtocolVersion,
                 DeviceId(0),
                 w.into_bytes(),
-            ))
+            )]
         }
         PacketId::SetClientFlags => {
             // Capture the client's capability flags so tests can
@@ -497,55 +546,299 @@ async fn handle_packet(
             }
             let mut w = ByteWriter::new();
             w.write_u32(inner.server_flags);
-            Some((PacketId::SetServerFlags, DeviceId(0), w.into_bytes()))
+            vec![(PacketId::SetServerFlags, DeviceId(0), w.into_bytes())]
         }
         PacketId::RequestControllerCount => {
             let list = ControllerList {
                 device_ids: inner.devices.iter().map(|(id, _)| *id).collect(),
             };
             let mut w = ByteWriter::new();
-            list.serialize(&mut w).ok()?;
-            Some((
+            if list.serialize(&mut w).is_err() {
+                return Vec::new();
+            }
+            vec![(
                 PacketId::RequestControllerCount,
                 DeviceId(0),
                 w.into_bytes(),
-            ))
+            )]
         }
         PacketId::RequestControllerData => {
             if inner.stalled_descriptors.contains(&header.device_id) {
                 // Black hole: no answer at all — only a client-side
                 // deadline can escape this.
-                return None;
+                return Vec::new();
             }
             if inner.withhold_descriptors.contains(&header.device_id) {
                 // Refuse the fetch with an error Ack, like a server that
                 // cannot supply the descriptor (status 1 = generic error).
-                let mut w = ByteWriter::new();
-                w.write_u32(header.packet_id.as_raw());
-                w.write_u32(1);
-                return Some((PacketId::Ack, header.device_id, w.into_bytes()));
+                return vec![admin_ack(header, 1)];
             }
-            let data = inner
+            let Some(data) = inner
                 .devices
                 .iter()
-                .find(|(id, _)| *id == header.device_id)?
-                .1
-                .clone();
+                .find(|(id, _)| *id == header.device_id)
+                .map(|(_, d)| d.clone())
+            else {
+                return Vec::new();
+            };
             // Colors are live state, not part of the descriptor: the
             // mock reports all-black, the same colors `mock_simple`
             // used to embed. Tests that care push colors through
             // `emit_signal_update_colors` instead.
             let colors = vec![Color::new(0, 0, 0); data.leds.len()];
             let mut w = ByteWriter::new();
-            data.serialize(&colors, &mut w).ok()?;
-            Some((
+            if data.serialize(&colors, &mut w).is_err() {
+                return Vec::new();
+            }
+            vec![(
                 PacketId::RequestControllerData,
                 header.device_id,
                 w.into_bytes(),
-            ))
+            )]
         }
+
+        // ── ProfileManager ──────────────────────────────────────────
+        // The real server's admin queue answers every request with a
+        // completion Ack; pushes go out before it, in send order.
+        // `ProfileAboutToLoad` is deliberately not emitted: the client
+        // would auto-ACK it, adding inbound traffic the mock has no use
+        // for.
+        PacketId::RequestProfileList => {
+            let Some(list) = profile_list_payload(&inner) else {
+                return Vec::new();
+            };
+            vec![
+                (PacketId::RequestProfileList, DeviceId(0), list),
+                admin_ack(header, 0),
+            ]
+        }
+        PacketId::RequestSaveProfile => {
+            // The mock has no live state to serialize into a profile;
+            // store a placeholder object so the name lands in the list.
+            let name = string_payload(payload);
+            insert_profile(&mut inner, &name, serde_json::json!({}));
+            vec![admin_ack(header, 0)]
+        }
+        PacketId::RequestLoadProfile => {
+            let name = string_payload(payload);
+            // Clone the found JSON up front so the borrow of `inner`
+            // ends before the mutation below.
+            let found = inner
+                .profiles
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, json)| json.clone());
+            match found {
+                Some(json) => {
+                    inner.active_profile = name.clone();
+                    vec![
+                        (
+                            PacketId::ProfileLoaded,
+                            DeviceId(0),
+                            nul_terminated(&json.to_string()),
+                        ),
+                        (
+                            PacketId::ActiveProfileChanged,
+                            DeviceId(0),
+                            nul_terminated(&name),
+                        ),
+                        admin_ack(header, 0),
+                    ]
+                }
+                // Unknown profile: the real server answers with an
+                // instant error Ack (status 5 = invalid data) and no
+                // push frames.
+                None => vec![admin_ack(header, 5)],
+            }
+        }
+        PacketId::RequestDeleteProfile => {
+            let name = string_payload(payload);
+            inner.profiles.retain(|(n, _)| *n != name);
+            let Some(list) = profile_list_payload(&inner) else {
+                return Vec::new();
+            };
+            vec![
+                (PacketId::ProfileListUpdated, DeviceId(0), list),
+                admin_ack(header, 0),
+            ]
+        }
+        PacketId::UploadProfile => {
+            // Like the real server's SaveProfileFromJSON: the blob must
+            // be a JSON object carrying `profile_name`, which becomes
+            // the stored name; anything else is rejected.
+            let text = string_payload(payload);
+            let value = serde_json::from_str::<serde_json::Value>(&text).ok();
+            let name = value
+                .as_ref()
+                .and_then(|v| v.get("profile_name"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            match (name, value) {
+                (Some(name), Some(value)) => {
+                    insert_profile(&mut inner, &name, value);
+                    vec![admin_ack(header, 0)]
+                }
+                _ => vec![admin_ack(header, 5)],
+            }
+        }
+        PacketId::DownloadProfile => {
+            let name = string_payload(payload);
+            match inner.profiles.iter().find(|(n, _)| *n == name) {
+                Some((_, json)) => vec![
+                    (
+                        PacketId::DownloadProfile,
+                        DeviceId(0),
+                        nul_terminated(&json.to_string()),
+                    ),
+                    admin_ack(header, 0),
+                ],
+                None => vec![admin_ack(header, 5)],
+            }
+        }
+        PacketId::GetActiveProfile => vec![
+            (
+                PacketId::GetActiveProfile,
+                DeviceId(0),
+                nul_terminated(&inner.active_profile),
+            ),
+            admin_ack(header, 0),
+        ],
+        PacketId::ClearActiveProfile => {
+            inner.active_profile = String::new();
+            vec![admin_ack(header, 0)]
+        }
+
+        // ── SettingsManager ─────────────────────────────────────────
+        PacketId::GetSettings => {
+            let key = string_payload(payload);
+            // Missing keys read back as JSON `null`, like the real
+            // server's GetSettings.
+            let value = inner
+                .settings
+                .get(&key)
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            vec![
+                (
+                    PacketId::GetSettings,
+                    DeviceId(0),
+                    nul_terminated(&value.to_string()),
+                ),
+                admin_ack(header, 0),
+            ]
+        }
+        PacketId::GetSettingsSchema => {
+            // The mock has no schema to advertise; the empty root schema
+            // keeps schema-driven tooling (e.g.
+            // `network_writable_sections`) working with an empty result.
+            vec![
+                (
+                    PacketId::GetSettingsSchema,
+                    DeviceId(0),
+                    nul_terminated("{}"),
+                ),
+                admin_ack(header, 0),
+            ]
+        }
+        PacketId::SetSettings => {
+            // Replace top-level sections wholesale, like the real
+            // server's SetSettingsFromJsonString (per-key SetSettings).
+            match settings_object(payload) {
+                Some(obj) => {
+                    for (key, value) in obj {
+                        inner.settings.insert(key, value);
+                    }
+                    vec![admin_ack(header, 0)]
+                }
+                None => vec![admin_ack(header, 5)],
+            }
+        }
+        PacketId::ModifySettings => {
+            // Deep-merge top-level sections, like ModifySettings.
+            match settings_object(payload) {
+                Some(obj) => {
+                    for (key, value) in obj {
+                        let entry = inner.settings.entry(key).or_insert(serde_json::Value::Null);
+                        deep_merge(entry, &value);
+                    }
+                    vec![admin_ack(header, 0)]
+                }
+                None => vec![admin_ack(header, 5)],
+            }
+        }
+        PacketId::SaveSettings => {
+            // Nothing to persist in the mock; the Ack is the whole job.
+            vec![admin_ack(header, 0)]
+        }
+
         // Fire-and-forget writes: just logged, no response.
-        _ => None,
+        _ => Vec::new(),
+    }
+}
+
+/// Completion Ack for an admin request — the real server's admin queue
+/// sends one after every processed packet (status: 0 = OK,
+/// 5 = invalid data).
+fn admin_ack(header: &Header, status: u32) -> (PacketId, DeviceId, Vec<u8>) {
+    let mut w = ByteWriter::new();
+    w.write_u32(header.packet_id.as_raw());
+    w.write_u32(status);
+    (PacketId::Ack, header.device_id, w.into_bytes())
+}
+
+/// NUL-terminated string payload (profile/settings name or JSON blob),
+/// decoded lossily like the client-side parser.
+fn string_payload(payload: &[u8]) -> String {
+    parse_null_terminated(payload).unwrap_or_default()
+}
+
+/// A string as the server sends it: UTF-8 bytes plus the NUL
+/// terminator.
+fn nul_terminated(s: &str) -> Vec<u8> {
+    let mut v = Vec::with_capacity(s.len() + 1);
+    v.extend_from_slice(s.as_bytes());
+    v.push(0);
+    v
+}
+
+/// Insert or replace a profile, keeping insertion order.
+fn insert_profile(inner: &mut MockStateInner, name: &str, json: serde_json::Value) {
+    match inner.profiles.iter_mut().find(|(n, _)| n == name) {
+        Some(slot) => slot.1 = json,
+        None => inner.profiles.push((name.to_string(), json)),
+    }
+}
+
+/// Serialize the profile list (shared by the `RequestProfileList`
+/// reply and the `ProfileListUpdated` push); `None` when the list
+/// cannot be encoded — unreachable with mock-scale data.
+fn profile_list_payload(inner: &MockStateInner) -> Option<Vec<u8>> {
+    let names: Vec<String> = inner.profiles.iter().map(|(n, _)| n.clone()).collect();
+    let mut w = ByteWriter::new();
+    serialize_profile_list(&names, &mut w).ok()?;
+    Some(w.into_bytes())
+}
+
+/// Parse a settings-write payload: a NUL-terminated JSON object.
+fn settings_object(payload: &[u8]) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let text = string_payload(payload);
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()?
+        .as_object()
+        .cloned()
+}
+
+/// Recursive object merge (ModifySettings semantics): objects merge
+/// key-by-key, anything else replaces.
+fn deep_merge(dst: &mut serde_json::Value, src: &serde_json::Value) {
+    if dst.is_object() && src.is_object() {
+        if let (Some(d), Some(s)) = (dst.as_object_mut(), src.as_object()) {
+            for (k, v) in s {
+                deep_merge(d.entry(k.clone()).or_insert(serde_json::Value::Null), v);
+            }
+        }
+    } else {
+        *dst = src.clone();
     }
 }
 
@@ -639,7 +932,7 @@ mod tests {
     use super::*;
     use crate::error::ProtocolError;
     use crate::events::AckStatus;
-    use crate::session::{Client, Error, Op, SessionConfig, SessionFault};
+    use crate::session::{Client, Error, Op, ProfileLoadStatus, SessionConfig, SessionFault};
     use crate::Event;
     use std::time::Duration;
 
@@ -1199,9 +1492,9 @@ mod tests {
         server.shutdown().await;
     }
 
-    /// The load+refresh helper must recognise a confirmation emitted
-    /// right after the request (the subscription is created before the
-    /// send — the broadcast has no replay) and re-fetch every
+    /// The load+refresh helper must recognise the confirmation the
+    /// server sends right after the request (the subscription is created
+    /// before the send — the broadcast has no replay) and re-fetch every
     /// descriptor in one pipelined batch instead of N sequential
     /// round-trips.
     #[tokio::test]
@@ -1215,42 +1508,24 @@ mod tests {
             .state()
             .add_device(DeviceId(2), ControllerData::mock_simple("MS", 3))
             .await;
+        server
+            .state()
+            .add_profile("p", serde_json::json!({"profile_name": "p"}))
+            .await;
         let client = Client::connect_with(cfg(&server)).await.unwrap();
         // Drop the connect-time descriptor fetches from the log so the
         // assertions below only see the refresh's own traffic.
         server.state().clear_received().await;
 
-        let h = tokio::spawn({
-            let client = client.clone();
-            async move { client.load_profile_and_refresh("p").await }
-        });
-        // Wait until the request reaches the server, then confirm.
-        let mut saw_request = false;
-        for _ in 0..400 {
-            saw_request = server
-                .state()
-                .received()
+        // The mock confirms the load as soon as the request lands —
+        // well inside the 5s default timeout, so the 2s guard proves
+        // the confirmation was recognised, not waited out.
+        let status =
+            tokio::time::timeout(Duration::from_secs(2), client.load_profile_and_refresh("p"))
                 .await
-                .iter()
-                .any(|(p, _, _)| *p == PacketId::RequestLoadProfile);
-            if saw_request {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert!(saw_request, "RequestLoadProfile never reached the wire");
-        server
-            .emit_event(PacketId::ProfileLoaded, DeviceId(0), b"{}\0")
-            .await
-            .unwrap();
-
-        // The confirmation must cut the wait short — the full timeout
-        // is 5s, so a 2s guard proves it was recognised.
-        tokio::time::timeout(Duration::from_secs(2), h)
-            .await
-            .expect("confirmation must end the wait well before the timeout")
-            .unwrap()
-            .unwrap();
+                .expect("confirmation must end the wait well before the timeout")
+                .unwrap();
+        assert_eq!(status, ProfileLoadStatus::Confirmed);
 
         // Exactly one descriptor fetch per device, from the single batch.
         let fetches = server
@@ -1261,6 +1536,161 @@ mod tests {
             .filter(|(p, _, _)| *p == PacketId::RequestControllerData)
             .count();
         assert_eq!(fetches, 2, "expected one fetch per device, got {fetches}");
+
+        server.shutdown().await;
+    }
+
+    /// End-to-end: load + refresh against a mock that answers the
+    /// admin queue like the real server (confirmation pushes, then the
+    /// completion Ack) — the active profile lands server-side and the
+    /// status reports `Confirmed`.
+    #[tokio::test]
+    async fn load_profile_end_to_end_confirms() {
+        let server = MockServer::start().await.unwrap();
+        server
+            .state()
+            .add_device(DeviceId(1), ControllerData::mock_simple("KB", 2))
+            .await;
+        server
+            .state()
+            .add_profile("gaming", serde_json::json!({"profile_name": "gaming"}))
+            .await;
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+
+        let status = client.load_profile_and_refresh("gaming").await.unwrap();
+        assert_eq!(status, ProfileLoadStatus::Confirmed);
+        assert_eq!(client.get_active_profile().await.unwrap(), "gaming");
+
+        server.shutdown().await;
+    }
+
+    /// An unknown profile gets an instant error Ack and no push frames,
+    /// so the confirmation wait runs out and reports `TimedOut` — while
+    /// the re-sync still runs best-effort and the active profile stays
+    /// untouched.
+    #[tokio::test]
+    async fn load_unknown_profile_times_out() {
+        let server = MockServer::start().await.unwrap();
+        server
+            .state()
+            .add_device(DeviceId(1), ControllerData::mock_simple("KB", 2))
+            .await;
+        let cfg = SessionConfig {
+            profile_load_timeout: Duration::from_millis(200),
+            ..cfg(&server)
+        };
+        let client = Client::connect_with(cfg).await.unwrap();
+
+        let status = client.load_profile_and_refresh("ghost").await.unwrap();
+        assert_eq!(status, ProfileLoadStatus::TimedOut);
+        assert_eq!(client.get_active_profile().await.unwrap(), "");
+
+        server.shutdown().await;
+    }
+
+    /// Upload stores the JSON under its `profile_name` (like the real
+    /// server's SaveProfileFromJSON) and download serves it back
+    /// verbatim; a blob without the name is rejected, so the profile
+    /// never lands and downloading anything stays an error.
+    #[tokio::test]
+    async fn profile_upload_download_roundtrip() {
+        let server = MockServer::start().await.unwrap();
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+
+        client
+            .upload_profile(r#"{"profile_name": "uploaded", "speed": 50}"#)
+            .await
+            .unwrap();
+        let got = client.download_profile("uploaded").await.unwrap();
+        let got: serde_json::Value = serde_json::from_str(&got).unwrap();
+        assert_eq!(
+            got,
+            serde_json::json!({"profile_name": "uploaded", "speed": 50})
+        );
+
+        // Rejected upload: not JSON with a name → nothing stored.
+        client.upload_profile("not json").await.unwrap();
+        let err = client.download_profile("missing").await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::ServerRejected {
+                    status: AckStatus::ErrorInvalidData,
+                    ..
+                }
+            ),
+            "expected ErrorInvalidData rejection, got {err:?}"
+        );
+
+        server.shutdown().await;
+    }
+
+    /// The profile list round-trips through the `RequestProfileList`
+    /// reply: saved profiles show up, deleted ones disappear (the
+    /// delete's `ProfileListUpdated` push keeps the server-side state
+    /// consistent with the reply).
+    #[tokio::test]
+    async fn profile_save_list_delete_roundtrip() {
+        let server = MockServer::start().await.unwrap();
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+
+        assert!(client.profile_list().await.unwrap().is_empty());
+        client.save_profile("temp").await.unwrap();
+        assert_eq!(
+            client.profile_list().await.unwrap(),
+            vec!["temp".to_string()]
+        );
+        client.delete_profile("temp").await.unwrap();
+        assert!(client.profile_list().await.unwrap().is_empty());
+
+        server.shutdown().await;
+    }
+
+    /// Settings round-trip: GetSettings serves the seeded value (and
+    /// `null` for an unknown key, like the real server), SetSettings
+    /// replaces top-level sections, ModifySettings deep-merges them.
+    #[tokio::test]
+    async fn settings_get_set_modify_roundtrip() {
+        let server = MockServer::start().await.unwrap();
+        let client = Client::connect_with(cfg(&server)).await.unwrap();
+        server
+            .state()
+            .seed_settings(serde_json::json!({"Section": {"keep": 1, "drop": 2}}))
+            .await;
+
+        // Unknown key reads back as JSON null (the server's GetSettings
+        // answers missing keys with null).
+        assert_eq!(client.get_settings("Unknown").await.unwrap(), "null");
+        assert_eq!(
+            client.get_settings("Section").await.unwrap(),
+            r#"{"drop":2,"keep":1}"#
+        );
+
+        // SetSettings replaces the whole section.
+        client
+            .set_settings(r#"{"Section": {"replaced": true}}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            client.get_settings("Section").await.unwrap(),
+            r#"{"replaced":true}"#
+        );
+
+        // ModifySettings deep-merges instead.
+        client
+            .modify_settings(r#"{"Section": {"added": 3}}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            client.get_settings("Section").await.unwrap(),
+            r#"{"added":3,"replaced":true}"#
+        );
+
+        // The server-side snapshot agrees.
+        assert_eq!(
+            server.state().settings().await,
+            serde_json::json!({"Section": {"added": 3, "replaced": true}})
+        );
 
         server.shutdown().await;
     }
@@ -1356,20 +1786,20 @@ mod tests {
             .await;
         let client = Client::connect_with(cfg(&server)).await.unwrap();
 
-        // RequestProfileList gets no data reply from the mock — only the
+        // GetPluginList gets no data reply from the mock — only the
         // Ack we inject resolves the request.
         let h = tokio::spawn({
             let client = client.clone();
             async move {
                 client
-                    .request(PacketId::RequestProfileList, DeviceId(1), &[])
+                    .request(PacketId::GetPluginList, DeviceId(1), &[])
                     .await
             }
         });
         // Let the request reach the wire first.
         tokio::time::sleep(Duration::from_millis(50)).await;
         server
-            .emit_ack(DeviceId(1), PacketId::RequestProfileList.as_raw(), 1)
+            .emit_ack(DeviceId(1), PacketId::GetPluginList.as_raw(), 1)
             .await
             .unwrap();
 
@@ -1411,13 +1841,13 @@ mod tests {
             let client = client.clone();
             async move {
                 client
-                    .request(PacketId::RequestProfileList, DeviceId(1), &[])
+                    .request(PacketId::GetPluginList, DeviceId(1), &[])
                     .await
             }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         server
-            .emit_ack(DeviceId(1), PacketId::RequestProfileList.as_raw(), 0)
+            .emit_ack(DeviceId(1), PacketId::GetPluginList.as_raw(), 0)
             .await
             .unwrap();
 

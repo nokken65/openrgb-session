@@ -63,5 +63,6 @@ default = []
 serde = ["dep:serde", "dep:serde_json"]
 # Exposes `MockServer` and mock-data helpers (`ControllerData::mock_simple`,
 # ...) for building fake OpenRGB servers in integration tests of downstream
-# crates. Pulls in tokio (already a hard dependency).
-test-utils = []
+# crates. Pulls in tokio (already a hard dependency) and serde_json — the
+# mock emulates the server's JSON-based profile upload and settings merge.
+test-utils = ["dep:serde_json"]
